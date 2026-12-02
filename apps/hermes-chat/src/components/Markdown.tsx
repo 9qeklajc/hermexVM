@@ -1,20 +1,25 @@
 import { createElement, Fragment, type ReactNode } from "react";
+import type { HermesChatClient } from "../lib/api";
+import { classifyMediaUrl, MediaRenderer } from "./MediaRenderer";
 
 // A small, dependency-free Markdown renderer. Renders to React elements (never
 // dangerouslySetInnerHTML) so agent/user content can't inject markup. Covers the
-// subset that shows up in Paperclip issues: headings, bold/italic, inline code,
-// fenced code blocks, links, ordered/unordered lists, blockquotes, hr, and
-// paragraphs with hard line breaks.
+// subset that shows up in Paperclip issues and Hermes chats: headings,
+// bold/italic, inline code, fenced code blocks, links, images, videos,
+// ordered/unordered lists, blockquotes, hr, tables, and paragraphs.
 
 let keySeq = 0;
 const nextKey = () => `md${keySeq++}`;
 
-// Inline formatting: bold, italic, `code`, [text](url), and bare autolinks.
-function renderInline(text: string): ReactNode[] {
+// Inline formatting: bold, italic, `code`, ![alt](url), [text](url), and bare autolinks.
+function renderInline(
+  text: string,
+  client?: HermesChatClient | null,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
-  // Order matters: code first (so its contents aren't re-parsed), then links, then emphasis.
+  // Order matters: code first (so its contents aren't re-parsed), then media/links, then emphasis.
   const pattern =
-    /(`[^`]+`)|(\[[^\]]+\]\([^)]+\))|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*[^*]+\*)|(_[^_]+_)|(https?:\/\/[^\s)]+)/g;
+    /(`[^`]+`)|(!\[[^\]]*\]\([^)]+\))|(\[[^\]]+\]\([^)]+\))|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*[^*]+\*)|(_[^_]+_)|(https?:\/\/[^\s)]+)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = pattern.exec(text)) !== null) {
@@ -26,6 +31,35 @@ function renderInline(text: string): ReactNode[] {
           {tok.slice(1, -1)}
         </code>,
       );
+    } else if (tok.startsWith("![")) {
+      const inner = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(tok);
+      if (inner) {
+        const alt = inner[1] ?? "";
+        const src = (inner[2] ?? "").trim();
+        const media = classifyMediaUrl(src);
+        if (media) {
+          nodes.push(
+            <MediaRenderer
+              key={nextKey()}
+              media={{ kind: media.kind, src, alt, fileId: media.fileId }}
+              client={client}
+            />,
+          );
+        } else if (/^https?:\/\//i.test(src)) {
+          // Markdown image syntax pointing at an extensionless image URL
+          nodes.push(
+            <MediaRenderer
+              key={nextKey()}
+              media={{ kind: "image", src, alt }}
+              client={client}
+            />,
+          );
+        } else {
+          nodes.push(tok);
+        }
+      } else {
+        nodes.push(tok);
+      }
     } else if (tok.startsWith("[")) {
       const inner = /\[([^\]]+)\]\(([^)]+)\)/.exec(tok);
       if (inner) {
@@ -43,22 +77,37 @@ function renderInline(text: string): ReactNode[] {
       } else nodes.push(tok);
     } else if (tok.startsWith("**") || tok.startsWith("__")) {
       nodes.push(
-        <strong key={nextKey()}>{renderInline(tok.slice(2, -2))}</strong>,
+        <strong key={nextKey()}>
+          {renderInline(tok.slice(2, -2), client)}
+        </strong>,
       );
     } else if (tok.startsWith("*") || tok.startsWith("_")) {
-      nodes.push(<em key={nextKey()}>{renderInline(tok.slice(1, -1))}</em>);
-    } else if (tok.startsWith("http")) {
       nodes.push(
-        <a
-          key={nextKey()}
-          href={tok}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="md-link"
-        >
-          {tok}
-        </a>,
+        <em key={nextKey()}>{renderInline(tok.slice(1, -1), client)}</em>,
       );
+    } else if (tok.startsWith("http")) {
+      const media = classifyMediaUrl(tok);
+      if (media) {
+        nodes.push(
+          <MediaRenderer
+            key={nextKey()}
+            media={{ kind: media.kind, src: tok, alt: "" }}
+            client={client}
+          />,
+        );
+      } else {
+        nodes.push(
+          <a
+            key={nextKey()}
+            href={tok}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="md-link"
+          >
+            {tok}
+          </a>,
+        );
+      }
     }
     last = m.index + tok.length;
   }
@@ -66,11 +115,14 @@ function renderInline(text: string): ReactNode[] {
   return nodes;
 }
 
-function renderLinesWithBreaks(lines: string[]): ReactNode[] {
+function renderLinesWithBreaks(
+  lines: string[],
+  client?: HermesChatClient | null,
+): ReactNode[] {
   const out: ReactNode[] = [];
   lines.forEach((line, i) => {
     if (i > 0) out.push(<br key={nextKey()} />);
-    out.push(<Fragment key={nextKey()}>{renderInline(line)}</Fragment>);
+    out.push(<Fragment key={nextKey()}>{renderInline(line, client)}</Fragment>);
   });
   return out;
 }
@@ -78,9 +130,11 @@ function renderLinesWithBreaks(lines: string[]): ReactNode[] {
 export function Markdown({
   text,
   className,
+  client,
 }: {
   text: string;
   className?: string;
+  client?: HermesChatClient | null;
 }) {
   const blocks: ReactNode[] = [];
   const lines = (text ?? "").replace(/\r\n/g, "\n").split("\n");
@@ -88,7 +142,7 @@ export function Markdown({
 
   const flushList = (ordered: boolean, items: string[]) => {
     const children = items.map((item) => (
-      <li key={nextKey()}>{renderInline(item)}</li>
+      <li key={nextKey()}>{renderInline(item, client)}</li>
     ));
     blocks.push(
       ordered ? (
@@ -152,7 +206,7 @@ export function Markdown({
             <thead>
               <tr>
                 {header.map((cell) => (
-                  <th key={nextKey()}>{renderInline(cell)}</th>
+                  <th key={nextKey()}>{renderInline(cell, client)}</th>
                 ))}
               </tr>
             </thead>
@@ -160,7 +214,7 @@ export function Markdown({
               {rows.map((row) => (
                 <tr key={nextKey()}>
                   {row.map((cell) => (
-                    <td key={nextKey()}>{renderInline(cell)}</td>
+                    <td key={nextKey()}>{renderInline(cell, client)}</td>
                   ))}
                 </tr>
               ))}
@@ -182,7 +236,7 @@ export function Markdown({
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       const level = (heading[1] ?? "#").length;
-      const content = renderInline(heading[2] ?? "");
+      const content = renderInline(heading[2] ?? "", client);
       const tag = `h${Math.min(level + 1, 6)}`;
       blocks.push(
         createElement(tag, { key: nextKey(), className: "md-h" }, content),
@@ -198,7 +252,7 @@ export function Markdown({
         quote.push(at(i++).replace(/^>\s?/, ""));
       blocks.push(
         <blockquote key={nextKey()} className="md-quote">
-          {renderLinesWithBreaks(quote)}
+          {renderLinesWithBreaks(quote, client)}
         </blockquote>,
       );
       continue;
@@ -238,7 +292,7 @@ export function Markdown({
     }
     blocks.push(
       <p key={nextKey()} className="md-p">
-        {renderLinesWithBreaks(para)}
+        {renderLinesWithBreaks(para, client)}
       </p>,
     );
   }

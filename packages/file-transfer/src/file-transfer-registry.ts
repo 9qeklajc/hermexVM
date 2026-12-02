@@ -325,6 +325,46 @@ export class FileTransferRegistry {
     return true;
   }
 
+  /**
+   * Persist an in-memory buffer directly into the registry (e.g. a generated
+   * image or video produced on the bridge) and return its descriptor.
+   */
+  async storeBuffer(input: {
+    filename: string;
+    bytes: Buffer;
+    mimeType?: string;
+    description?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<FileTransferDescriptor> {
+    const safeName = basename(input.filename).replace(/[^a-zA-Z0-9._-]/g, "_");
+    if (!safeName || !this.acceptFilename(safeName)) {
+      throw new Error(`Unsupported file extension: ${input.filename}`);
+    }
+    if (input.bytes.byteLength <= 0) {
+      throw new Error("File size must be positive");
+    }
+    if (input.bytes.byteLength > this.maxFileBytes) {
+      throw new Error(
+        `File size ${input.bytes.byteLength} exceeds limit ${this.maxFileBytes}`,
+      );
+    }
+    await mkdir(this.root, { recursive: true });
+    const targetPath = this.resolvePath(safeName);
+    const tmpPath = `${targetPath}.${randomUUID()}.part`;
+    await writeFile(tmpPath, input.bytes);
+    await rename(tmpPath, targetPath);
+    const manifest: FileTransferManifest = {
+      ...(input.mimeType ? { mimeType: input.mimeType } : {}),
+      ...(input.description ? { description: input.description } : {}),
+      metadata: {
+        ...(input.metadata ?? {}),
+        absolutePath: targetPath,
+      },
+    };
+    await writeJsonAtomic(`${targetPath}.json`, manifest);
+    return this.describeFile(targetPath);
+  }
+
   /** Begin a durable resumable upload and reserve its staging directory. */
   async initUpload(
     input: {

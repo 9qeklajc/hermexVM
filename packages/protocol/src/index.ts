@@ -745,6 +745,14 @@ export const HERMES_MODELS_LIST_TOOL_NAME = "hermes.models.list";
 export const HERMES_PROFILE_UPDATE_TOOL_NAME = "hermes.profile.update";
 /** Switch the conversation's model for the next request (proxies config.set model). */
 export const HERMES_MODEL_SWITCH_TOOL_NAME = "hermes.model.switch";
+/** Switch the conversation's reasoning effort (proxies config.set reasoning). */
+export const HERMES_REASONING_SET_TOOL_NAME = "hermes.reasoning.set";
+/** Generate one or more images via a configured Routstr / OpenAI-compatible node. */
+export const HERMES_MEDIA_GENERATE_IMAGE_TOOL_NAME =
+  "hermes.media.generateImage";
+/** Generate a video via a configured routstr-rs node (async job with polling). */
+export const HERMES_MEDIA_GENERATE_VIDEO_TOOL_NAME =
+  "hermes.media.generateVideo";
 /** Canonicalize and validate an immutable cross-agent handoff snapshot. */
 export const HERMES_HANDOFF_PREVIEW_TOOL_NAME = "hermes.handoffs.preview";
 /** CEP-41 stream: persist and deliver a confirmed cross-agent handoff. */
@@ -831,6 +839,8 @@ export type HermesConversationContext = {
   provider?: string;
   /** The working directory currently pinned to this conversation. */
   cwd?: string;
+  /** Active reasoning effort level (e.g. "none", "low", "medium", "high", "max"). */
+  reasoningEffort?: string;
 };
 
 export type HermesConversationRef = {
@@ -1037,6 +1047,64 @@ export type HermesSetTitleResult = {
 // the next request in this conversation.
 // ---------------------------------------------------------------------------
 
+/** Canonical Hermes reasoning effort levels ("none" disables thinking). */
+export const HERMES_REASONING_EFFORT_LEVELS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+] as const;
+
+export type HermesReasoningEffort =
+  (typeof HERMES_REASONING_EFFORT_LEVELS)[number];
+
+/** Normalized image generation constraints advertised by a model. */
+export type HermesImageModelInfo = {
+  sizes?: string[];
+  qualities?: string[];
+  defaultSize?: string;
+  defaultQuality?: string;
+  maxImages?: number;
+};
+
+/** Normalized video generation constraints advertised by a routstr-rs video card. */
+export type HermesVideoModelInfo = {
+  durations?: number[];
+  resolutions?: string[];
+  aspectRatios?: string[];
+  sizes?: string[];
+  audio?: "none" | "optional" | "always";
+  quoteRequired?: boolean;
+};
+
+/** Per-model capability metadata normalized across Hermes, routstrd, and routstr-rs. */
+export type HermesModelCapabilities = {
+  fast?: boolean;
+  reasoning?: boolean;
+  /** Supported reasoning effort tiers when advertised by the provider. */
+  supportedEfforts?: string[];
+  /** Default reasoning effort when advertised. */
+  defaultEffort?: string;
+  /** True when reasoning cannot be turned off for this model. */
+  reasoningMandatory?: boolean;
+  /** True when the model can handle normal chat/text generation. */
+  chat?: boolean;
+  /** True when the model accepts image inputs (vision). */
+  vision?: boolean;
+  /** True when the model generates images (/v1/images/generations). */
+  imageGeneration?: boolean;
+  /** True when the model generates videos (/v1/videos). */
+  videoGeneration?: boolean;
+  inputModalities?: string[];
+  outputModalities?: string[];
+  image?: HermesImageModelInfo;
+  video?: HermesVideoModelInfo;
+};
+
 /** One provider row in the model picker, with its curated model list. */
 export type HermesModelProvider = {
   /** Stable provider slug (e.g. "openrouter", "anthropic", "custom:ollama"). */
@@ -1054,7 +1122,7 @@ export type HermesModelProvider = {
   /** Whether this is a user-defined custom endpoint. */
   isUserDefined?: boolean;
   /** Per-model capability hints, when available. */
-  capabilities?: Record<string, { fast?: boolean; reasoning?: boolean }>;
+  capabilities?: Record<string, HermesModelCapabilities>;
 };
 
 /** The full model picker payload — providers, current selection. */
@@ -1065,6 +1133,64 @@ export type HermesModelOptions = {
   model: string;
   /** The currently active provider slug. */
   provider: string;
+  /** Currently active reasoning effort level for this session/profile, if known. */
+  reasoningEffort?: string;
+};
+
+/** Result of updating the conversation's reasoning effort. */
+export type HermesReasoningSetResult = {
+  value: string;
+  scope: string;
+};
+
+/** Input for generating one or more images via a Routstr / OpenAI-compatible node. */
+export type HermesGenerateImageInput = {
+  prompt: string;
+  model: string;
+  /** Optional provider slug (e.g. "custom:Routstr (localhost:8008)"). */
+  provider?: string;
+  size?: string;
+  quality?: string;
+  n?: number;
+};
+
+/** Result of image generation — files are persisted in FileTransferRegistry. */
+export type HermesGenerateImageResult = {
+  model: string;
+  provider: string;
+  prompt: string;
+  files: FileTransferDescriptor[];
+  revisedPrompt?: string;
+  costMsats?: number;
+};
+
+/** Input for generating a video via a routstr-rs provider node. */
+export type HermesGenerateVideoInput = {
+  prompt: string;
+  model: string;
+  /** Optional provider slug (e.g. "custom:routstr-rs" or "routstr-video"). */
+  provider?: string;
+  seconds: number;
+  resolution?: string;
+  aspectRatio?: string;
+  size?: string;
+  audio?: boolean;
+  maxPriceMsat?: number;
+};
+
+/** Result of video generation — MP4 is persisted in FileTransferRegistry. */
+export type HermesGenerateVideoResult = {
+  jobId: string;
+  model: string;
+  provider: string;
+  prompt: string;
+  seconds: number;
+  resolution?: string;
+  aspectRatio?: string;
+  size?: string;
+  audio?: boolean;
+  chargedMsat?: number;
+  file: FileTransferDescriptor;
 };
 
 /** Result of switching the conversation's model. */

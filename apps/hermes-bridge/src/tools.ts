@@ -20,6 +20,9 @@ import {
   HERMES_HANDOFFS_LIST_TOOL_NAME,
   HERMES_MODELS_LIST_TOOL_NAME,
   HERMES_MODEL_SWITCH_TOOL_NAME,
+  HERMES_REASONING_SET_TOOL_NAME,
+  HERMES_MEDIA_GENERATE_IMAGE_TOOL_NAME,
+  HERMES_MEDIA_GENERATE_VIDEO_TOOL_NAME,
   HERMES_PROFILE_UPDATE_TOOL_NAME,
   HERMES_PROJECTS_LIST_TOOL_NAME,
   HERMES_SESSION_CWD_SET_TOOL_NAME,
@@ -40,9 +43,11 @@ import {
   type HermesHandoffPreviewInput,
   type HermesHandoffRecord,
   type HermesHandoffSendInput,
+  type HermesModelCapabilities,
   type HermesModelOptions,
   type HermesModelProvider,
   type HermesModelSwitchResult,
+  type HermesReasoningSetResult,
   type HermesProject,
   type HermesProjectLane,
   type HermesProjectRepo,
@@ -60,7 +65,19 @@ import {
   listProfileSkills,
   profileParam,
 } from "./profiles.js";
-import { fetchCustomProviderModels } from "./custom-providers.js";
+import {
+  fetchCustomProviderModels,
+  mergeModelCapabilities,
+  probeEndpointModels,
+} from "./custom-providers.js";
+import {
+  generateRoutstrImage,
+  generateRoutstrVideo,
+  normalizeV1BaseUrl,
+  resolveMediaEndpoint,
+  type MediaFileStore,
+  type RoutstrMediaConfig,
+} from "./media.js";
 import type { WhisperTranscriptionService } from "./transcription.js";
 import { transcribeVoiceFile, type VoiceFileSource } from "./transcription.js";
 import type { ChunkedUploadBuffer } from "./upload-buffer.js";
@@ -95,10 +112,12 @@ export type HermesToolsConfig = {
   /**
    * File-transfer registry (contexcgi.fileTransfer.*). When present, voice
    * recordings can be uploaded through the resumable, checksum-verified
-   * transfer package and transcribed by file id — the preferred path over the
-   * legacy in-memory chunk buffer.
+   * transfer package and transcribed by file id — and generated images/videos
+   * are stored here so clients can download and render them.
    */
-  fileTransferRegistry?: VoiceFileSource;
+  fileTransferRegistry?: VoiceFileSource & Partial<MediaFileStore>;
+  /** Optional direct routstr-rs node URL + prepaid sk- key for image/video generation. */
+  routstrMedia?: RoutstrMediaConfig;
 };
 
 /** Build the gateway create payload so cwd is applied before agent creation. */
@@ -161,6 +180,7 @@ type SessionResumeResponse = {
     model?: string;
     provider?: string;
     cwd?: string;
+    reasoning_effort?: string;
   };
   /** Snapshot of the in-flight turn (user prompt + assistant text so far). */
   inflight?: { user?: string; assistant?: string } | null;
@@ -880,6 +900,9 @@ export function registerHermesTools(
               ? { provider: resumed.info.provider }
               : {}),
             ...(str(resumed.info.cwd) ? { cwd: resumed.info.cwd } : {}),
+            ...(str(resumed.info.reasoning_effort)
+              ? { reasoningEffort: resumed.info.reasoning_effort }
+              : {}),
           }
         : undefined;
       const running =
@@ -1418,10 +1441,12 @@ export function registerHermesTools(
         model: z.string().min(1).optional(),
         /** Optional provider slug for the model switch. */
         provider: z.string().min(1).optional(),
+        /** Pin the conversation reasoning effort for this turn (session-scoped). */
+        reasoningEffort: z.string().min(1).optional(),
       },
     },
     async (
-      { agentId, chatId, text, cwd, model, provider },
+      { agentId, chatId, text, cwd, model, provider, reasoningEffort },
       extra,
     ): Promise<CallToolResult> => {
       const missing = requireAgent(agentId);
@@ -1483,6 +1508,14 @@ export function registerHermesTools(
             session_id: sid,
             key: "model",
             value: modelInput,
+          });
+        }
+        if (reasoningEffort) {
+          await gateway.request("config.set", {
+            session_id: sid,
+            key: "reasoning",
+            value: reasoningEffort,
+            scope: "session",
           });
         }
       } catch (error) {
@@ -1899,34 +1932,84 @@ export function registerHermesTools(
         refresh: Boolean(refresh),
       });
       // The gateway only returns the single configured model per custom
-      // provider. Probe each custom endpoint's /v1/models to discover the full
-      // catalog (Routstr: 20, BitRouter: 17, ...) so the picker shows every
-      // available model, not just the configured default.
-      const customModels = await fetchCustomProviderModels(config.hermesHome);
+      // provider. Probe each custom endpoint's /v1/models (+ /v1/videos/models
+      // and routstrd /models?all=true) to discover the full catalog and
+      // normalized capabilities (chat, vision, imageGeneration, videoGeneration,
+      // reasoning/supportedEfforts).
+      const [customModels, directNodeProbe, reasoningInfo] = await Promise.all([
+        fetchCustomProviderModels(config.hermesHome),
+        config.routstrMedia?.nodeUrl
+          ? probeEndpointModels(
+              normalizeV1BaseUrl(config.routstrMedia.nodeUrl),
+              config.routstrMedia.apiKey,
+            )
+          : Promise.resolve(null),
+        gateway
+          .request<{ value?: string }>("config.get", {
+            key: "reasoning",
+            ...(sid ? { session_id: sid } : {}),
+          })
+          .catch(() => null),
+      ]);
       const providers = (response.providers ?? [])
         .filter((p): p is Record<string, unknown> =>
           Boolean(p && typeof p === "object"),
         )
         .map((row) => {
           const mapped = mapProviderRow(row);
-          // Merge probed models for custom providers (slug starts with "custom:").
-          // The gateway's row carries only the configured default model.
-          if (mapped.slug.startsWith("custom:") && mapped.models.length <= 1) {
+          // Merge probed models + normalized capabilities for custom providers.
+          if (mapped.slug.startsWith("custom:")) {
             const probed = customModels.get(mapped.name);
-            if (probed && probed.models.length > mapped.models.length) {
+            if (probed) {
+              const mergedModels =
+                probed.models.length > mapped.models.length
+                  ? probed.models
+                  : mapped.models;
+              const mergedCaps: Record<string, HermesModelCapabilities> = {
+                ...(mapped.capabilities ?? {}),
+              };
+              for (const [id, caps] of Object.entries(probed.capabilities)) {
+                mergedCaps[id] = mergeModelCapabilities(mergedCaps[id], caps);
+              }
               return {
                 ...mapped,
-                models: probed.models,
-                totalModels: probed.models.length,
+                models: mergedModels,
+                totalModels: mergedModels.length,
+                ...(Object.keys(mergedCaps).length > 0
+                  ? { capabilities: mergedCaps }
+                  : {}),
               };
             }
           }
           return mapped;
         });
+
+      // If a direct routstr-rs node is configured via HERMES_ROUTSTR_NODE_URL,
+      // expose its models (including video cards) as a selectable provider.
+      if (
+        config.routstrMedia?.nodeUrl &&
+        directNodeProbe &&
+        directNodeProbe.models.length > 0
+      ) {
+        providers.push({
+          slug: "routstr-node",
+          name: "Routstr Node (direct)",
+          isCurrent: false,
+          authenticated: Boolean(config.routstrMedia.apiKey),
+          models: directNodeProbe.models,
+          totalModels: directNodeProbe.models.length,
+          isUserDefined: true,
+          capabilities: directNodeProbe.capabilities,
+        });
+      }
+
       const payload: HermesModelOptions = {
         providers,
         model: str(response.model) ?? "",
         provider: str(response.provider) ?? "",
+        ...(str(reasoningInfo?.value)
+          ? { reasoningEffort: reasoningInfo!.value }
+          : {}),
       };
       return ok(payload, `models ${providers.length} providers`);
     },
@@ -2054,6 +2137,168 @@ export function registerHermesTools(
           : {}),
       };
       return ok(result, "model-switched");
+    },
+  );
+
+  server.registerTool(
+    HERMES_REASONING_SET_TOOL_NAME,
+    {
+      title: "Set the conversation's reasoning effort",
+      description:
+        "Sets reasoning effort (none, minimal, low, medium, high, xhigh, max, ultra) for the conversation (session-scoped by default) or globally when global=true.",
+      inputSchema: {
+        agentId: z.string().min(1),
+        chatId: z.string().min(1).optional(),
+        effort: z.string().min(1),
+        global: z.boolean().optional(),
+      },
+    },
+    async ({
+      agentId,
+      chatId,
+      effort,
+      global: globalFlag,
+    }): Promise<CallToolResult> => {
+      const missing = requireAgent(agentId);
+      if (missing) return missing;
+      const scope = globalFlag || !chatId ? "global" : "session";
+      const sid =
+        chatId && scope === "session"
+          ? (live.get(agentId, chatId) ?? (await attach(agentId, chatId)).sid)
+          : undefined;
+      const response = await gateway.request<{
+        value?: string;
+        scope?: string;
+      }>("config.set", {
+        ...(sid ? { session_id: sid } : {}),
+        key: "reasoning",
+        value: effort.trim().toLowerCase(),
+        scope,
+      });
+      const result: HermesReasoningSetResult = {
+        value: str(response.value) ?? effort.trim().toLowerCase(),
+        scope: str(response.scope) ?? scope,
+      };
+      return ok(result, `reasoning ${result.value}`);
+    },
+  );
+
+  server.registerTool(
+    HERMES_MEDIA_GENERATE_IMAGE_TOOL_NAME,
+    {
+      title: "Generate image via Routstr / OpenAI-compatible node",
+      description:
+        "Calls /v1/images/generations on the selected Routstr or custom provider, stores the resulting image(s) in the file-transfer registry, and returns descriptors so the app can download and render them.",
+      inputSchema: {
+        prompt: z.string().min(1).max(4000),
+        model: z.string().min(1),
+        provider: z.string().min(1).optional(),
+        size: z.string().min(1).optional(),
+        quality: z.string().min(1).optional(),
+        n: z.number().int().min(1).max(10).optional(),
+      },
+    },
+    async ({ prompt, model, provider, size, quality, n }) => {
+      if (!config.fileTransferRegistry?.storeBuffer) {
+        return fail(
+          "Image generation requires file transfer storage to be enabled on the bridge",
+        );
+      }
+      try {
+        const endpoint = resolveMediaEndpoint(
+          config.hermesHome,
+          config.routstrMedia,
+          "image",
+          provider,
+        );
+        const result = await generateRoutstrImage(
+          { prompt, model, provider, size, quality, n },
+          endpoint,
+          {
+            storeBuffer: config.fileTransferRegistry.storeBuffer.bind(
+              config.fileTransferRegistry,
+            ),
+          },
+        );
+        return ok(result, `generated ${result.files.length} image(s)`);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  server.registerTool(
+    HERMES_MEDIA_GENERATE_VIDEO_TOOL_NAME,
+    {
+      title: "Generate video via routstr-rs node",
+      description:
+        "Quotes, creates, polls, and downloads an MP4 video through a routstr-rs node (/v1/videos*), stores it in the file-transfer registry, and returns its descriptor so the app can download and render it.",
+      inputSchema: {
+        prompt: z.string().min(1).max(4000),
+        model: z.string().min(1),
+        provider: z.string().min(1).optional(),
+        seconds: z.number().int().min(1).max(120),
+        resolution: z.string().min(1).optional(),
+        aspectRatio: z.string().min(1).optional(),
+        size: z.string().min(1).optional(),
+        audio: z.boolean().optional(),
+        maxPriceMsat: z.number().int().positive().optional(),
+      },
+    },
+    async (
+      {
+        prompt,
+        model,
+        provider,
+        seconds,
+        resolution,
+        aspectRatio,
+        size,
+        audio,
+        maxPriceMsat,
+      },
+      extra,
+    ) => {
+      if (!config.fileTransferRegistry?.storeBuffer) {
+        return fail(
+          "Video generation requires file transfer storage to be enabled on the bridge",
+        );
+      }
+      try {
+        const endpoint = resolveMediaEndpoint(
+          config.hermesHome,
+          config.routstrMedia,
+          "video",
+          provider,
+        );
+        const result = await generateRoutstrVideo(
+          {
+            prompt,
+            model,
+            provider,
+            seconds,
+            resolution,
+            aspectRatio,
+            size,
+            audio,
+            maxPriceMsat,
+          },
+          endpoint,
+          {
+            storeBuffer: config.fileTransferRegistry.storeBuffer.bind(
+              config.fileTransferRegistry,
+            ),
+          },
+          {
+            pollIntervalMs: config.routstrMedia?.videoPollIntervalMs,
+            timeoutMs: config.routstrMedia?.videoTimeoutMs,
+            signal: extra.signal,
+          },
+        );
+        return ok(result, `generated video ${result.file.filename}`);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
     },
   );
 

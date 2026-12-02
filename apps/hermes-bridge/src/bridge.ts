@@ -30,6 +30,7 @@ import {
   FileTransferRegistry,
   registerFileTransferTools,
 } from "@contexcgi/file-transfer";
+import type { RoutstrMediaConfig } from "./media.js";
 
 export type HermesBridgeConfig = {
   /** Nostr secret key (hex) that identifies this bridge to clients. */
@@ -51,6 +52,8 @@ export type HermesBridgeConfig = {
   transcription?: WhisperTranscriptionConfig;
   /** Root directory for file transfer uploads. When set, file transfer tools are registered. */
   fileTransferRoot?: string;
+  /** Optional direct routstr-rs node URL + prepaid sk- key for image/video generation. */
+  routstrMedia?: RoutstrMediaConfig;
 };
 
 export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
@@ -95,7 +98,12 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
   registerHermesTools(
     server,
     gateway,
-    { hermesHome: config.hermesHome, handoffStore, fileTransferRegistry },
+    {
+      hermesHome: config.hermesHome,
+      handoffStore,
+      fileTransferRegistry,
+      routstrMedia: config.routstrMedia,
+    },
     transcription,
     uploadBuffer,
   );

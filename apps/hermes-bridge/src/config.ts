@@ -154,6 +154,15 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
     ),
   };
 
+  const routstrNodeUrl = optionalHttpUrl(
+    env.HERMES_ROUTSTR_NODE_URL,
+    "HERMES_ROUTSTR_NODE_URL",
+  );
+  const routstrApiKey = env.HERMES_ROUTSTR_API_KEY?.trim() || undefined;
+  if (routstrApiKey && !routstrNodeUrl) {
+    throw new Error("HERMES_ROUTSTR_API_KEY requires HERMES_ROUTSTR_NODE_URL");
+  }
+
   return {
     privateKey: requireBridgePrivateKey(env),
     relays: parseRelayUrls(requireEnv(env, "HERMES_BRIDGE_RELAYS")),
@@ -169,5 +178,8 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
     ),
     allowedPublicKeys: parseBridgeAllowlist(env.CONTEXCGI_ALLOWED_NPUBS),
     transcription,
+    routstrMedia: routstrNodeUrl
+      ? { nodeUrl: routstrNodeUrl, apiKey: routstrApiKey }
+      : undefined,
   };
 }

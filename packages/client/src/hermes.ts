@@ -26,6 +26,9 @@ import {
   HERMES_HANDOFFS_LIST_TOOL_NAME,
   HERMES_MODELS_LIST_TOOL_NAME,
   HERMES_MODEL_SWITCH_TOOL_NAME,
+  HERMES_REASONING_SET_TOOL_NAME,
+  HERMES_MEDIA_GENERATE_IMAGE_TOOL_NAME,
+  HERMES_MEDIA_GENERATE_VIDEO_TOOL_NAME,
   HERMES_PROFILE_UPDATE_TOOL_NAME,
   HERMES_PROJECTS_LIST_TOOL_NAME,
   HERMES_RELAYS_ENSURE_TOOL_NAME,
@@ -37,6 +40,9 @@ import {
   HERMES_TRANSCRIPTION_CAPABILITIES_TOOL_NAME,
   HERMES_TRANSCRIPTION_CHUNK_TOOL_NAME,
   FILE_TRANSFER_DELETE_TOOL_NAME,
+  FILE_TRANSFER_DOWNLOAD_RANGE_TOOL_NAME,
+  FILE_TRANSFER_DOWNLOAD_TOOL_NAME,
+  FILE_TRANSFER_GET_TOOL_NAME,
   FILE_TRANSFER_LIST_TOOL_NAME,
   FILE_TRANSFER_UPLOAD_CANCEL_TOOL_NAME,
   FILE_TRANSFER_UPLOAD_CHUNK_TOOL_NAME,
@@ -57,8 +63,13 @@ import {
   type HermesHandoffRecord,
   type HermesHandoffSendInput,
   type HermesHandoffSendResult,
+  type HermesGenerateImageInput,
+  type HermesGenerateImageResult,
+  type HermesGenerateVideoInput,
+  type HermesGenerateVideoResult,
   type HermesModelOptions,
   type HermesModelSwitchResult,
+  type HermesReasoningSetResult,
   type HermesProjectsResult,
   type HermesRelaysEnsureResult,
   type HermesSendResult,
@@ -70,10 +81,13 @@ import {
   type HermesTranscriptionCapabilities,
   type HermesTranscriptionLanguage,
   type HermesTranscriptionChunkResult,
+  type DownloadFileTransferRangeResult,
+  type DownloadFileTransferResult,
   type FileTransferDescriptor,
   type FileTransferUploadFinalizeResult,
   type FileTransferUploadInitResult,
   type FileTransferUploadStatusResult,
+  type GetFileTransferResult,
   type ListFileTransfersRequest,
   type ListFileTransfersResult,
 } from "@contexcgi/protocol";
@@ -547,6 +561,148 @@ export class HermesChatClient {
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.global ? { global: true } : {}),
     });
+  }
+
+  /**
+   * Sets reasoning effort (none, minimal, low, medium, high, xhigh, max, ultra)
+   * for this conversation (session-scoped by default) or globally.
+   */
+  setReasoningEffort(input: {
+    agentId: string;
+    chatId?: string;
+    effort: string;
+    global?: boolean;
+  }): Promise<HermesReasoningSetResult> {
+    return this.call<HermesReasoningSetResult>(HERMES_REASONING_SET_TOOL_NAME, {
+      agentId: input.agentId,
+      ...(input.chatId ? { chatId: input.chatId } : {}),
+      effort: input.effort,
+      ...(input.global ? { global: true } : {}),
+    });
+  }
+
+  /**
+   * Generate one or more images via a Routstr / OpenAI-compatible node.
+   * Resulting files are persisted in FileTransferRegistry and returned as
+   * descriptors that can be fetched with `downloadFileBytes`.
+   */
+  generateImage(
+    input: HermesGenerateImageInput,
+  ): Promise<HermesGenerateImageResult> {
+    return this.call<HermesGenerateImageResult>(
+      HERMES_MEDIA_GENERATE_IMAGE_TOOL_NAME,
+      {
+        prompt: input.prompt,
+        model: input.model,
+        ...(input.provider ? { provider: input.provider } : {}),
+        ...(input.size ? { size: input.size } : {}),
+        ...(input.quality ? { quality: input.quality } : {}),
+        ...(input.n !== undefined ? { n: input.n } : {}),
+      },
+      { timeout: 300_000, resetTimeoutOnProgress: true },
+    );
+  }
+
+  /**
+   * Generate an MP4 video via a routstr-rs provider node. Runs the full async
+   * quote -> create -> poll -> download flow on the bridge and returns the
+   * stored FileTransferDescriptor.
+   */
+  generateVideo(
+    input: HermesGenerateVideoInput,
+    options?: RequestOptions,
+  ): Promise<HermesGenerateVideoResult> {
+    return this.call<HermesGenerateVideoResult>(
+      HERMES_MEDIA_GENERATE_VIDEO_TOOL_NAME,
+      {
+        prompt: input.prompt,
+        model: input.model,
+        ...(input.provider ? { provider: input.provider } : {}),
+        seconds: input.seconds,
+        ...(input.resolution ? { resolution: input.resolution } : {}),
+        ...(input.aspectRatio ? { aspectRatio: input.aspectRatio } : {}),
+        ...(input.size ? { size: input.size } : {}),
+        ...(typeof input.audio === "boolean" ? { audio: input.audio } : {}),
+        ...(input.maxPriceMsat !== undefined
+          ? { maxPriceMsat: input.maxPriceMsat }
+          : {}),
+      },
+      {
+        timeout: 1_860_000,
+        resetTimeoutOnProgress: true,
+        ...options,
+      },
+    );
+  }
+
+  /** Fetch file metadata from the bridge's FileTransferRegistry. */
+  async getFile(id: string): Promise<FileTransferDescriptor> {
+    const result = await this.call<GetFileTransferResult>(
+      FILE_TRANSFER_GET_TOOL_NAME,
+      { id },
+    );
+    return result.file;
+  }
+
+  /**
+   * Download a file from the bridge's FileTransferRegistry in NIP-44-safe
+   * range chunks so images and MP4 videos transfer reliably over ContextVM.
+   */
+  async downloadFileBytes(
+    id: string,
+    onProgress?: (progress: {
+      receivedBytes: number;
+      totalBytes: number;
+      percent: number;
+    }) => void,
+  ): Promise<{ file: FileTransferDescriptor; bytes: Uint8Array }> {
+    const file = await this.getFile(id);
+    if (file.sizeBytes <= 32 * 1024) {
+      const result = await this.callWithRetry<DownloadFileTransferResult>(
+        FILE_TRANSFER_DOWNLOAD_TOOL_NAME,
+        { id, encoding: "base64" },
+      );
+      const bytes = base64ToBytes(result.contentBase64);
+      onProgress?.({
+        receivedBytes: bytes.byteLength,
+        totalBytes: file.sizeBytes,
+        percent: 100,
+      });
+      return { file: result.file, bytes };
+    }
+
+    const chunkBytes = 36 * 1024;
+    const chunks: Uint8Array[] = [];
+    let offsetBytes = 0;
+    while (offsetBytes < file.sizeBytes) {
+      const lengthBytes = Math.min(chunkBytes, file.sizeBytes - offsetBytes);
+      const page = await this.callWithRetry<DownloadFileTransferRangeResult>(
+        FILE_TRANSFER_DOWNLOAD_RANGE_TOOL_NAME,
+        { id, offsetBytes, lengthBytes, encoding: "base64" },
+      );
+      const bytes = base64ToBytes(page.contentBase64);
+      if (bytes.byteLength === 0) {
+        throw new Error(`File download made no progress for ${id}`);
+      }
+      chunks.push(bytes);
+      offsetBytes += bytes.byteLength;
+      onProgress?.({
+        receivedBytes: Math.min(offsetBytes, file.sizeBytes),
+        totalBytes: file.sizeBytes,
+        percent:
+          file.sizeBytes > 0
+            ? Math.min(100, (offsetBytes / file.sizeBytes) * 100)
+            : 100,
+      });
+    }
+
+    const combined = new Uint8Array(offsetBytes);
+    let cursor = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, cursor);
+      cursor += chunk.byteLength;
+    }
+    return { file, bytes: combined };
   }
 
   // -- projects + session cwd -------------------------------------------------
@@ -1122,6 +1278,8 @@ export class HermesChatClient {
     model?: string;
     /** Optional provider slug for the model switch. */
     provider?: string;
+    /** Pin this conversation's reasoning effort for the turn (session-scoped). */
+    reasoningEffort?: string;
   }): Promise<HermesChatTurn> {
     const call = await callToolStream<unknown>({
       client: this.mcpClient,
@@ -1134,6 +1292,9 @@ export class HermesChatClient {
         ...(input.cwd ? { cwd: input.cwd } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.provider ? { provider: input.provider } : {}),
+        ...(input.reasoningEffort
+          ? { reasoningEffort: input.reasoningEffort }
+          : {}),
       },
     });
     return {

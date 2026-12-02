@@ -917,6 +917,7 @@ export {
   type PiTranscriptionLanguage,
 } from "./pi.js";
 export {
+  HERMES_REASONING_EFFORT_LEVELS,
   isHermesAutoContinueNote,
   isVisibleHermesHandoffMessage,
 } from "@contexcgi/protocol";
@@ -930,6 +931,10 @@ export type {
   HermesChatSummary,
   HermesClarifyAnswerResult,
   HermesConversationRef,
+  HermesGenerateImageInput,
+  HermesGenerateImageResult,
+  HermesGenerateVideoInput,
+  HermesGenerateVideoResult,
   HermesHandoffMessage,
   HermesHandoffMessageRef,
   HermesHandoffMode,
@@ -939,9 +944,14 @@ export type {
   HermesHandoffSendInput,
   HermesHandoffSendResult,
   HermesHandoffStatus,
+  HermesImageModelInfo,
+  HermesModelCapabilities,
   HermesModelOptions,
   HermesModelProvider,
   HermesModelSwitchResult,
+  HermesReasoningEffort,
+  HermesReasoningSetResult,
+  HermesVideoModelInfo,
   HermesProject,
   HermesProjectLane,
   HermesProjectRepo,
