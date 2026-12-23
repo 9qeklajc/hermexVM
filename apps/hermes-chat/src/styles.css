@@ -3023,15 +3023,6 @@ body {
 }
 
 /* Agent channel: chat bubbles with local attachment cards. */
-.channel-entry {
-  flex-shrink: 0;
-  border-bottom: 1px solid var(--border);
-}
-
-.channel-entry .row {
-  width: 100%;
-}
-
 .channel-unread {
   background: var(--gold);
   color: var(--background);
@@ -3047,8 +3038,140 @@ body {
 }
 
 .channel-model {
-  min-height: 32px;
-  max-width: 150px;
+  max-width: 128px;
+}
+
+/* Touch targets in the channel screens' headers and notices. */
+.channel-model,
+.topbar-trailing .button.compact,
+.channel-sheet .button,
+.channel-archived .button {
+  min-height: 44px;
+}
+
+.channel-screen .topbar > .icon-button,
+.channel-screen .file-uploader .icon-button,
+.settings-button,
+.icon-button.agent-settings-button {
+  width: 44px;
+  height: 44px;
+}
+
+.channel-screen .composer-field textarea {
+  min-height: 44px;
+}
+
+.channel-sheet .button.danger {
+  color: color-mix(in srgb, var(--red) 75%, white);
+}
+
+.channel-preview {
+  -webkit-line-clamp: 1;
+}
+
+.channel-archive summary {
+  min-height: 44px;
+  padding: 12px 14px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+.channel-archived {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px calc(10px + var(--safe-bottom));
+  border-top: 1px solid var(--border);
+}
+
+.channel-sheet {
+  max-height: 90%;
+}
+
+.channel-sheet-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px calc(16px + var(--safe-bottom));
+  overflow-y: auto;
+}
+
+.channel-sheet-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.channel-sheet-fields :is(input, textarea) {
+  width: 100%;
+  min-height: 44px;
+  padding: 11px 12px;
+  border: 1px solid var(--input-border);
+  border-radius: 10px;
+  background: var(--background);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 16px;
+  font-weight: 400;
+  resize: none;
+  outline: none;
+}
+
+.channel-sheet-fields :is(input, textarea):focus {
+  border-color: var(--gold);
+}
+
+/* The two sections, below their own screens only. */
+.tab-bar {
+  flex-shrink: 0;
+  display: flex;
+  padding-bottom: var(--safe-bottom);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.tab-bar button {
+  position: relative;
+  flex: 1;
+  min-height: 56px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border: none;
+  background: transparent;
+  color: var(--muted-foreground);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tab-bar button[aria-current] {
+  color: var(--gold);
+}
+
+.tab-bar .channel-unread {
+  position: absolute;
+  top: 5px;
+  left: calc(50% + 8px);
+}
+
+.connection-banner button {
+  min-height: 44px;
+  padding: 0 14px;
+  border: none;
+  background: transparent;
+  color: var(--gold);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
 }
 
 .channel-model:disabled {

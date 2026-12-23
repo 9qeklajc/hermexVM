@@ -38,7 +38,6 @@ import {
   configureUiRouteCache,
   getCachedRoute,
   parseUiRouteCache,
-  type CachedRoute,
   type UiRouteCache,
 } from "./ui-cache";
 import {
@@ -55,31 +54,17 @@ import {
   useChannelController,
 } from "./channel-context";
 import { channelIdentity, channelNamespace } from "./channel-native";
+import {
+  cachedRouteStack,
+  goBack,
+  openChannel,
+  START,
+  type Screen,
+} from "./navigation";
 
 // ---------------------------------------------------------------------------
 // Navigation — a simple mobile screen stack with Android back support.
 // ---------------------------------------------------------------------------
-
-export type Screen =
-  | { kind: "connect" }
-  | { kind: "agents" }
-  | { kind: "channel" }
-  | { kind: "settings" }
-  | {
-      kind: "profile-settings";
-      agentId: string;
-      agentName: string;
-      currentModel?: string;
-    }
-  | { kind: "chats"; agentId: string; agentName: string }
-  | {
-      kind: "chat";
-      agentId: string;
-      agentName: string;
-      /** null → a brand-new conversation; the first send fills it in. */
-      chatId: string | null;
-      title?: string;
-    };
 
 interface NavState {
   stack: Screen[];
@@ -168,16 +153,6 @@ const LEGACY_STORAGE_KEY = "hermexvm.connection.contextvm.v2";
  * → hot-swap: keep the old client alive) from a genuine config change (→ full
  * teardown). Deep-equal on the relays array so reordering doesn't count.
  */
-function cachedRouteStack(route: CachedRoute | null): Screen[] {
-  if (!route || route.kind === "agents") return [{ kind: "agents" }];
-  const chats: Screen = {
-    kind: "chats",
-    agentId: route.agentId,
-    agentName: route.agentName,
-  };
-  if (route.kind === "chats") return [{ kind: "agents" }, chats];
-  return [{ kind: "agents" }, chats, route];
-}
 
 function sameConnection(a: HermesConfig, b: HermesConfig): boolean {
   if (a.privateKey !== b.privateKey) return false;
@@ -281,13 +256,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [stack, setStack] = useState<Screen[]>([{ kind: "connect" }]);
   const committedConfigRef = useRef<HermesConfig | null>(null);
-  const openChannel = useCallback(() => {
-    setStack((current) =>
-      current.at(-1)?.kind === "channel"
-        ? current
-        : [{ kind: "agents" }, { kind: "channel" }],
-    );
-  }, []);
+  const showChannel = useCallback(
+    (id: string) => setStack((current) => openChannel(current, id)),
+    [],
+  );
   const channel = useChannelController({
     config,
     client:
@@ -297,7 +269,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ? client
         : null,
     ready,
-    openChannel,
+    openChannel: showChannel,
   });
   const channelEngine = channel.engine;
   // Bumped to replace a failed transport with fresh relay sockets. Foreground
@@ -315,7 +287,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const activateRouteCache = useCallback(
     async (bridgeId: string) => {
       configureUiRouteCache(bridgeId, null, writeRouteCache);
-      await cacheRoute({ kind: "agents" });
+      await cacheRoute({ kind: "start" });
     },
     [writeRouteCache],
   );
@@ -677,9 +649,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (status === "connected") {
-      setStack((current) =>
-        current[0]?.kind === "connect" ? [{ kind: "agents" }] : current,
-      );
+      setStack((current) => (current[0]?.kind === "connect" ? START : current));
     } else if (!config && status === "idle") {
       setStack([{ kind: "connect" }]);
     }
@@ -708,9 +678,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const listener = CapApp.addListener("backButton", () => {
       setStack((current) => {
-        if (current.length > 1) return current.slice(0, -1);
-        void CapApp.exitApp();
-        return current;
+        const next = goBack(current);
+        if (!next) void CapApp.exitApp();
+        return next ?? current;
       });
     });
     return () => {
@@ -748,7 +718,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         : createStoredConnections(name?.trim() || "My bridge", next);
       if (!active || identityChanged) {
         await activateRouteCache(updated.activeId);
-        setStack([{ kind: "agents" }]);
+        setStack(START);
       }
       persistConnections(updated);
     },
@@ -762,7 +732,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         : createStoredConnections(name, next);
       void activateRouteCache(updated.activeId);
       persistConnections(updated);
-      setStack([{ kind: "agents" }]);
+      setStack(START);
     },
     [activateRouteCache, connections, persistConnections],
   );
@@ -793,7 +763,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const updated = updateBridgeProfile(connections, id, name, next);
       if (!identityUnchanged && id === connections.activeId) {
         await activateRouteCache(id);
-        setStack([{ kind: "agents" }]);
+        setStack(START);
       }
       persistConnections(updated);
     },
@@ -805,7 +775,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!connections || id === connections.activeId) return;
       void activateRouteCache(id);
       persistConnections(switchBridgeProfile(connections, id));
-      setStack([{ kind: "agents" }]);
+      setStack(START);
     },
     [activateRouteCache, connections, persistConnections],
   );
@@ -826,7 +796,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         clearUiRouteCache();
       }
       persistConnections(updated);
-      setStack([{ kind: updated ? "agents" : "connect" }]);
+      setStack(updated ? START : [{ kind: "connect" }]);
       if (!updated) {
         await deleteChannelData();
         return;
@@ -861,10 +831,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const top = stack[stack.length - 1];
     if (!top) return;
-    if (top.kind === "agents" || top.kind === "chats") {
+    if (top.kind === "chats") {
       void cacheRoute(top);
     } else if (top.kind === "chat" && top.chatId) {
       void cacheRoute({ ...top, chatId: top.chatId });
+    } else if (
+      top.kind === "channels" ||
+      top.kind === "channel" ||
+      top.kind === "agents"
+    ) {
+      void cacheRoute({ kind: "start" });
     }
   }, [stack]);
 

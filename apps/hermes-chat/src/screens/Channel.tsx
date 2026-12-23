@@ -7,12 +7,16 @@ import {
 } from "react";
 import { Capacitor } from "@capacitor/core";
 import { Share } from "@capacitor/share";
-import type { HermesChannelFile } from "@contexcgi/protocol";
+import {
+  HERMES_MAIN_CHANNEL_ID,
+  type HermesChannelFile,
+} from "@contexcgi/protocol";
 import {
   AttachmentChips,
   attachmentKind,
   formatFileSize,
 } from "../components/AttachmentChips";
+import { ChannelSheet } from "../components/ChannelSheet";
 import { FileUploader } from "../components/FileUploader";
 import { Markdown } from "../components/Markdown";
 import { MediaRenderer } from "../components/MediaRenderer";
@@ -35,7 +39,7 @@ import {
   type ModelSwitch,
 } from "../lib/channel-model";
 import { channelNative, hasNativeChannel } from "../lib/channel-native";
-import type { ChannelConnection } from "../lib/channel";
+import { channelView, type ChannelConnection } from "../lib/channel";
 import type { FileTransferDescriptor } from "../lib/api";
 import { useConnectionState } from "../lib/store";
 
@@ -231,7 +235,7 @@ const time = new Intl.DateTimeFormat(undefined, {
   timeStyle: "short",
 });
 
-export function ChannelScreen() {
+export function ChannelScreen({ id }: { id: string }) {
   const { engine, namespace, state, active } = useChannel();
   const {
     client: connected,
@@ -239,14 +243,20 @@ export function ChannelScreen() {
     waitForClient,
   } = useConnectionState();
   const client = transportReplacing ? null : connected;
-  const canSend = Boolean(
+  const view = channelView(state, id);
+  const { channel, agent, messages, replies } = view;
+  const isMain = id === HERMES_MAIN_CHANNEL_ID;
+  const online = Boolean(
     engine && client && state.availability === "available",
   );
+  const archived = Boolean(channel?.archivedAt);
+  const canSend = online && Boolean(channel) && !archived;
   const [text, setText] = useState("");
   const [files, setFiles] = useState<FileTransferDescriptor[]>([]);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
+  const [editing, setEditing] = useState(false);
   const [switchGlobal, setSwitchGlobal] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -256,6 +266,10 @@ export function ChannelScreen() {
     (file: FileTransferDescriptor) => setFiles((current) => [...current, file]),
     [],
   );
+
+  useEffect(() => {
+    void engine?.view(id).catch(() => {});
+  }, [engine, id]);
 
   useLayoutEffect(() => {
     const node = scroll.current;
@@ -267,11 +281,12 @@ export function ChannelScreen() {
     } else if (follow.current) {
       node.scrollTop = node.scrollHeight;
     }
-  }, [state.messages, state.replies]);
+  }, [state.messages, state.replies, state.viewed]);
 
   useEffect(() => {
-    if (atBottom && active) void engine?.markSeen().catch(() => {});
-  }, [active, atBottom, engine, state.cursor]);
+    if (atBottom && active && state.viewed === id)
+      void engine?.markSeen().catch(() => {});
+  }, [active, atBottom, engine, id, state.messages, state.viewed]);
 
   function loadOlder() {
     const node = scroll.current;
@@ -289,6 +304,7 @@ export function ChannelScreen() {
     setSaveError(null);
     try {
       await engine.enqueue(
+        id,
         text.trim(),
         files.map((file) => file.id),
       );
@@ -305,15 +321,14 @@ export function ChannelScreen() {
     }
   }
 
-  const { agent } = state;
-  const blocked = blockedSwitch(state);
+  const blocked = blockedSwitch(view);
 
   // The gateway serves the root profile, whose catalog the picker shows. What
   // that profile marks as current is its default, not this conversation's.
   const loadModels = useCallback(async () => {
     if (!client || !engine) throw new Error("Bridge is reconnecting");
     const options = await client.listModels({ agentId: "default" });
-    const current = engine.snapshot().agent;
+    const current = engine.snapshot().agents[id];
     return {
       model: current?.model ?? "",
       provider: current?.provider ?? "",
@@ -325,39 +340,59 @@ export function ChannelScreen() {
           isCurrent: provider.slug === current?.provider,
         })),
     };
-  }, [client, engine]);
+  }, [client, engine, id]);
 
   async function switchModel(target: ModelSwitch, stopFirst = false) {
     if (!engine) return;
     const command = modelCommand(target);
     follow.current = true;
-    await engine.enqueueInOrder(stopFirst ? ["/stop", command] : [command]);
+    await engine.enqueueInOrder(id, stopFirst ? ["/stop", command] : [command]);
   }
 
   return (
     <div className="screen chat-screen channel-screen">
       <TopBar
-        title="Channel"
-        subtitle="Messages between you and your agents"
+        title={channel?.name ?? id}
+        subtitle={
+          client && agent?.busy ? (
+            <span className="working-text">working…</span>
+          ) : isMain ? (
+            "Your main conversation"
+          ) : (
+            channel?.purpose
+          )
+        }
         back
         trailing={
-          state.availability === "unavailable" ? null : (
-            <button
-              type="button"
-              className="model-pill channel-model"
-              aria-label={
-                agent?.model
-                  ? `Model: ${modelLabel(agent.model)}. Switch model`
-                  : "Switch model"
-              }
-              disabled={!canSend}
-              onClick={() => {
-                setSwitchGlobal(false);
-                setPicking(true);
-              }}
-            >
-              {agent?.model ? modelLabel(agent.model) : "Model"}
-            </button>
+          state.availability === "unavailable" || archived ? null : (
+            <>
+              <button
+                type="button"
+                className="model-pill channel-model"
+                aria-label={
+                  agent?.model
+                    ? `Model: ${modelLabel(agent.model)}. Switch model`
+                    : "Switch model"
+                }
+                disabled={!canSend}
+                onClick={() => {
+                  setSwitchGlobal(false);
+                  setPicking(true);
+                }}
+              >
+                {agent?.model ? modelLabel(agent.model) : "Model"}
+              </button>
+              {isMain || !channel ? null : (
+                <button
+                  type="button"
+                  className="button secondary compact"
+                  disabled={!online}
+                  onClick={() => setEditing(true)}
+                >
+                  Edit
+                </button>
+              )}
+            </>
           )
         }
       />
@@ -371,17 +406,21 @@ export function ChannelScreen() {
           setAtBottom(follow.current);
         }}
       >
-        {!state.messages.length && !state.replies.length ? (
-          state.availability === "checking" && client ? (
+        {!messages.length && !replies.length ? (
+          !view.loaded || (state.availability === "checking" && client) ? (
             <Spinner />
           ) : (
             <EmptyState
               title={
                 state.availability === "unavailable"
                   ? "Channel unavailable"
-                  : "No channel messages yet"
+                  : "No messages yet"
               }
-              hint={client ? undefined : "Connect to the bridge to sync."}
+              hint={
+                client
+                  ? "Say what you need. Your main agent answers here and hires helpers if the work calls for them."
+                  : "Connect to the bridge to sync."
+              }
             />
           )
         ) : (
@@ -390,7 +429,7 @@ export function ChannelScreen() {
             role="log"
             aria-label="Channel messages"
           >
-            {state.hasOlder ? (
+            {view.hasOlder ? (
               <button
                 type="button"
                 className="button secondary compact"
@@ -399,7 +438,7 @@ export function ChannelScreen() {
                 Load older
               </button>
             ) : null}
-            {state.messages.map((message) => {
+            {messages.map((message) => {
               const side = message.from === "agent" ? "assistant" : "user";
               return (
                 <div
@@ -451,7 +490,7 @@ export function ChannelScreen() {
                 </div>
               );
             })}
-            {state.replies.map((reply) => (
+            {replies.map((reply) => (
               <div className="bubble-row user" key={reply.id}>
                 <article className="bubble user">
                   {reply.text ? <ClientText text={reply.text} /> : null}
@@ -505,52 +544,78 @@ export function ChannelScreen() {
           {saveError}
         </div>
       ) : null}
-      <form
-        className="composer"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void send();
-        }}
-      >
-        <div className="composer-field">
-          <textarea
-            aria-label="Reply to channel"
-            placeholder={client ? "Reply to channel…" : "Waiting for bridge…"}
-            rows={1}
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            readOnly={saving}
-          />
-          {connected ? (
-            <FileUploader
-              client={connected}
-              waitForClient={waitForClient}
-              onUploaded={onUploaded}
-              disabled={!canSend || saving}
-            />
-          ) : null}
-        </div>
-        <button
-          type="submit"
-          className="send-button"
-          disabled={!canSend || saving || (!text.trim() && !files.length)}
-          aria-label="Send reply"
-        >
-          <svg
-            width="21"
-            height="21"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden
+      {archived ? (
+        <div className="channel-archived" role="status">
+          <span>This channel is archived.</span>
+          <button
+            type="button"
+            className="button secondary compact"
+            disabled={!online}
+            onClick={() =>
+              void engine
+                ?.saveChannel({ id, archived: false })
+                .catch(() => setSaveError("Could not restore the channel."))
+            }
           >
-            <path d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13" />
-          </svg>
-        </button>
-      </form>
+            Restore
+          </button>
+        </div>
+      ) : (
+        <form
+          className="composer"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void send();
+          }}
+        >
+          <div className="composer-field">
+            <textarea
+              aria-label={`Message ${channel?.name ?? id}`}
+              placeholder={client ? "Message…" : "Waiting for bridge…"}
+              rows={1}
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              readOnly={saving}
+            />
+            {connected ? (
+              <FileUploader
+                client={connected}
+                waitForClient={waitForClient}
+                onUploaded={onUploaded}
+                disabled={!canSend || saving}
+              />
+            ) : null}
+          </div>
+          <button
+            type="submit"
+            className="send-button"
+            disabled={!canSend || saving || (!text.trim() && !files.length)}
+            aria-label="Send message"
+          >
+            <svg
+              width="21"
+              height="21"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <path d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13" />
+            </svg>
+          </button>
+        </form>
+      )}
+      {editing && engine && channel ? (
+        <ChannelSheet
+          channel={channel}
+          onClose={() => setEditing(false)}
+          onSave={(name, purpose) => engine.saveChannel({ id, name, purpose })}
+          onArchive={() => engine.saveChannel({ id, archived: true })}
+        />
+      ) : null}
       {picking ? (
         <ModelPicker
           agentId="default"
@@ -561,7 +626,7 @@ export function ChannelScreen() {
             ...(agent?.model && agent.provider
               ? [{ model: agent.model, provider: agent.provider }]
               : []),
-            ...recentSwitches(state.messages).filter(
+            ...recentSwitches(messages).filter(
               (item) =>
                 item.model !== agent?.model || item.provider !== agent.provider,
             ),

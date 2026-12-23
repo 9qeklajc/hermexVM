@@ -14,6 +14,7 @@ import {
   EMPTY_CHANNEL,
   openChannelDatabase,
   type ChannelClient,
+  type ChannelSnapshot,
 } from "./channel";
 import { deleteChannelFiles } from "./channel-file";
 import {
@@ -24,11 +25,26 @@ import {
   hasNativeChannel,
   runChannelNative,
 } from "./channel-native";
+import { HERMES_MAIN_CHANNEL_ID } from "@contexcgi/protocol";
 import type { HermesConfig } from "./api";
 
+const SYNC_MS = 60_000;
+const ACTIVE_SYNC_MS = 5_000;
+/** How long an unanswered message counts as about to be worked on. */
+const PICKUP_MS = 2 * 60_000;
 const PREFERENCE_KEY = "hermex.channel.backgroundNotifications";
 const emptySnapshot = () => EMPTY_CHANNEL;
 const noSubscription = () => () => {};
+
+/** Whether a turn runs or is about to; nothing announces its start and end. */
+function awaitsAgent({ summaries, agents }: ChannelSnapshot): boolean {
+  return (
+    Object.values(agents).some(({ busy }) => busy) ||
+    [...summaries.values()].some(
+      ({ last }) => last?.from === "client" && Date.now() - last.at < PICKUP_MS,
+    )
+  );
+}
 
 export const ChannelContext = createContext<ReturnType<
   typeof useChannelController
@@ -64,7 +80,7 @@ export function useChannelController({
   config: HermesConfig | null;
   client: ChannelClient | null;
   ready: boolean;
-  openChannel: () => void;
+  openChannel: (channel: string) => void;
 }) {
   const identity = useMemo(() => config && channelIdentity(config), [config]);
   // A string, so relay-only edits keep the engine and its history.
@@ -86,13 +102,18 @@ export function useChannelController({
   useEffect(() => {
     if (!engine) return;
     engine.setClient(client);
-    if (!client) return;
-    const timer = setInterval(() => void engine.trigger(), 60_000);
-    return () => {
-      clearInterval(timer);
-      engine.setClient(null);
-    };
+    return () => engine.setClient(null);
   }, [engine, client]);
+
+  const quick = active && awaitsAgent(state);
+  useEffect(() => {
+    if (!engine || !client) return;
+    const timer = setInterval(
+      () => void engine.trigger(),
+      quick ? ACTIVE_SYNC_MS : SYNC_MS,
+    );
+    return () => clearInterval(timer);
+  }, [engine, client, quick]);
 
   useEffect(() => {
     const listener = CapApp.addListener("appStateChange", ({ isActive }) => {
@@ -189,7 +210,7 @@ export function useChannelController({
   ]);
 
   const storeId = state.cursor?.storeId;
-  const seenSeq = state.seen?.seq ?? 0;
+  const { seen } = state;
   useEffect(() => {
     if (
       !hasNativeChannel ||
@@ -208,24 +229,24 @@ export function useChannelController({
         status.bridgePubkey === identity.bridgePubkey &&
         status.clientPubkey === identity.clientPubkey
       ) {
-        await channelNative.setSeen({ storeId, seq: seenSeq });
+        await channelNative.setSeen(seen ?? { storeId, seq: 0 });
       }
     }).catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [background, identity, nativeSeenReady, seenSeq, storeId]);
+  }, [background, identity, nativeSeenReady, seen, storeId]);
 
   useEffect(() => {
     if (!hasNativeChannel || !identity) return;
     const listener = channelNative.addListener(
       "channelTap",
-      ({ bridgePubkey, clientPubkey }) => {
+      ({ bridgePubkey, clientPubkey, channel }) => {
         if (
           bridgePubkey === identity.bridgePubkey &&
           clientPubkey === identity.clientPubkey
         ) {
-          openChannel();
+          openChannel(channel ?? HERMES_MAIN_CHANNEL_ID);
           void engine?.trigger();
         }
       },

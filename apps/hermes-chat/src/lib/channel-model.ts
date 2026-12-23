@@ -1,4 +1,8 @@
-import type { ChannelSnapshot } from "./channel";
+import type {
+  HermesChannelAgent,
+  HermesChannelMessage,
+} from "@contexcgi/protocol";
+import type { ChannelReply } from "./channel";
 
 /** A `/model` command, the only way to switch the gateway's conversation. */
 export type ModelSwitch = {
@@ -57,9 +61,28 @@ export function modelLabel(model: string): string {
 
 export const providerLabel = (slug: string) => slug.replace(/^custom:/, "");
 
+/** A message as one line of plain text for the channel list. */
+export function messagePreview({
+  from,
+  text,
+  files,
+}: HermesChannelMessage): string {
+  const target = from === "client" ? parseModelCommand(text) : undefined;
+  const line = target
+    ? `Switch to ${modelLabel(target.model)}`
+    : text
+        .slice(0, 400)
+        .replace(/```\w*|[*`]+/g, "")
+        .replace(/(^|\s)[#>|]+(?=\s)/g, " ")
+        .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+        .replace(/\s+/g, " ")
+        .trim() || files.map(({ name }) => name).join(", ");
+  return from === "client" ? `You: ${line}` : line;
+}
+
 /** The models switched to in the loaded messages, newest first. */
 export function recentSwitches(
-  messages: ChannelSnapshot["messages"],
+  messages: HermesChannelMessage[],
 ): ModelSwitch[] {
   const recent = new Map<string, ModelSwitch>();
   for (const message of [...messages].reverse()) {
@@ -80,8 +103,11 @@ export function blockedSwitch({
   agent,
   messages,
   replies,
-}: Pick<ChannelSnapshot, "agent" | "messages" | "replies">):
-  string | undefined {
+}: {
+  agent: HermesChannelAgent | null;
+  messages: HermesChannelMessage[];
+  replies: ChannelReply[];
+}): string | undefined {
   if (!agent?.busy || !agent.model || replies.length) return undefined;
   let index = messages.length - 1;
   while (index >= 0 && messages[index]?.from !== "client") index -= 1;

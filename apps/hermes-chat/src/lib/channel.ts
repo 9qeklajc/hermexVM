@@ -1,8 +1,12 @@
 import type { HermesChatClient } from "@contexcgi/client";
-import type {
-  HermesChannelAgent,
-  HermesChannelMessage,
-  HermesChannelSendInput,
+import {
+  HERMES_MAIN_CHANNEL_ID,
+  hermesChannelId,
+  type HermesChannel,
+  type HermesChannelAgent,
+  type HermesChannelMessage,
+  type HermesChannelSaveInput,
+  type HermesChannelSendInput,
 } from "@contexcgi/protocol";
 
 export const CHANNEL_WINDOW = 100;
@@ -10,24 +14,47 @@ const CHANNEL_TEXT_BYTES = 256 * 1024; // the bridge's limit
 
 export type ChannelClient = Pick<
   HermesChatClient,
-  "syncChannel" | "sendChannelMessage" | "readChannelFile"
+  "syncChannel" | "sendChannelMessage" | "readChannelFile" | "saveChannel"
 >;
 /** The signal aborts as soon as this client is replaced. */
 export type ChannelConnection = { client: ChannelClient; signal: AbortSignal };
 
 export type ChannelReply = HermesChannelSendInput & { at: number };
 type Cursor = { storeId: string; seq: number };
+/** Read up to `seq` in every channel, and further in the listed ones. */
+export type ChannelSeen = Cursor & { channels?: Record<string, number> };
+export type ChannelSummary = { last?: HermesChannelMessage; unread: number };
+/** What the bridge reported last; `seq` is the cursor for changes. */
+type KnownChannels = { seq: number; list: HermesChannel[] };
+
+export const MAIN_CHANNEL: HermesChannel = {
+  id: HERMES_MAIN_CHANNEL_ID,
+  name: "Main",
+  purpose: "",
+  createdAt: 0,
+  createdBy: "user",
+};
+const ONLY_MAIN = [MAIN_CHANNEL];
 export type ChannelSnapshot = {
   availability: "checking" | "available" | "unavailable";
   connection: ChannelConnection | null;
-  /** From the latest sync; null when the bridge does not report it. */
-  agent: HermesChannelAgent | null;
+  /** Whether the bridge has more than the main channel. */
+  multiple: boolean;
+  /** Archived ones included; always has the main channel. */
+  channels: HermesChannel[];
+  summaries: ReadonlyMap<string, ChannelSummary>;
+  /** By channel, from the latest sync; an unknown state is missing. */
+  agents: Readonly<Record<string, HermesChannelAgent>>;
   cursor: Cursor | null;
-  seen: Cursor | null;
+  seen: ChannelSeen | null;
+  /** The channel `messages` and `hasOlder` belong to; see view(). */
+  viewed: string;
   /** The most recent messages only; loadOlder() extends the window. */
   messages: HermesChannelMessage[];
   hasOlder: boolean;
+  /** In all channels that are not archived. */
   unread: number;
+  /** The outbox of every channel. */
   replies: ChannelReply[];
   sending: ReadonlySet<string>;
   /** Why the last attempt to send a reply failed, by reply id. */
@@ -37,9 +64,13 @@ export type ChannelSnapshot = {
 export const EMPTY_CHANNEL: ChannelSnapshot = {
   availability: "checking",
   connection: null,
-  agent: null,
+  multiple: false,
+  channels: ONLY_MAIN,
+  summaries: new Map(),
+  agents: {},
   cursor: null,
   seen: null,
+  viewed: HERMES_MAIN_CHANNEL_ID,
   messages: [],
   hasOlder: false,
   unread: 0,
@@ -47,6 +78,55 @@ export const EMPTY_CHANNEL: ChannelSnapshot = {
   sending: new Set(),
   errors: new Map(),
 };
+
+const channelOf = ({ channel }: { channel?: string }) =>
+  channel ?? HERMES_MAIN_CHANNEL_ID;
+
+export function seenSeq(seen: ChannelSeen | null, channel: string): number {
+  return Math.max(seen?.seq ?? 0, seen?.channels?.[channel] ?? 0);
+}
+
+/** The state as one channel's screen needs it. */
+export function channelView(state: ChannelSnapshot, id: string) {
+  const viewed = state.viewed === id;
+  return {
+    channel: state.channels.find((channel) => channel.id === id),
+    agent: state.agents[id] ?? null,
+    /** False while the window of another channel is being replaced. */
+    loaded:
+      viewed && (state.messages.length > 0 || !state.summaries.get(id)?.last),
+    messages: viewed ? state.messages : [],
+    hasOlder: viewed && state.hasOlder,
+    replies: state.replies.filter((reply) => channelOf(reply) === id),
+  };
+}
+
+/** Main first, then the channel with the latest activity. */
+export function channelList(state: ChannelSnapshot) {
+  const activity = (channel: HermesChannel) =>
+    Math.max(channel.createdAt, state.summaries.get(channel.id)?.last?.at ?? 0);
+  const sorted = [...state.channels].sort(
+    (a, b) =>
+      Number(b.id === HERMES_MAIN_CHANNEL_ID) -
+        Number(a.id === HERMES_MAIN_CHANNEL_ID) || activity(b) - activity(a),
+  );
+  return {
+    active: sorted.filter((channel) => !channel.archivedAt),
+    archived: sorted.filter((channel) => channel.archivedAt),
+  };
+}
+
+/** An id for a new channel that no known channel uses, archived or not. */
+export function newChannelId(name: string, channels: HermesChannel[]): string {
+  const taken = new Set(channels.map(({ id }) => id));
+  const base = hermesChannelId(name) || "channel";
+  let id = base;
+  for (let count = 2; taken.has(id); count++) {
+    const suffix = `-${count}`;
+    id = base.slice(0, 32 - suffix.length) + suffix;
+  }
+  return id;
+}
 
 function request<T>(value: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -60,15 +140,30 @@ const STORES = ["messages", "replies", "state"];
 
 /** One database per bridge and client identity. */
 export async function openChannelDatabase(namespace: string) {
-  const operation = indexedDB.open(`${DATABASE_PREFIX}${namespace}`, 1);
-  operation.onupgradeneeded = () => {
+  const operation = indexedDB.open(`${DATABASE_PREFIX}${namespace}`, 2);
+  operation.onupgradeneeded = ({ oldVersion }) => {
     const db = operation.result;
-    db.createObjectStore("messages", { keyPath: "seq" }).createIndex("from", [
-      "from",
-      "seq",
-    ]);
-    db.createObjectStore("replies", { keyPath: "id" });
-    db.createObjectStore("state");
+    let messages: IDBObjectStore;
+    if (oldVersion === 0) {
+      messages = db.createObjectStore("messages", { keyPath: "seq" });
+      db.createObjectStore("replies", { keyPath: "id" });
+      db.createObjectStore("state");
+    } else {
+      // Version 1 did not index messages by channel, and mostly had just one.
+      messages = operation.transaction!.objectStore("messages");
+      messages.deleteIndex("from");
+      const cursors = messages.openCursor();
+      cursors.onsuccess = () => {
+        const cursor = cursors.result;
+        if (!cursor) return;
+        const message = cursor.value as HermesChannelMessage;
+        if (!message.channel)
+          cursor.update({ ...message, channel: HERMES_MAIN_CHANNEL_ID });
+        cursor.continue();
+      };
+    }
+    messages.createIndex("channel", ["channel", "seq"]);
+    messages.createIndex("sender", ["channel", "from", "seq"]);
   };
   const db = await request(operation);
   // Let deleteChannelDatabase() proceed; later writes through this handle fail.
@@ -109,21 +204,29 @@ function write(
 
 function latestMessages(
   db: IDBDatabase,
+  channel: string,
   before?: number,
+  limit = CHANNEL_WINDOW,
 ): Promise<{ messages: HermesChannelMessage[]; hasOlder: boolean }> {
   return new Promise((resolve, reject) => {
     const messages: HermesChannelMessage[] = [];
     const cursors = db
       .transaction("messages")
       .objectStore("messages")
+      .index("channel")
       .openCursor(
-        before === undefined ? null : IDBKeyRange.upperBound(before, true),
+        IDBKeyRange.bound(
+          [channel],
+          [channel, before ?? Infinity],
+          false,
+          true,
+        ),
         "prev",
       );
     cursors.onerror = () => reject(cursors.error);
     cursors.onsuccess = () => {
       const cursor = cursors.result;
-      if (!cursor || messages.length === CHANNEL_WINDOW) {
+      if (!cursor || messages.length === limit) {
         resolve({ messages: messages.reverse(), hasOlder: Boolean(cursor) });
         return;
       }
@@ -157,13 +260,15 @@ function missingTool(error: unknown): boolean {
   );
 }
 
-/** A channel has one sync runner and one durable outbox per namespace. */
+/** One sync runner, cursor and durable outbox for all channels of a namespace. */
 export class ChannelSync {
   private state = EMPTY_CHANNEL;
   private listeners = new Set<() => void>();
   private replaced = new AbortController();
   private unsupportedClient: ChannelClient | null = null;
   private window = CHANNEL_WINDOW;
+  private known: KnownChannels = { seq: 0, list: ONLY_MAIN };
+  private summarizing = 0;
   private requested = false;
   private running: Promise<void> | null = null;
   private loaded: Promise<void>;
@@ -188,43 +293,87 @@ export class ChannelSync {
   private async load() {
     const db = await this.database;
     const stored = db.transaction(["state", "replies"]);
-    const [cursor, seen, replies, recent] = await Promise.all([
+    const [cursor, seen, known, replies] = await Promise.all([
       request<Cursor | undefined>(stored.objectStore("state").get("cursor")),
-      request<Cursor | undefined>(stored.objectStore("state").get("seen")),
+      request<ChannelSeen | undefined>(stored.objectStore("state").get("seen")),
+      request<KnownChannels | undefined>(
+        stored.objectStore("state").get("channels"),
+      ),
       request<ChannelReply[]>(stored.objectStore("replies").getAll()),
-      latestMessages(db),
     ]);
+    if (known) this.known = known;
     this.publish({
       cursor: cursor ?? null,
       seen: seen ?? null,
-      ...recent,
+      multiple: Boolean(known),
+      channels: this.known.list,
       replies: replies.sort((a, b) => a.at - b.at),
     });
-    await this.countUnread(db);
+    await this.readWindow(db);
+    await this.summarize(db);
   }
 
-  private async countUnread(db: IDBDatabase) {
-    let seen: Cursor | null;
-    let unread: number;
-    do {
-      seen = this.state.seen;
-      unread = await request(
-        db
-          .transaction("messages")
-          .objectStore("messages")
-          .index("from")
-          .count(
-            IDBKeyRange.bound(["agent", seen?.seq ?? 0], ["agent", []], true),
-          ),
-      );
-    } while (seen !== this.state.seen);
-    this.publish({ unread });
+  private async readWindow(db: IDBDatabase) {
+    const { viewed } = this.state;
+    const recent = await latestMessages(db, viewed);
+    if (viewed !== this.state.viewed) return;
+    // A sync may have added newer messages while this window was read.
+    const last = recent.messages.at(-1)?.seq ?? 0;
+    const newer = this.state.messages.filter(({ seq }) => seq > last);
+    this.publish({
+      messages: [...recent.messages, ...newer],
+      hasOlder: recent.hasOlder,
+    });
+  }
+
+  /** Point `messages` at this channel. */
+  async view(channel: string) {
+    if (channel === this.state.viewed) return;
+    this.window = CHANNEL_WINDOW;
+    this.publish({ viewed: channel, messages: [], hasOlder: false });
+    await this.loaded;
+    await this.readWindow(await this.database);
+  }
+
+  /** Call after every change of the messages, the channels or `seen`. */
+  private async summarize(db: IDBDatabase) {
+    const run = ++this.summarizing;
+    const { channels, seen } = this.state;
+    const index = db
+      .transaction("messages")
+      .objectStore("messages")
+      .index("sender");
+    const summaries = new Map(
+      await Promise.all(
+        channels.map(async ({ id }): Promise<[string, ChannelSummary]> => {
+          const [{ messages }, unread] = await Promise.all([
+            latestMessages(db, id, undefined, 1),
+            request(
+              index.count(
+                IDBKeyRange.bound(
+                  [id, "agent", seenSeq(seen, id)],
+                  [id, "agent", []],
+                  true,
+                ),
+              ),
+            ),
+          ]);
+          return [id, { last: messages[0], unread }];
+        }),
+      ),
+    );
+    if (run !== this.summarizing) return; // A later change is being counted.
+    let unread = 0;
+    for (const { id, archivedAt } of channels)
+      if (!archivedAt) unread += summaries.get(id)?.unread ?? 0;
+    this.publish({ summaries, unread });
   }
 
   async loadOlder() {
+    const { viewed, hasOlder } = this.state;
     const first = this.state.messages[0];
-    if (!first || !this.state.hasOlder) return;
-    const older = await latestMessages(await this.database, first.seq);
+    if (!first || !hasOlder) return;
+    const older = await latestMessages(await this.database, viewed, first.seq);
     // A sync or a second tap moved the window while this page was read.
     if (this.state.messages[0] !== first) return;
     this.window += older.messages.length;
@@ -287,7 +436,11 @@ export class ChannelSync {
     while (!signal.aborted) {
       const previous = this.state.cursor;
       const after = previous?.seq ?? 0;
-      const page = await untilReplaced(client.syncChannel(after), signal);
+      const channelsAfter = this.known.seq;
+      const page = await untilReplaced(
+        client.syncChannel(after, channelsAfter),
+        signal,
+      );
       if (
         !page.storeId ||
         !Number.isSafeInteger(page.latestSeq) ||
@@ -300,12 +453,16 @@ export class ChannelSync {
         await write(db, (transaction) => {
           transaction.objectStore("messages").clear();
           transaction.objectStore("state").delete("seen");
+          transaction.objectStore("state").delete("channels");
           transaction.objectStore("state").put(cursor, "cursor");
         });
         this.window = CHANNEL_WINDOW;
+        this.known = { seq: 0, list: ONLY_MAIN };
         this.publish({
           cursor,
           seen: null,
+          channels: ONLY_MAIN,
+          summaries: new Map(),
           messages: [],
           hasOlder: false,
           unread: 0,
@@ -326,28 +483,59 @@ export class ChannelSync {
       if (seq > page.latestSeq || (seq === after && seq < page.latestSeq)) {
         throw new Error("Channel page did not advance");
       }
+      const changed = page.channels ?? [];
+      if (changed.length && !((page.channelsSeq ?? 0) > channelsAfter)) {
+        throw new Error("Channel list did not advance");
+      }
+      const known: KnownChannels = changed.length
+        ? {
+            seq: page.channelsSeq!,
+            list: [
+              ...this.known.list.filter(
+                ({ id }) => !changed.some((channel) => channel.id === id),
+              ),
+              ...changed,
+            ],
+          }
+        : this.known;
       const cursor = { storeId: page.storeId, seq };
+      // Older bridges only have the main channel and do not name it.
+      const received = page.messages.map((message) => ({
+        ...message,
+        channel: channelOf(message),
+      }));
       const delivered = new Set(
-        page.messages
+        received
           .filter((message) => message.from === "client")
           .map((message) => message.id),
       );
-      if (!previous || seq > after) {
+      if (!previous || seq > after || changed.length) {
         // One transaction: a committed cursor can never get ahead of its messages.
         await write(db, (transaction) => {
           const messages = transaction.objectStore("messages");
-          for (const message of page.messages) messages.put(message);
+          for (const message of received) messages.put(message);
           for (const id of delivered)
             transaction.objectStore("replies").delete(id);
           transaction.objectStore("state").put(cursor, "cursor");
+          if (changed.length)
+            transaction.objectStore("state").put(known, "channels");
         });
       }
-      const messages = page.messages.length
-        ? [...this.state.messages, ...page.messages]
+      this.known = known;
+      const multiple = page.channelsSeq !== undefined;
+      const shown = received.filter(
+        ({ channel }) => channel === this.state.viewed,
+      );
+      const messages = shown.length
+        ? [...this.state.messages, ...shown]
         : this.state.messages;
       this.publish({
         availability: "available",
-        agent: page.agent ?? null,
+        multiple,
+        channels: multiple ? known.list : ONLY_MAIN,
+        agents:
+          page.agents ??
+          (page.agent ? { [HERMES_MAIN_CHANNEL_ID]: page.agent } : {}),
         cursor,
         messages:
           messages.length > this.window
@@ -356,46 +544,62 @@ export class ChannelSync {
         hasOlder: this.state.hasOlder || messages.length > this.window,
         replies: this.state.replies.filter((reply) => !delivered.has(reply.id)),
       });
-      if (page.messages.length) await this.countUnread(db);
-      if (seq >= page.latestSeq) return;
+      if (received.length || changed.length) await this.summarize(db);
+      if (seq >= page.latestSeq && !changed.length) return;
     }
   }
 
+  /** Mark the viewed channel as read up to its latest message. */
   async markSeen() {
-    const cursor = this.state.cursor;
-    if (
-      !cursor ||
-      (this.state.seen?.storeId === cursor.storeId &&
-        this.state.seen.seq >= cursor.seq)
-    )
-      return;
+    const { cursor, viewed, messages } = this.state;
+    const latest = messages.at(-1)?.seq ?? 0;
+    if (!cursor || seenSeq(this.state.seen, viewed) >= latest) return;
     const db = await this.database;
     if (cursor.storeId !== this.state.cursor?.storeId) return;
-    await write(db, (transaction) =>
-      transaction.objectStore("state").put(cursor, "seen"),
-    );
-    if (
-      this.state.cursor?.storeId === cursor.storeId &&
-      (this.state.seen?.seq ?? -1) < cursor.seq
-    ) {
-      this.publish({ seen: cursor });
-      await this.countUnread(db);
-    }
+    let seen: ChannelSeen = { storeId: cursor.storeId, seq: 0 };
+    // Read and written in one transaction: another channel may be marked too.
+    await write(db, (transaction) => {
+      const state = transaction.objectStore("state");
+      const stored = state.get("seen") as IDBRequest<ChannelSeen | undefined>;
+      stored.onsuccess = () => {
+        if (stored.result?.storeId === cursor.storeId) seen = stored.result;
+        const channels = {
+          ...seen.channels,
+          [viewed]: Math.max(latest, seenSeq(seen, viewed)),
+        };
+        seen = { ...seen, channels };
+        state.put(seen, "seen");
+      };
+    });
+    if (this.state.cursor?.storeId !== cursor.storeId) return;
+    this.publish({ seen });
+    await this.summarize(db);
   }
 
-  async enqueue(text: string, fileIds: string[]) {
+  /** Create or change a channel; settles when it shows in `channels`. */
+  async saveChannel(input: HermesChannelSaveInput): Promise<void> {
+    const { connection } = this.state;
+    if (!connection) throw new Error("Connect to the bridge first.");
+    await untilReplaced(
+      connection.client.saveChannel(input),
+      connection.signal,
+    );
+    await this.trigger();
+  }
+
+  async enqueue(channel: string, text: string, fileIds: string[]) {
     if (new TextEncoder().encode(text).length > CHANNEL_TEXT_BYTES) {
       throw new RangeError("This reply is over the 256 KB limit. Shorten it.");
     }
-    await this.save([{ text, fileIds }]);
+    await this.save([{ channel, text, fileIds }]);
   }
 
   /** Save all at once; each is sent only after the previous one arrived. */
-  async enqueueInOrder(texts: string[]) {
-    await this.save(texts.map((text) => ({ text, fileIds: [] })));
+  async enqueueInOrder(channel: string, texts: string[]) {
+    await this.save(texts.map((text) => ({ channel, text, fileIds: [] })));
   }
 
-  private async save(items: Pick<ChannelReply, "text" | "fileIds">[]) {
+  private async save(items: Omit<ChannelReply, "id" | "at">[]) {
     await this.loaded;
     const now = Date.now();
     const replies = items.map((item, index): ChannelReply => ({
@@ -419,11 +623,15 @@ export class ChannelSync {
     const reply = this.state.replies.find((item) => item.id === id);
     if (!connection || !reply || this.state.sending.has(id)) return false;
     const { text, fileIds } = reply;
+    const channel = channelOf(reply);
     this.publish({ sending: new Set([...this.state.sending, id]) });
     let error: string | null = null;
     try {
+      // An older bridge would store it in the main channel.
+      if (channel !== HERMES_MAIN_CHANNEL_ID && !this.state.multiple)
+        throw new Error("This bridge only has the main channel");
       await untilReplaced(
-        connection.client.sendChannelMessage({ id, text, fileIds }),
+        connection.client.sendChannelMessage({ id, channel, text, fileIds }),
         connection.signal,
       );
       // Keep the durable reply until sync commits the corresponding message.
