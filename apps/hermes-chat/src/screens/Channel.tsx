@@ -33,6 +33,12 @@ import { Markdown } from "../components/Markdown";
 import { MediaRenderer } from "../components/MediaRenderer";
 import { MessageActions, useMessagePress } from "../components/MessageActions";
 import { ModelPicker } from "../components/ModelPicker";
+import {
+  SpeechAction,
+  SpeechStatus,
+  useNewReplies,
+  useReader,
+} from "../components/SpeechControls";
 import { EmptyState, Spinner, TopBar } from "../components/ui";
 import { VoiceRecorder } from "../components/VoiceRecorder";
 import { useChannel } from "../lib/channel-context";
@@ -317,11 +323,6 @@ function MessageBubble({
   );
 }
 
-import {
-  useReader,
-  SpeechAction,
-  SpeechStatus,
-} from "../components/SpeechControls";
 const time = new Intl.DateTimeFormat(undefined, {
   dateStyle: "short",
   timeStyle: "short",
@@ -338,46 +339,7 @@ export function ChannelScreen({ id }: { id: string }) {
   const view = channelView(state, id);
   const { channel, agent, messages, replies } = view;
   const reader = useReader(`${namespace}:${id}`);
-  const live = useRef<{ store: string; seq: number; since: number } | null>(
-    null,
-  );
-  useEffect(() => {
-    const reset = () => {
-      live.current = null;
-    };
-    reset();
-    document.addEventListener("visibilitychange", reset);
-    return () => document.removeEventListener("visibilitychange", reset);
-  }, [client, active, id, namespace]);
-  useEffect(() => {
-    const cursor = state.cursor;
-    const prev = live.current;
-    if (
-      !active ||
-      document.hidden ||
-      !client ||
-      state.viewed !== id ||
-      !cursor
-    ) {
-      live.current = null;
-      return;
-    }
-    live.current = {
-      store: cursor.storeId,
-      seq: cursor.seq,
-      since: prev?.store === cursor.storeId ? prev.since : Date.now(),
-    };
-    if (!prev || prev.store !== cursor.storeId) return;
-    const fresh = messages.filter(
-      (m) =>
-        m.seq > prev.seq &&
-        m.at >= prev.since &&
-        m.from === "agent" &&
-        m.text.trim(),
-    );
-    if (fresh.length)
-      void reader.read(fresh.map((m) => m.text).join("\n"), true);
-  }, [active, client, id, messages, reader.read, state.cursor, state.viewed]);
+  useNewReplies(state, id, active && Boolean(client), reader.readNew);
   const isMain = id === HERMES_MAIN_CHANNEL_ID;
   const online = Boolean(
     engine && client && state.availability === "available",
@@ -776,6 +738,7 @@ export function ChannelScreen({ id }: { id: string }) {
           </div>
         )}
       </div>
+      <SpeechStatus reader={reader} />
       {replyTarget && !archived ? (
         <ReplyPreview
           target={replyTarget}
@@ -865,7 +828,6 @@ export function ChannelScreen({ id }: { id: string }) {
           </button>
         </form>
       )}
-      <SpeechStatus reader={reader} />
       {selected ? (
         <MessageActions onClose={() => setSelected(null)}>
           {selected.author !== "You" && (

@@ -55,9 +55,9 @@ import {
 import { Markdown } from "../components/Markdown";
 import { MediaGeneratorModal } from "../components/MediaGeneratorModal";
 import {
-  useReader,
   SpeechAction,
   SpeechStatus,
+  useReader,
 } from "../components/SpeechControls";
 import { formatBridgeMediaMarkdown } from "../components/MediaRenderer";
 import { ChatContextCare } from "../components/ContextCare";
@@ -204,10 +204,8 @@ export function ChatScreen({
     useConnectionState();
   const activity = useActivity();
   const nav = useNav();
-  const { read: readReply, ...readerState } = useReader(
-    `${activeBridgeId}:${agentId}:${initialChatId}`,
-  );
-  const reader = { ...readerState, read: readReply };
+  const reader = useReader(`${activeBridgeId}:${agentId}:${initialChatId}`);
+  const { readNew } = reader;
   const canMutate = canUseRetainedTransport(true, transportReplacing);
   const queryClient = useQueryClient();
   const [chat, setChat] = useState<ChatViewState | null>(() => {
@@ -462,6 +460,7 @@ export function ChatScreen({
             const history = await fetchFreshHistory(chatId).catch(() => null);
             if (history) {
               applyHistory(history);
+              if (chatIdRef.current === chatId) readNew(result.text);
               return;
             }
             await sleep(3000);
@@ -490,7 +489,7 @@ export function ChatScreen({
         }
       }
     },
-    [agentId, applyHistory, canMutate, client, fetchFreshHistory],
+    [agentId, applyHistory, canMutate, client, fetchFreshHistory, readNew],
   );
 
   /**
@@ -895,7 +894,7 @@ export function ChatScreen({
             isClientCurrent(client) &&
             chatIdRef.current === sendResult.chatId
           )
-            void readReply(sendResult.text, true);
+            readNew(sendResult.text);
         }
         // A stalled or errored stream may still have a live turn on the bridge.
         // Recover from history instead of freezing until the user leaves and
@@ -941,6 +940,8 @@ export function ChatScreen({
       }
     },
     [
+      readNew,
+      isClientCurrent,
       canMutate,
       client,
       agentId,
@@ -1572,6 +1573,7 @@ export function ChatScreen({
           ))}
         </div>
       ) : null}
+      <SpeechStatus reader={reader} />
       <div className="composer">
         <div className="composer-field">
           <textarea
@@ -1620,7 +1622,6 @@ export function ChatScreen({
           </button>
         )}
       </div>
-      <SpeechStatus reader={reader} />
       {canMutate && selectedMessage ? (
         <MessageActions onClose={() => setSelectedMessage(null)}>
           {selectedMessage.kind === "assistant" && (

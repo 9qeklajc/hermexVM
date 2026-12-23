@@ -30,6 +30,18 @@ describe("media url classification and formatting", () => {
     expect(classifyMediaUrl("https://example.com/article")).toBeNull();
   });
 
+  it("recognizes audio attachments without changing video handling", () => {
+    expect(classifyMediaUrl("hermex-file://clip%201.opus")).toEqual({
+      kind: "audio",
+      fileId: "clip 1.opus",
+    });
+    expect(classifyMediaUrl("https://example.org/clip.mp3?q=2")).toEqual({
+      kind: "audio",
+    });
+    expect(classifyMediaUrl("data:audio/wav;base64,AAAA")).toEqual({
+      kind: "audio",
+    });
+  });
   it("formats bridge media markdown safely", () => {
     expect(formatBridgeMediaMarkdown("clip 1.mp4", "a [cool] video")).toBe(
       "![a cool video](hermex-file://clip%201.mp4)",

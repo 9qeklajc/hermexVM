@@ -6,6 +6,7 @@ import {
   type HermesTranscriptionCapabilities,
   type HermesTranscriptionLanguage,
 } from "@contexcgi/client";
+import { getSpeechOutput } from "../lib/speech";
 import {
   blobToBase64,
   formatBytes,
@@ -338,6 +339,7 @@ export function VoiceRecorder({
     // "requesting" state.
     if (startingRef.current) return;
     startingRef.current = true;
+    void getSpeechOutput().stop(); // Not into the recording.
     lastRecordingRef.current = null;
     void clearVoiceDraft(draftKey).catch(() => undefined);
     setPhase("requesting");
