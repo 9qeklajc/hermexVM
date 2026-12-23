@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { bridgeDataRoot } from "./data-root.js";
 
 const usage =
-  "Usage: hermex send TEXT [--file FILE] [--from NAME] [--id KEY] | hermex listen [--after SEQ] | hermex status";
+  "Usage: hermex send TEXT [--file FILE] [--from NAME] [--id KEY] | hermex listen [--after SEQ] [--store ID] | hermex status";
 
 class UsageError extends Error {}
 
@@ -39,7 +39,7 @@ function parseCommand([command, ...args]: string[]) {
     if (command === "listen") {
       const { values } = parseArgs({
         args,
-        options: { after: { type: "string" } },
+        options: { after: { type: "string" }, store: { type: "string" } },
       });
       const after =
         values.after === undefined ? undefined : Number(values.after);
@@ -47,7 +47,7 @@ function parseCommand([command, ...args]: string[]) {
         after === undefined ||
         (/^\d+$/.test(values.after ?? "") && Number.isSafeInteger(after))
       ) {
-        return { command, after } as const;
+        return { command, after, storeId: values.store } as const;
       }
     }
     if (command === "status" && args.length === 0) return { command } as const;
@@ -81,20 +81,16 @@ async function main(): Promise<void> {
   try {
     if (args.command === "send") {
       const id = args.id ?? randomUUID();
-      const message =
-        store.get(id) ??
-        (await store.send(
-          {
-            id,
-            from: "agent",
-            ...(args.sender ? { sender: args.sender } : {}),
-            text:
-              args.text === "-"
-                ? await readStdin(CHANNEL_TEXT_BYTES)
-                : args.text,
-          },
-          () => args.paths.map((path) => ({ path })),
-        ));
+      const message = await store.send(
+        {
+          id,
+          from: "agent",
+          ...(args.sender ? { sender: args.sender } : {}),
+          text:
+            args.text === "-" ? await readStdin(CHANNEL_TEXT_BYTES) : args.text,
+        },
+        () => args.paths.map((path) => ({ path })),
+      );
       await printJson({ id: message.id, seq: message.seq });
     } else if (args.command === "status") {
       await printJson({
@@ -103,6 +99,10 @@ async function main(): Promise<void> {
         clients: store.clients(),
       });
     } else {
+      if (args.storeId !== undefined && args.storeId !== store.storeId)
+        throw new Error(
+          `Channel store mismatch: expected ${args.storeId}, found ${store.storeId}`,
+        );
       let after = args.after ?? store.latestSeq();
       for (;;) {
         const messages = store.replies(after);
@@ -114,7 +114,7 @@ async function main(): Promise<void> {
       }
     }
   } finally {
-    store.close();
+    await store.close();
   }
 }
 

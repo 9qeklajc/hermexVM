@@ -173,7 +173,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     injectClientPubkey: true,
   });
 
-  const channelStore = new ChannelStore(dataRoot);
+  const channelStore = new ChannelStore(dataRoot, "bridge");
   registerChannelTools(server, channelStore, fileTransferRegistry);
   const doorbell = new ChannelDoorbell(
     channelStore,
@@ -187,7 +187,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     await relayPool.watchDelivery(signer, publicKey);
   } catch (error) {
     doorbell.close();
-    channelStore.close();
+    await channelStore.close();
     await relayPool.disconnect();
     throw error;
   }
@@ -200,8 +200,9 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     transcription,
     close: async () => {
       doorbell.close();
+      // Drain while clients can still receive the replies to their sends.
+      await channelStore.close();
       await server.close();
-      channelStore.close();
       await gateway.stop();
       uploadBuffer.dispose();
     },

@@ -25,6 +25,7 @@ import type {
   FileTransferUploadId,
   ListFileTransfersRequest,
 } from "@contexcgi/protocol";
+import { inferMimeType } from "./mime.js";
 
 export type FileTransferManifest = Partial<
   Pick<
@@ -269,6 +270,22 @@ export class FileTransferRegistry {
     if (!stats.isFile() || !this.acceptFilename(path)) return undefined;
     const requestedId = relative(this.root, requestedPath).split(sep).join("/");
     return this.describeFile(path, requestedId);
+  }
+
+  /**
+   * Resolve a finished upload for the client that made it. Uploads accept any
+   * filename, so the browsing filter behind `get` does not apply here.
+   */
+  async getUpload(
+    id: string,
+    uploadedBy: string,
+  ): Promise<{ path: string; name: string; mimeType: string } | undefined> {
+    const path = await this.resolveExistingPath(id);
+    if (!path || !(await stat(path)).isFile()) return undefined;
+    const manifest = await readManifest(path);
+    if (manifest.metadata?.uploadedBy !== uploadedBy) return undefined;
+    const name = basename(path);
+    return { path, name, mimeType: manifest.mimeType ?? inferMimeType(name) };
   }
 
   async readContentBase64(id: string): Promise<string | undefined> {
@@ -1004,32 +1021,6 @@ function inferCategory(filename: string): FileTransferCategory {
     return "image";
   }
   return "other";
-}
-
-function inferMimeType(filename: string): string {
-  const lower = filename.toLowerCase();
-  if (lower.endsWith(".apk") || lower.endsWith(".aab")) {
-    return "application/vnd.android.package-archive";
-  }
-  if (lower.endsWith(".zip")) return "application/zip";
-  if (lower.endsWith(".tar.gz")) return "application/gzip";
-  if (lower.endsWith(".gz")) return "application/gzip";
-  if (lower.endsWith(".dmg")) return "application/x-apple-diskimage";
-  if (lower.endsWith(".exe"))
-    return "application/vnd.microsoft.portable-executable";
-  if (lower.endsWith(".pdf")) return "application/pdf";
-  if (lower.endsWith(".md")) return "text/markdown";
-  if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
-  if (lower.endsWith(".3gp")) return "video/3gpp";
-  if (lower.endsWith(".m4a")) return "audio/mp4";
-  if (lower.endsWith(".aac")) return "audio/aac";
-  if (lower.endsWith(".amr")) return "audio/amr";
-  if (lower.endsWith(".heic")) return "image/heic";
-  if (lower.endsWith(".heif")) return "image/heif";
-  if (lower.endsWith(".mp3")) return "audio/mpeg";
-  if (lower.endsWith(".png")) return "image/png";
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-  return "application/octet-stream";
 }
 
 function isUploadId(value: string): boolean {

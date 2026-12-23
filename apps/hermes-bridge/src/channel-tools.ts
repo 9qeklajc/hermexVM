@@ -38,9 +38,9 @@ export function registerChannelTools(
         limit: z.number().int().positive().default(50),
       },
     },
-    (args, extra) =>
+    async (args, extra) =>
       structured(
-        store.sync(requireClientPubkey(extra), args.after, args.limit),
+        await store.sync(requireClientPubkey(extra), args.after, args.limit),
       ),
   );
   server.registerTool(
@@ -57,24 +57,13 @@ export function registerChannelTools(
     async ({ id, text, fileIds }, extra) => {
       const pubkey = requireClientPubkey(extra);
       const message = await store.send(
-        { id, text, from: "client" },
+        { id, text, from: "client", clientPubkey: pubkey },
         async () => {
           const sources = [];
           for (const fileId of fileIds ?? []) {
-            const file = await registry?.get(fileId);
-            const path = file?.metadata?.absolutePath;
-            if (
-              !file ||
-              typeof path !== "string" ||
-              file.metadata?.uploadedBy !== pubkey
-            ) {
-              throw new Error(`Channel upload not found: ${fileId}`);
-            }
-            sources.push({
-              path,
-              name: file.filename,
-              mimeType: file.mimeType,
-            });
+            const upload = await registry?.getUpload(fileId, pubkey);
+            if (!upload) throw new Error(`Channel upload not found: ${fileId}`);
+            sources.push(upload);
           }
           return sources;
         },
