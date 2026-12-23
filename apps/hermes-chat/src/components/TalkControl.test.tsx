@@ -47,7 +47,9 @@ const send = vi.fn((_text: string, accepted: () => void) => {
   return new Promise<never>(() => {});
 });
 const stopTask = vi.fn();
-const clarify = vi.fn(async (_id: string, _answer: string) => true);
+const clarify = vi.fn<Parameters<typeof ChatTalk>[0]["onClarify"]>(
+  async () => true,
+);
 const render = (
   props: Partial<Parameters<typeof ChatTalk>[0]> = {},
   chat: ChatViewState = emptyChat(),
