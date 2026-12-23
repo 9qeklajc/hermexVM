@@ -242,8 +242,8 @@ public class WakePlugin extends Plugin {
                 // The app would take the sound for speech.
                 if (after > PAUSE_STEPS && after <= PAUSE_STEPS + 4 && loudest < QUIET) continue;
                 JSArray levels = new JSArray();
-                levels.put(first);
-                levels.put(second);
+                levels.put(Double.valueOf(first));
+                levels.put(Double.valueOf(second));
                 notifyListeners("level", new JSObject().put("levels", levels));
                 if (audio.seconds() > MAX_SECONDS) end("microphone");
             }
