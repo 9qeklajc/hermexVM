@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseBridgeAllowlist } from "@contexcgi/bridge-auth";
+import { bridgeDataRoot } from "./data-root.js";
 import type { WhisperTranscriptionConfig } from "./transcription.js";
 
 function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
@@ -102,9 +103,7 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
   const hermesHome = env.HERMES_HOME?.trim() || join(homedir(), ".hermes");
   const agentRoot =
     env.HERMES_AGENT_ROOT?.trim() || join(hermesHome, "hermes-agent");
-  const dataRoot =
-    env.HERMES_BRIDGE_DATA_ROOT?.trim() ||
-    join(homedir(), ".hermes-bridge", "data");
+  const dataRoot = bridgeDataRoot(env);
   const fileTransferRoot =
     env.HERMES_BRIDGE_FILE_TRANSFER_ROOT?.trim() ||
     join(homedir(), ".hermes-bridge", "files");

@@ -631,13 +631,13 @@ export function registerHermesTools(
   config: HermesToolsConfig,
   transcription: WhisperTranscriptionService,
   uploadBuffer: ChunkedUploadBuffer,
+  tracker = new ActivityTracker(),
 ): void {
   instrumentToolLogging(server);
   const live = new LiveSessions();
   const turnTimeoutMs = config.turnTimeoutMs ?? 30 * 60_000;
   const keepaliveMs = config.keepaliveMs ?? 25_000;
   const maxStreamLifetimeMs = config.maxStreamLifetimeMs ?? 60 * 60_000;
-  const tracker = new ActivityTracker();
   const handoffStore = config.handoffStore;
   const reservations = new TurnReservations();
   const releaseBySid = new Map<string, () => void>();

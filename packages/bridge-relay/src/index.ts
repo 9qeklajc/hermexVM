@@ -1,4 +1,5 @@
-import { ApplesauceRelayPool } from "@contextvm/sdk";
+import { randomUUID } from "node:crypto";
+import { ApplesauceRelayPool, type PrivateKeySigner } from "@contextvm/sdk";
 import type { ApplesauceRelayPoolOptions } from "@contextvm/sdk";
 
 /**
@@ -19,7 +20,10 @@ import type { ApplesauceRelayPoolOptions } from "@contextvm/sdk";
 const DEGRADED_CHECK_INTERVAL_MS = 60_000;
 const DEGRADED_CHECKS_BEFORE_REBUILD = 3;
 const REBUILD_COOLDOWN_MS = 10 * 60_000;
-const HEARTBEAT_EVERY_N_CHECKS = 30;
+const DELIVERY_CHECK_INTERVAL_MS = 5 * 60_000;
+const DELIVERY_TIMEOUT_MS = 10_000;
+const DELIVERY_FAILURES_BEFORE_REBUILD = 3;
+const DELIVERY_PROBE_KIND = 21059;
 
 /** The private SDK internals the watchdog reads. Kept to the minimum and
  * accessed defensively so an SDK upgrade degrades to a no-op, not a crash. */
@@ -35,7 +39,11 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
   private watchdogTimer?: ReturnType<typeof setInterval>;
   private degradedChecks = 0;
   private lastWatchdogRebuildAt = 0;
-  private checksSinceHeartbeat = 0;
+  private deliveryTimer?: ReturnType<typeof setInterval>;
+  private stopDeliverySubscription?: () => void;
+  private deliveryProbe?: { id: string; finish: (delivered: boolean) => void };
+  private deliveryFailures = 0;
+  private deliveryDegraded = false;
   private warnedInternalsMismatch = false;
 
   constructor(relayUrls: string[], opts?: ApplesauceRelayPoolOptions) {
@@ -52,7 +60,106 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = undefined;
     }
+    if (this.deliveryTimer) clearInterval(this.deliveryTimer);
+    this.deliveryTimer = undefined;
+    this.deliveryProbe?.finish(false);
+    this.stopDeliverySubscription?.();
+    this.stopDeliverySubscription = undefined;
     await super.disconnect();
+  }
+
+  async watchDelivery(
+    signer: Pick<PrivateKeySigner, "signEvent">,
+    pubkey: string,
+  ): Promise<void> {
+    // Keep a long-lived subscription, so a fresh REQ cannot mask old subscriptions going deaf.
+    this.stopDeliverySubscription = await this.subscribe(
+      [{ kinds: [DELIVERY_PROBE_KIND], authors: [pubkey], "#p": [pubkey] }],
+      (event) => {
+        if (event.id === this.deliveryProbe?.id)
+          this.deliveryProbe.finish(true);
+      },
+    );
+    this.deliveryTimer = setInterval(() => {
+      void this.checkDelivery(signer, pubkey);
+    }, DELIVERY_CHECK_INTERVAL_MS);
+    this.deliveryTimer.unref?.();
+  }
+
+  private async checkDelivery(
+    signer: Pick<PrivateKeySigner, "signEvent">,
+    pubkey: string,
+  ): Promise<void> {
+    const pool = this.internals();
+    const isConnected = () =>
+      pool?.relays?.some((relay) => relay.connected) && !pool.rebuildInFlight;
+    if (!isConnected()) {
+      this.deliveryFailures = 0;
+      return;
+    }
+    let delivered = false;
+    try {
+      const event = await signer.signEvent({
+        kind: DELIVERY_PROBE_KIND,
+        pubkey,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [["p", pubkey]],
+        content: randomUUID(),
+      });
+      if (!this.deliveryTimer) return;
+      delivered = await new Promise<boolean>((resolve) => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => finish(false), DELIVERY_TIMEOUT_MS);
+        const finish = (ok: boolean) => {
+          clearTimeout(timeout);
+          controller.abort();
+          this.deliveryProbe = undefined;
+          resolve(ok);
+        };
+        this.deliveryProbe = { id: event.id, finish };
+        // An OK alone is insufficient: only our subscription can confirm delivery.
+        void this.publish(event, { abortSignal: controller.signal }).catch(
+          () => {
+            if (this.deliveryProbe?.id === event.id) finish(false);
+          },
+        );
+      });
+    } catch {
+      // A failed probe is handled by the same hysteresis as a missing event.
+    }
+    if (!this.deliveryTimer || !isConnected()) {
+      this.deliveryFailures = 0;
+      return;
+    }
+    if (delivered) {
+      if (this.deliveryDegraded)
+        console.log("[relay-watchdog] subscription delivery recovered");
+      this.deliveryDegraded = false;
+      this.deliveryFailures = 0;
+      return;
+    }
+    this.deliveryFailures += 1;
+    if (!this.deliveryDegraded) {
+      this.deliveryDegraded = true;
+      console.warn(
+        "[relay-watchdog] connected pool missed subscription self-check",
+      );
+    }
+    if (
+      this.deliveryFailures < DELIVERY_FAILURES_BEFORE_REBUILD ||
+      !this.canRebuild()
+    )
+      return;
+    console.log(
+      "[relay-watchdog] subscription self-check repeatedly failed; rebuilding pool",
+    );
+    this.lastWatchdogRebuildAt = Date.now();
+    this.deliveryFailures = 0;
+    pool?.rebuild?.("watchdog-deaf");
+  }
+
+  private canRebuild(): boolean {
+    return Date.now() - this.lastWatchdogRebuildAt >= REBUILD_COOLDOWN_MS;
   }
 
   /**
@@ -95,12 +202,6 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
     const configured = this.getRelayUrls().length;
     const connected = (pool.relays ?? []).filter((r) => r.connected).length;
 
-    this.checksSinceHeartbeat += 1;
-    if (this.checksSinceHeartbeat >= HEARTBEAT_EVERY_N_CHECKS) {
-      this.checksSinceHeartbeat = 0;
-      console.log(`[relay-watchdog] connected ${connected}/${configured}`);
-    }
-
     // Idle pools legitimately close sockets after keepAlive; only guard pools
     // with live subscriptions, mirroring the SDK's own liveness gate.
     if (!pool.subscriptions?.size) {
@@ -115,8 +216,7 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
     this.degradedChecks += 1;
     if (this.degradedChecks < DEGRADED_CHECKS_BEFORE_REBUILD) return;
 
-    const sinceLast = Date.now() - this.lastWatchdogRebuildAt;
-    if (sinceLast < REBUILD_COOLDOWN_MS) return;
+    if (!this.canRebuild()) return;
 
     const disconnected = (pool.relays ?? [])
       .filter((r) => !r.connected)
@@ -126,6 +226,7 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
       `[relay-watchdog] ${connected}/${configured} relays connected for ${this.degradedChecks} checks (down: ${disconnected}); rebuilding pool`,
     );
     this.degradedChecks = 0;
+    this.deliveryFailures = 0;
     this.lastWatchdogRebuildAt = Date.now();
     pool.rebuild?.("watchdog-degraded");
   }
