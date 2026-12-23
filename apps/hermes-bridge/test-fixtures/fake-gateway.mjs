@@ -22,6 +22,13 @@ const runningTurns = new Map(); // sid -> { user, assistant }
 const sessionCwds = new Map(); // sid -> selected project cwd
 const sessionModels = new Map(); // sid -> { model, provider } recorded via config.set
 const compressed = new Set(); // sids without an answer since session.compress
+const approvals = []; // { id, sid, key } waiting, oldest first, as in Hermes
+
+function endApproval(approval, reason) {
+  approvals.splice(approvals.indexOf(approval), 1);
+  const { id, sid } = approval;
+  event("request.cancel", sid, { id, method: "approval", reason });
+}
 
 event("gateway.ready", "");
 
@@ -113,6 +120,10 @@ rl.on("line", (line) => {
       return;
     case "session.interrupt":
       ok(id, { ok: true });
+      for (const waiting of approvals.filter(
+        ({ sid }) => sid === params.session_id,
+      ))
+        endApproval(waiting, "interrupted");
       if (runningTurns.delete(params.session_id))
         event("message.complete", params.session_id, { text: "Stopped." });
       return;
@@ -180,9 +191,25 @@ rl.on("line", (line) => {
       });
       return;
     }
-    case "approval.respond":
-      ok(id, { resolved: true });
+    case "approval.respond": {
+      // Like Hermes: without an id the oldest one, whatever the user saw.
+      const sid = params.session_id;
+      const found = approvals.find(
+        ({ key, sid: owner }) =>
+          owner === sid && (!params.request_id || key === params.request_id),
+      );
+      if (found) endApproval(found, "resolved");
+      ok(id, { resolved: found ? 1 : 0 });
+      const turn = runningTurns.get(sid);
+      if (!found || !turn) return;
+      turn.assistant += `${found.command}: ${params.choice}. `;
+      if (approvals.some((other) => other.sid === sid)) return;
+      setTimeout(() => {
+        if (!runningTurns.delete(sid)) return;
+        event("message.complete", sid, { text: turn.assistant.trim() });
+      }, 20);
       return;
+    }
     case "prompt.submit": {
       const sid = params.session_id;
       if (params.text === "FAIL") {
@@ -190,6 +217,29 @@ rl.on("line", (line) => {
         return;
       }
       ok(id, { ok: true });
+      if (params.text === "RUN") {
+        // Two commands that wait; the second is one that Hermes' own check denied.
+        runningTurns.set(sid, { user: "RUN", assistant: "" });
+        ["first", "second"].forEach((command, index) => {
+          const key = `${sid}-${command}`;
+          approvals.push({ id: `srq-${key}`, sid, key, command });
+          send({
+            ...{ jsonrpc: "2.0", id: `srq-${key}`, method: "approval" },
+            params: {
+              ...{ session_id: sid, request_id: key, command },
+              ...{ description: "recursive delete", timeout_s: 300 },
+              choices: index
+                ? ["once", "deny"]
+                : ["once", "session", "always", "deny"],
+            },
+          });
+        });
+        return;
+      }
+      if (params.text === "EXPIRE") {
+        for (const waiting of [...approvals]) endApproval(waiting, "timeout");
+        return;
+      }
       if (params.text === "ASK") {
         // A question is a request of its own, not an event.
         send({

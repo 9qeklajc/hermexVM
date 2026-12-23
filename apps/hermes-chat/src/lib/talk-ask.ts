@@ -1,6 +1,6 @@
 import { channelView, type ChannelSnapshot, type ChannelSync } from "./channel";
 import { isBareAnswer, isOpen, openRequests } from "./channel-request";
-import type { ChatItem } from "./chat";
+import { isOpenApproval, type ChatItem } from "./chat";
 import { spokenQuestion, type OpenRequest } from "./spoken-answer";
 import type {
   HermesChannelMessage,
@@ -169,7 +169,7 @@ export function chatRequest({ busy, items }: TalkChat): OpenRequest {
   if (!busy) return null;
   const open = items.filter(
     (item) =>
-      (item.kind === "approval" && !item.resolved) ||
+      isOpenApproval(item) ||
       (item.kind === "clarify" && !item.resolved && !item.closed),
   );
   const [item] = open;

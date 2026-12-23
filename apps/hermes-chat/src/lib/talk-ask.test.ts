@@ -509,8 +509,16 @@ describe("what may be asked aloud", () => {
     expect(now(left)).toMatchObject({ id: "a/q1" });
     expect(now(applyEvent(two, { ...status, closedRequest: "a" }))).toBeNull();
     const approval = applyEvent(one, {
-      ...{ type: "approval.request", command: "ls" },
-    } as never);
+      ...{ type: "approval.request", command: "ls", requestId: "b/1" },
+      choices: ["once", "deny"],
+    });
     expect(now(approval)).toBe("tap");
+    // Alone too, and with its id; afterwards the question can be asked again.
+    const alone = applyEvent(approval, { ...status, closedRequest: "a" });
+    expect(now(alone)).toBe("tap");
+    const allowed = { ...status, closedRequest: "b/1", outcome: "once" };
+    expect(now(applyEvent(approval, allowed as never))).toMatchObject({
+      id: "a/q0",
+    });
   });
 });

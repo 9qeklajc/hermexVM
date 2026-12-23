@@ -71,6 +71,7 @@ import {
   type HermesChannelSyncResult,
   type HermesChatEvent,
   type HermesChatHistoryResult,
+  type HermesApprovalChoice,
   type HermesClarifyAnswerResult,
   type HermesChatSummary,
   type HermesHandoffPreview,
@@ -506,14 +507,20 @@ export class HermesChatClient {
     );
   }
 
+  /**
+   * Answers the approval with this id and no other one. Sent once, never
+   * repeated; it fails if the request is no longer open.
+   */
   approve(
     agentId: string,
     chatId: string,
-    choice: "once" | "session" | "always" | "deny",
+    requestId: string,
+    choice: HermesApprovalChoice,
   ): Promise<{ choice: string }> {
     return this.call<{ choice: string }>(HERMES_CHAT_APPROVE_TOOL_NAME, {
       agentId,
       chatId,
+      requestId,
       choice,
     });
   }

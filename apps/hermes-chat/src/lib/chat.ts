@@ -1,5 +1,6 @@
 import {
   isHermesAutoContinueNote,
+  type HermesApprovalChoice,
   type HermesChatEvent,
   type HermesChatMessage,
 } from "./api";
@@ -43,8 +44,14 @@ export type ChatItem =
       id: string;
       command: string;
       description?: string;
-      choices: string[];
-      resolved?: string;
+      choices: HermesApprovalChoice[];
+      /** Missing with an older bridge; then no answer can be given here. */
+      requestId?: string;
+      openedAt: number;
+      expiresAt?: number;
+      closed?: boolean;
+      /** How it was closed, if that is known. */
+      outcome?: HermesApprovalChoice | "expired";
     }
   | {
       kind: "clarify";
@@ -167,6 +174,8 @@ export function fromHistory(messages: HermesChatMessage[]): ChatViewState {
 export function withInflightTurn(
   state: ChatViewState,
   inflight: { user?: string; assistant?: string } | undefined,
+  /** Requests a connected stream still follows; history does not have them. */
+  open: ChatItem[] = [],
 ): ChatViewState {
   const items = [...state.items];
   const lastUser = [...items].reverse().find((item) => item.kind === "user");
@@ -186,7 +195,7 @@ export function withInflightTurn(
     });
   }
   return {
-    items,
+    items: [...items, ...open],
     activity: inflight?.assistant ? null : "working…",
     running: true,
   };
@@ -223,6 +232,34 @@ function finalizeThinking(items: ChatItem[]): ChatItem[] {
   return [...items];
 }
 
+export const isOpenApproval = (item: ChatItem) =>
+  item.kind === "approval" && !item.closed;
+
+/** End the request with this id, or every part of it. */
+export function closeRequest(
+  state: ChatViewState,
+  closed: string,
+  outcome?: HermesApprovalChoice | "expired",
+): ChatViewState {
+  return {
+    ...state,
+    items: state.items.map((item) => {
+      if (item.kind !== "clarify" && item.kind !== "approval") return item;
+      const id = item.requestId;
+      if (id !== closed && !id?.startsWith(`${closed}/`)) return item;
+      return item.kind === "clarify"
+        ? { ...item, closed: true }
+        : { ...item, closed: true, outcome: outcome ?? item.outcome };
+    }),
+  };
+}
+
+/** Without its turn or its stream, nothing says that an approval still waits. */
+const closeApprovals = (items: ChatItem[]) =>
+  items.map((item) =>
+    item.kind === "approval" ? { ...item, closed: true } : item,
+  );
+
 /** Pure reducer: fold one stream frame into the rendered conversation. */
 export function applyEvent(
   state: ChatViewState,
@@ -232,7 +269,12 @@ export function applyEvent(
 
   switch (event.type) {
     case "chat.started":
-      return { ...state, activity: "connected — waiting for the agent…" };
+      // The bridge names those that are still open again.
+      return {
+        ...state,
+        items: closeApprovals(items),
+        activity: "connected — waiting for the agent…",
+      };
 
     case "thinking.delta": {
       const text = event.text ?? "";
@@ -246,19 +288,9 @@ export function applyEvent(
     }
 
     case "status": {
-      const { text, closedRequest: closed } = event;
-      if (!closed) return { ...state, activity: text };
-      const isClosed = (id: string) =>
-        id === closed || id.startsWith(`${closed}/`);
-      return {
-        ...state,
-        items: items.map((item) =>
-          item.kind === "clarify" && isClosed(item.requestId)
-            ? { ...item, closed: true }
-            : item,
-        ),
-        activity: text,
-      };
+      const { text, closedRequest, outcome } = event;
+      const next = { ...state, activity: text };
+      return closedRequest ? closeRequest(next, closedRequest, outcome) : next;
     }
 
     case "message.delta": {
@@ -358,15 +390,24 @@ export function applyEvent(
       return { items, activity: state.activity, running: true };
     }
 
-    case "approval.request":
-      items.push({
-        kind: "approval",
-        id: nextId(),
-        command: event.command,
-        description: event.description,
-        choices: event.choices ?? ["once", "session", "deny"],
-      });
+    case "approval.request": {
+      const { command, description, requestId, secondsLeft, choices } = event;
+      const at = items.findIndex(
+        (item) =>
+          item.kind === "approval" && requestId && item.requestId === requestId,
+      );
+      const now = Date.now();
+      const item: ChatItem = {
+        ...{ kind: "approval", id: items[at]?.id ?? nextId() },
+        ...{ command, description, requestId, choices: choices ?? [] },
+        openedAt: now,
+        expiresAt:
+          secondsLeft === undefined ? undefined : now + secondsLeft * 1_000,
+      };
+      if (at < 0) items.push(item);
+      else items[at] = item;
       return { items, activity: "waiting for your approval", running: true };
+    }
 
     case "clarify.request":
       items.push({
@@ -379,7 +420,7 @@ export function applyEvent(
       return { items, activity: "waiting for your answer", running: true };
 
     case "message.complete": {
-      const settled = finalizeThinking(items);
+      const settled = finalizeThinking(closeApprovals(items));
       const at = streamingIndex(settled);
       if (at >= 0) {
         const bubble = settled[at] as ChatItem & { kind: "assistant" };
@@ -403,28 +444,18 @@ export function applyEvent(
     }
 
     case "error":
-      items.push({ kind: "error", id: nextId(), text: event.message });
-      return { items, activity: null, running: false };
+      return {
+        items: [
+          ...closeApprovals(items),
+          { kind: "error", id: nextId(), text: event.message },
+        ],
+        activity: null,
+        running: false,
+      };
 
     case "keepalive":
       return state;
   }
-}
-
-export function markApprovalResolved(
-  state: ChatViewState,
-  id: string,
-  choice: string,
-): ChatViewState {
-  return {
-    ...state,
-    items: state.items.map((item) =>
-      item.kind === "approval" && item.id === id
-        ? { ...item, resolved: choice }
-        : item,
-    ),
-    activity: null,
-  };
 }
 
 export function markClarifyResolved(

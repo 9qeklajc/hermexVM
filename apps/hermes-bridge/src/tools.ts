@@ -516,6 +516,8 @@ function getCep41Stream(meta: unknown): StreamSink | undefined {
   };
 }
 
+const APPROVAL_CHOICES = ["once", "session", "always", "deny"] as const;
+
 /** Map one tui_gateway event onto the wire event a chat client renders. */
 export function mapGatewayEvent(
   frame: GatewayEventFrame,
@@ -571,10 +573,15 @@ export function mapGatewayEvent(
       return {
         type: "approval.request",
         command: str(payload.command) ?? "(unknown command)",
-        description: cut(payload.description, 600),
+        description: cut(payload.description, 4000),
         choices: Array.isArray(payload.choices)
-          ? payload.choices.filter((c): c is string => typeof c === "string")
+          ? APPROVAL_CHOICES.filter((c) =>
+              (payload.choices as unknown[]).includes(c),
+            )
           : undefined,
+        requestId: str(payload.request_id),
+        secondsLeft:
+          typeof payload.timeout_s === "number" ? payload.timeout_s : undefined,
       };
     case "clarify.request": {
       const question = cut(str(payload.question), 4000);
@@ -592,9 +599,18 @@ export function mapGatewayEvent(
     }
     case "request.cancel": {
       const closedRequest = str(payload.id);
-      return payload.method === "clarify" && closedRequest
-        ? { type: "status", text: "working…", closedRequest }
-        : null;
+      if (!closedRequest) return null;
+      const closed = {
+        type: "status",
+        text: "working…",
+        closedRequest,
+      } as const;
+      if (payload.method === "clarify") return closed;
+      if (payload.method !== "approval") return null;
+      const outcome =
+        APPROVAL_CHOICES.find((choice) => choice === payload.choice) ??
+        (payload.reason === "timeout" ? "expired" : undefined);
+      return { ...closed, ...(outcome ? { outcome } : {}) };
     }
     case "message.complete": {
       const failure =
@@ -651,6 +667,40 @@ export function registerHermesTools(
   const reservations = new TurnReservations();
   const releaseBySid = new Map<string, () => void>();
   const answeredQuestions = new Set<string>();
+  /** The approvals Hermes waits for now, by the id the app answers. */
+  const approvals = new Map<
+    string,
+    { frame: GatewayEventFrame; expiresAt?: number; answering?: boolean }
+  >();
+  const trackApprovals = ({ type, session_id, payload }: GatewayEventFrame) => {
+    const id = str(payload?.request_id);
+    if (type === "gateway.exited") approvals.clear();
+    else if (type === "approval.request" && id) {
+      const seconds = payload?.timeout_s;
+      approvals.set(id, {
+        frame: { type, session_id, payload },
+        ...(typeof seconds === "number"
+          ? { expiresAt: Date.now() + seconds * 1_000 }
+          : {}),
+      });
+    } else if (type === "request.cancel" || type === "message.complete") {
+      for (const [open, { frame }] of approvals)
+        if (
+          type === "message.complete"
+            ? frame.session_id === session_id
+            : open === payload?.id || open.startsWith(`${payload?.id}/`)
+        )
+          approvals.delete(open);
+    }
+  };
+  /** For a device that joins the turn: only what can still be answered. */
+  const openApprovals = (sid: string): HermesChatEvent[] =>
+    [...approvals.values()].flatMap(({ frame, expiresAt, answering }) => {
+      const left = expiresAt && Math.ceil((expiresAt - Date.now()) / 1_000);
+      if (frame.session_id !== sid || answering || (left ?? 1) <= 0) return [];
+      const payload = { ...frame.payload, timeout_s: left };
+      return mapGatewayEvent({ ...frame, payload }) ?? [];
+    });
   const handoffBySid = new Map<string, string>();
   const handoffTerminalWrites = new Map<string, Promise<void>>();
   const trackHandoffTerminalWrite = (
@@ -690,6 +740,7 @@ export function registerHermesTools(
   const turnBySid = new Map<string, { agentId: string; chatId: string }>();
 
   gateway.onEvent((frame) => {
+    trackApprovals(frame);
     if (frame.type === "gateway.exited") {
       live.clear();
       turnBySid.clear();
@@ -1754,7 +1805,9 @@ export function registerHermesTools(
           extra.signal.addEventListener("abort", onAbort, { once: true });
         }
         // The turn may have completed between the check above and subscribing.
-        if (!turnBySid.has(sid)) finish();
+        if (!turnBySid.has(sid)) return finish();
+        for (const event of openApprovals(sid))
+          void write(event).catch(() => undefined);
       });
 
       await stream.close();
@@ -1785,19 +1838,58 @@ export function registerHermesTools(
     HERMES_CHAT_APPROVE_TOOL_NAME,
     {
       title: "Answer a pending command approval",
+      description:
+        "Answers one command approval with a choice it offers. The `requestId` comes from the `approval.request` stream event; without it nothing is approved.",
       inputSchema: {
         agentId: z.string().min(1),
         chatId: z.string().min(1),
-        choice: z.enum(["once", "session", "always", "deny"]),
+        requestId: z.string().min(1).optional(),
+        choice: z.enum(APPROVAL_CHOICES),
       },
     },
-    async ({ agentId, chatId, choice }) => {
+    async ({ agentId, chatId, requestId, choice }) => {
       const missing = requireAgent(agentId);
       if (missing) return missing;
       const sid = live.get(agentId, chatId);
-      if (!sid) return fail("no live turn for this chat");
-      await gateway.request("approval.respond", { session_id: sid, choice });
-      return ok({ agentId, chatId, choice }, "approval-answered");
+      if (!requestId) {
+        // An older app. Hermes would take the oldest request, which need not be
+        // the one on the screen. That app hides the error but shows a status.
+        const text = "Update the app to answer this approval";
+        if (sid)
+          gateway.publish({
+            ...{ type: "status.update", session_id: sid, payload: { text } },
+          });
+        return fail(text);
+      }
+      const closed = "this request is no longer open";
+      const open = approvals.get(requestId);
+      if (!sid || !open || open.answering || open.frame.session_id !== sid)
+        return fail(closed);
+      const offered = open.frame.payload?.choices;
+      if (!Array.isArray(offered) || !offered.includes(choice))
+        return fail("Hermes does not offer this choice");
+      open.answering = true;
+      const { resolved } = await gateway
+        .request<{ resolved?: number }>("approval.respond", {
+          session_id: sid,
+          // The part after the slash is Hermes' own id.
+          request_id: requestId.split("/").at(-1),
+          choice,
+        })
+        .catch((cause: unknown) => {
+          open.answering = false; // Hermes takes an id only once.
+          throw cause;
+        });
+      approvals.delete(requestId);
+      gateway.publish({
+        ...{ type: "request.cancel", session_id: sid },
+        payload: {
+          ...{ id: requestId, method: "approval" },
+          ...(resolved ? { choice } : {}),
+        },
+      });
+      if (!resolved) return fail(closed);
+      return ok({ agentId, chatId, requestId, choice }, "approval-answered");
     },
   );
 
@@ -1819,6 +1911,8 @@ export function registerHermesTools(
       if (missing) return missing;
       const sid = live.get(agentId, chatId);
       if (!sid) return fail("no live turn for this chat");
+      // Talk answers questions with this tool; it must not touch an approval.
+      if (approvals.has(requestId)) return fail("this is not a question");
       const [request, question] = requestId.split("/");
       if (question) {
         // Hermes lets a later answer replace an earlier one until the last

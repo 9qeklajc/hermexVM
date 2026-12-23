@@ -15,6 +15,7 @@ export type {
   HermesChatMessage,
   HermesChatSummary,
   HermesChatTurn,
+  HermesApprovalChoice,
   HermesClarifyAnswerResult,
   HermesConversationRef,
   HermesGenerateImageInput,

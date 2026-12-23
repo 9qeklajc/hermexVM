@@ -929,6 +929,7 @@ export type {
   HermesChatHistoryResult,
   HermesChatMessage,
   HermesChatSummary,
+  HermesApprovalChoice,
   HermesClarifyAnswerResult,
   HermesConversationRef,
   HermesGenerateImageInput,

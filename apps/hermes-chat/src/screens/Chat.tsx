@@ -8,6 +8,7 @@ import {
   type CSSProperties,
 } from "react";
 import type {
+  HermesApprovalChoice,
   HermesChatHistoryResult,
   HermesChatMessage,
   HermesChatTurn,
@@ -20,12 +21,13 @@ import type {
 } from "../lib/api";
 import {
   applyEvent,
+  closeRequest,
   emptyChat,
   displayAgentName,
   enqueuePrompt,
   formatReplyMessage,
   fromHistory,
-  markApprovalResolved,
+  isOpenApproval,
   markClarifyResolved,
   parseReplyMessage,
   removeQueuedPrompt,
@@ -64,7 +66,7 @@ import { formatBridgeMediaMarkdown } from "../components/MediaRenderer";
 import { ChatContextCare } from "../components/ContextCare";
 import { ModelPicker } from "../components/ModelPicker";
 import { ProjectPicker } from "../components/ProjectPicker";
-import { ApprovalCard, ClarifyCard } from "../components/RequestCard";
+import { ChatApproval, ClarifyCard } from "../components/RequestCard";
 import { SkillPicker } from "../components/SkillPicker";
 import { Avatar, EmptyState, Spinner, TopBar } from "../components/ui";
 import { ChatTalk } from "../components/TalkControl";
@@ -343,6 +345,8 @@ export function ChatScreen({
         );
       }
 
+      // Only a stream that is still attached reports when a request ends.
+      const attached = watchRef.current !== null;
       setChat((current) => {
         const settled = fromHistory(messages);
         if (older) {
@@ -352,9 +356,9 @@ export function ChatScreen({
             activity: current?.activity ?? null,
           };
         }
-        return history.running
-          ? withInflightTurn(settled, history.inflight)
-          : settled;
+        if (!history.running) return settled;
+        const open = attached ? current?.items.filter(isOpenApproval) : [];
+        return withInflightTurn(settled, history.inflight, open);
       });
     },
     [activeBridgeId, agentId, queryClient],
@@ -1027,20 +1031,27 @@ export function ChatScreen({
     }
   }, [agentId, canMutate, client]);
 
+  /** Only for a tap on the card; Talk has no way to call it. */
   const answerApproval = useCallback(
-    (item: ChatItem & { kind: "approval" }, choice: string) => {
-      if (!canMutate || !chatIdRef.current) return;
-      const allowed = ["once", "session", "always", "deny"].includes(choice)
-        ? (choice as "once" | "session" | "always" | "deny")
-        : "deny";
-      void client
-        .approve(agentId, chatIdRef.current, allowed)
-        .then(() =>
-          setChat((current) =>
-            current ? markApprovalResolved(current, item.id, choice) : current,
-          ),
-        )
-        .catch(() => undefined);
+    async (requestId: string, choice: string): Promise<boolean> => {
+      if (!canMutate || !chatIdRef.current)
+        throw new Error("This request cannot be answered now");
+      const chosen = choice as HermesApprovalChoice; // The bridge checks it.
+      const close = (outcome?: HermesApprovalChoice) =>
+        setChat(
+          (current) => current && closeRequest(current, requestId, outcome),
+        );
+      try {
+        await client.approve(
+          ...([agentId, chatIdRef.current, requestId, chosen] as const),
+        );
+      } catch (cause) {
+        if (!/no longer open/.test(String(cause))) throw cause;
+        close();
+        return false;
+      }
+      close(chosen);
+      return true;
     },
     [agentId, canMutate, client],
   );
@@ -1752,7 +1763,7 @@ function ChatRow({
 }: {
   item: ChatItem;
   client?: import("../lib/api").HermesChatClient | null;
-  onApprove?: (item: ChatItem & { kind: "approval" }, choice: string) => void;
+  onApprove?: (requestId: string, choice: string) => Promise<boolean>;
   onClarify?: (item: ChatItem & { kind: "clarify" }, answer: string) => void;
   onSelectMessage?: (item: SelectableMessage) => void;
   readOnly?: boolean;
@@ -1815,18 +1826,10 @@ function ChatRow({
       return <ToolCard item={item} />;
     case "approval":
       return (
-        <ApprovalCard
-          command={item.command}
-          description={item.description}
-          choices={item.choices.map((id) => ({ id, label: id }))}
-          status={
-            item.resolved
-              ? `answered: ${item.resolved}`
-              : readOnly
-                ? "Reconnect to answer"
-                : undefined
-          }
-          onChoose={(choice) => onApprove?.(item, choice)}
+        <ChatApproval
+          item={item}
+          online={!readOnly}
+          onAnswer={onApprove ?? (async () => false)}
         />
       );
     case "clarify":

@@ -32,12 +32,28 @@ type ClarifyQuestions = {
   questions?: { qid?: string; question?: string; choices?: string[] | null }[];
 };
 
+/** A command that waits for the user, with the id Hermes knows it by. */
+type ApprovalParams = { session_id?: string; request_id?: string };
+
 /**
- * One `clarify.request` event per question. Its id names the request and the
- * question, as `clarify.lock` needs both.
+ * What Hermes asks in a JSON-RPC request of its own, as the events that older
+ * versions sent. `request.cancel` names the JSON-RPC request, an answer names
+ * the approval or the question in it, so the new id contains both.
  */
-function clarifyEvents(frame: Record<string, unknown>): GatewayEventFrame[] {
-  if (frame.method !== "clarify" || typeof frame.id !== "string") return [];
+function requestEvents(frame: Record<string, unknown>): GatewayEventFrame[] {
+  if (typeof frame.id !== "string") return [];
+  if (frame.method === "approval") {
+    const { session_id, request_id, ...payload } = (frame.params ??
+      {}) as ApprovalParams;
+    const id = request_id && `${frame.id}/${request_id}`;
+    return [
+      {
+        ...{ type: "approval.request", session_id },
+        payload: { ...payload, request_id: id },
+      },
+    ];
+  }
+  if (frame.method !== "clarify") return [];
   const { session_id, questions = [] } = (frame.params ??
     {}) as ClarifyQuestions;
   return questions.map(({ qid, question, choices }) => ({
@@ -191,7 +207,7 @@ export class HermesGateway {
           this.publish(params);
           return;
         }
-        for (const event of clarifyEvents(frame)) this.publish(event);
+        for (const event of requestEvents(frame)) this.publish(event);
         const id = typeof frame.id === "number" ? frame.id : null;
         if (id === null) return;
         const entry = this.pending.get(id);

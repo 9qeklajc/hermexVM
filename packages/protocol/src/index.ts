@@ -946,6 +946,8 @@ export type HermesChatHistoryResult = {
   };
 };
 
+export type HermesApprovalChoice = "once" | "session" | "always" | "deny";
+
 /**
  * One JSONL frame of a live `hermes.chat.send` turn. Mirrors the Hermes
  * tui_gateway event stream, slimmed to what a chat UI renders.
@@ -964,11 +966,13 @@ export type HermesChatEvent =
       type: "status";
       text: string;
       /**
-       * The question with this `requestId`, or whose id starts with it and a
-       * slash, was answered or withdrawn. Not an event type of its own, because
-       * older apps cannot take an unknown one.
+       * The question or approval with this `requestId`, or whose id starts with
+       * it and a slash, was answered or withdrawn. Not an event type of its own,
+       * because older apps cannot take an unknown one.
        */
       closedRequest?: string;
+      /** How an approval ended, if that is known. */
+      outcome?: HermesApprovalChoice | "expired";
     }
   | { type: "message.delta"; text: string }
   /** A mid-turn assistant message (e.g. before a tool call). */
@@ -989,7 +993,14 @@ export type HermesChatEvent =
       type: "approval.request";
       command: string;
       description?: string;
-      choices?: string[];
+      choices?: HermesApprovalChoice[];
+      /**
+       * Names this request in the answer. Without it (older bridge or Hermes)
+       * an answer could reach another request, so none can be given.
+       */
+      requestId?: string;
+      /** How long Hermes still waits; absent if it does not say. */
+      secondsLeft?: number;
     }
   /** The agent asked the user a question (pick a choice or type) and is blocked on an answer. */
   | {

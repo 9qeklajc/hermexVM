@@ -5,6 +5,7 @@ import type {
   HermesChannelRequest,
 } from "@contexcgi/protocol";
 import { isOpen } from "../lib/channel-request";
+import type { ChatItem } from "../lib/chat";
 
 const EN = {
   approval: "Hermes wants to run a command",
@@ -33,6 +34,8 @@ const EN = {
   sending: "Sending your answer…",
   unconfirmed: "Hermes has not confirmed your answer.",
   offline: "Reconnect to answer",
+  noAnswer:
+    "You cannot answer here: the bridge does not say which request it is. Update the bridge, or stop the task.",
   late: "This request was no longer open. Your tap changed nothing.",
   failed: "Your answer was not confirmed. Check the connection.",
   left: (time: string) => `${time} left to answer`,
@@ -68,6 +71,8 @@ const DE: typeof EN = {
   sending: "Deine Antwort wird gesendet…",
   unconfirmed: "Hermes hat deine Antwort nicht bestätigt.",
   offline: "Zum Antworten neu verbinden",
+  noAnswer:
+    "Hier kannst du nicht antworten: Die Bridge sagt nicht, welche Anfrage es ist. Aktualisiere die Bridge oder stoppe die Aufgabe.",
   late: "Die Anfrage war nicht mehr offen. Dein Tippen hat nichts geändert.",
   failed: "Deine Antwort wurde nicht bestätigt. Prüfe die Verbindung.",
   left: (time) => `Noch ${time} zum Antworten`,
@@ -315,7 +320,7 @@ function outcome(
   return said ? `${t.answered}: ${plain(said)}` : t.answered;
 }
 
-/** What Hermes asks in a channel. An answer goes to this request only. */
+/** What Hermes asks. An answer goes to this request only. */
 export function RequestCard({
   request,
   online,
@@ -394,5 +399,49 @@ export function RequestCard({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** A command approval in an agent chat, which has no list of requests to sync. */
+export function ChatApproval({
+  item: { requestId = "", command, description, choices, ...item },
+  online,
+  onAnswer,
+}: {
+  item: ChatItem & { kind: "approval" };
+  online: boolean;
+  /** False if the request was no longer open. */
+  onAnswer: (requestId: string, choice: string) => Promise<boolean>;
+}) {
+  const { closed, outcome, openedAt, expiresAt } = item;
+  const offered = choices.map((id) => ({ id, label: id }));
+  if (!closed && !(requestId && offered.length))
+    return (
+      <ApprovalCard
+        {...{ command, description, choices: offered }}
+        status={words().noAnswer}
+        negative
+        onChoose={() => {}}
+      />
+    );
+  const chosen = outcome && outcome !== "expired" ? outcome : undefined;
+  return (
+    <RequestCard
+      request={{
+        ...{ id: requestId, messageId: "", channel: "", kind: "approval" },
+        ...{ body: command, description, choices: offered },
+        ...{ openedAt, expiresAt },
+        state: chosen
+          ? "answered"
+          : outcome === "expired"
+            ? "expired"
+            : closed
+              ? "closed"
+              : "open",
+        answer: chosen && { choices: [chosen] },
+      }}
+      online={online}
+      onAnswer={(id, answer) => onAnswer(id, answer.choices?.[0] ?? "")}
+    />
   );
 }

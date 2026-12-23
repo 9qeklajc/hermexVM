@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   applyEvent,
+  closeRequest,
   emptyChat,
   formatChatTime,
   formatReplyMessage,
   fromHistory,
   isNearChatBottom,
-  markApprovalResolved,
+  isOpenApproval,
   markClarifyResolved,
   enqueuePrompt,
   removeQueuedPrompt,
@@ -123,22 +124,72 @@ describe("chat stream reducer", () => {
     expect(state.running).toBe(false);
   });
 
-  it("renders approval requests and resolves them in place", () => {
-    let state = run([
-      {
-        type: "approval.request",
-        command: "rm -rf build",
-        choices: ["once", "deny"],
-      },
-    ]);
-    const approval = state.items.find((item) => item.kind === "approval");
-    expect(approval).toMatchObject({
-      command: "rm -rf build",
-      choices: ["once", "deny"],
+  describe("approvals", () => {
+    const ask = (requestId: string, secondsLeft?: number) =>
+      ({
+        ...{ type: "approval.request", command: `rm ${requestId}` },
+        ...{ choices: ["once", "deny"], requestId, secondsLeft },
+      }) as HermesChatEvent;
+    const status = { type: "status", text: "working…" } as const;
+    const cards = ({ items }: ChatViewState) =>
+      items.flatMap((item) =>
+        item.kind === "approval"
+          ? [[item.requestId, item.closed ?? false, item.outcome]]
+          : [],
+      );
+    const two = run([ask("a/1", 300), ask("b/2")]);
+
+    it("has a time limit only if Hermes gives one", () => {
+      const [first, second] = two.items.filter(isOpenApproval);
+      expect(first).toMatchObject({ command: "rm a/1" });
+      expect(second).toMatchObject({ expiresAt: undefined });
+      if (first?.kind !== "approval") throw new Error("No approval");
+      expect(first.expiresAt! - first.openedAt).toBe(300_000);
     });
-    state = markApprovalResolved(state, approval!.id, "once");
-    expect(state.items.find((item) => item.kind === "approval")).toMatchObject({
-      resolved: "once",
+
+    it("closes only the one that ended, and keeps how", () => {
+      const answered = run(
+        [
+          { ...status, closedRequest: "b" }, // Hermes, just before the bridge.
+          { ...status, closedRequest: "b/2", outcome: "once" },
+          { ...status, closedRequest: "b" },
+        ],
+        two,
+      );
+      expect(cards(answered)).toEqual([
+        ["a/1", false, undefined],
+        ["b/2", true, "once"],
+      ]);
+      expect(cards(closeRequest(answered, "a/1", "deny"))[0]).toEqual([
+        ...["a/1", true, "deny"],
+      ]);
+    });
+
+    it.each<HermesChatEvent>([
+      { type: "message.complete", text: "Done" },
+      { type: "error", message: "hermes gateway restarted mid-turn" },
+      { type: "chat.started", agentId: "a", chatId: "c", created: false },
+    ])("leaves none open after $type", (event) => {
+      expect(run([event], two).items.some(isOpenApproval)).toBe(false);
+    });
+
+    it("opens after a reconnect only what the bridge names again", () => {
+      const started = { type: "chat.started", agentId: "a", chatId: "c" };
+      const joined = run(
+        [{ ...started, created: false } as HermesChatEvent, ask("b/2", 9)],
+        two,
+      );
+      expect(cards(joined)).toEqual([
+        ["a/1", true, undefined],
+        ["b/2", false, undefined],
+      ]);
+    });
+
+    it("does not come back from history", () => {
+      const history = fromHistory([{ role: "user", text: "hi" }]);
+      expect(cards(withInflightTurn(history, undefined))).toEqual([]);
+      const open = two.items.filter(isOpenApproval);
+      expect(cards(withInflightTurn(history, undefined, open))).toHaveLength(2);
     });
   });
 
