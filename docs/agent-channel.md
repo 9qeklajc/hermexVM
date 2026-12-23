@@ -253,8 +253,28 @@ waits.
 | Slash confirm    | 300 s, fixed in Hermes (`slash_confirm.DEFAULT_TIMEOUT_SECONDS`)  |
 | Question         | `agent.clarify_timeout` (or `clarify.timeout`), 3600 s by default |
 
-In agent chats Hermes does not say how long it waits, so those cards have no
-countdown; they close when Hermes withdraws the question.
+In agent chats Hermes says how long it waits only for an approval. Questions have no
+countdown there; they close when Hermes withdraws them.
+
+### Approvals in agent chats
+
+An agent chat runs in the bridge's own Hermes process, which asks with a JSON-RPC
+request named `approval`. The bridge turns it into an `approval.request` stream
+event with a `requestId`, the choices Hermes offers and `secondsLeft`. The same card
+as in a channel shows it.
+
+`hermes.chat.approve` needs that `requestId`. The bridge accepts it once, only while
+Hermes waits, only in the chat it belongs to and only with a choice it offers, and
+gives it to Hermes with Hermes' own id. Without a `requestId`, as from an older app,
+it approves nothing: Hermes would then take the oldest request, whatever the user saw.
+That app shows "Update the app to answer this approval".
+
+`closedRequest` in a `status` event ends the card on every device, with the `outcome`
+if it is known. A device that joins a running turn gets the approvals that are still
+open, with the time that is left. History never contains any.
+
+Only a tap answers. Typed and spoken words go nowhere, because a chat takes no
+message during a turn, and the tool that Talk uses for questions refuses approvals.
 
 ## Doorbell
 
