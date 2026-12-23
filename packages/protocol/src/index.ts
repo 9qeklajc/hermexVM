@@ -745,6 +745,10 @@ export const HERMES_MODELS_LIST_TOOL_NAME = "hermes.models.list";
 export const HERMES_PROFILE_UPDATE_TOOL_NAME = "hermes.profile.update";
 /** Switch the conversation's model for the next request (proxies config.set model). */
 export const HERMES_MODEL_SWITCH_TOOL_NAME = "hermes.model.switch";
+/** Read how full the conversation's context is (tui_gateway session.context_breakdown). */
+export const HERMES_CHAT_CONTEXT_TOOL_NAME = "hermes.chat.context";
+/** Summarise the conversation's older messages (tui_gateway session.compress). */
+export const HERMES_CHAT_COMPRESS_TOOL_NAME = "hermes.chat.compress";
 /** Switch the conversation's reasoning effort (proxies config.set reasoning). */
 export const HERMES_REASONING_SET_TOOL_NAME = "hermes.reasoning.set";
 /** Generate one or more images via a configured Routstr / OpenAI-compatible node. */
@@ -1322,6 +1326,9 @@ export const HERMES_CHANNEL_SEND_TOOL_NAME = "hermes.channel.send";
 export const HERMES_CHANNEL_FILE_TOOL_NAME = "hermes.channel.file";
 export const HERMES_CHANNEL_SAVE_TOOL_NAME = "hermes.channel.save";
 
+/** How many exchanges stay word for word when older messages are summarised. */
+export const HERMES_COMPRESS_KEEP = 3;
+
 /** The built-in channel, shown as "Main". It cannot be changed or archived. */
 export const HERMES_MAIN_CHANNEL_ID = "phone";
 /** Lower-case letters, digits and hyphens, at most 32 characters. */
@@ -1379,6 +1386,42 @@ export type HermesChannelMessage = {
   at: number;
 };
 
+/**
+ * How full a conversation's context is, in tokens and as Hermes itself counts
+ * it. A missing value is not known (right now); never replace it with a guess.
+ */
+export type HermesContext = {
+  /** Size of the last request; missing after a change until the next answer. */
+  used?: number;
+  /** `used` is Hermes' rough estimate, not a figure from the model provider. */
+  estimated?: boolean;
+  /** Context window of the current model on its current provider. */
+  size?: number;
+  /** Where Hermes summarises older messages by itself. */
+  compressAt?: number;
+};
+
+/** Hermes' estimate of what takes up the space, in tokens. */
+export type HermesContextParts = {
+  conversation: number;
+  tools: number;
+  instructions: number;
+  memory: number;
+};
+
+export type HermesChatContextResult = HermesContext & {
+  /** The model the figures belong to; a chosen one may still be pending. */
+  model?: string;
+  /** A turn or a compression is running. */
+  busy: boolean;
+  parts?: HermesContextParts;
+};
+
+export type HermesChatCompressResult = {
+  /** What Hermes says about the outcome, including why nothing changed. */
+  message: string;
+};
+
 /** The Hermes gateway's own state for one channel's conversation. */
 export type HermesChannelAgent = {
   /** Model and provider slug of the next turn; absent when not known. */
@@ -1386,6 +1429,8 @@ export type HermesChannelAgent = {
   provider?: string;
   /** A turn is running, so Hermes refuses `/model` until it ends or `/stop`. */
   busy: boolean;
+  /** Absent on older bridges, and if Hermes does not record it. */
+  context?: HermesContext;
 };
 
 export type HermesChannelSyncResult = {

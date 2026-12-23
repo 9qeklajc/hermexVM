@@ -29,6 +29,8 @@ import {
   HERMES_HANDOFF_SEND_TOOL_NAME,
   HERMES_HANDOFFS_LIST_TOOL_NAME,
   HERMES_MODELS_LIST_TOOL_NAME,
+  HERMES_CHAT_COMPRESS_TOOL_NAME,
+  HERMES_CHAT_CONTEXT_TOOL_NAME,
   HERMES_MODEL_SWITCH_TOOL_NAME,
   HERMES_REASONING_SET_TOOL_NAME,
   HERMES_MEDIA_GENERATE_IMAGE_TOOL_NAME,
@@ -78,6 +80,8 @@ import {
   type HermesGenerateVideoInput,
   type HermesGenerateVideoResult,
   type HermesModelOptions,
+  type HermesChatCompressResult,
+  type HermesChatContextResult,
   type HermesModelSwitchResult,
   type HermesReasoningSetResult,
   type HermesProjectsResult,
@@ -585,6 +589,30 @@ export class HermesChatClient {
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.global ? { global: true } : {}),
     });
+  }
+
+  /** How full this conversation's context is. */
+  chatContext(
+    agentId: string,
+    chatId: string,
+  ): Promise<HermesChatContextResult> {
+    return this.call(HERMES_CHAT_CONTEXT_TOOL_NAME, { agentId, chatId });
+  }
+
+  /**
+   * Summarise the older messages; the summary itself takes a model call. With
+   * `stop`, a running turn is interrupted first; without it, Hermes refuses.
+   */
+  compressChat(
+    agentId: string,
+    chatId: string,
+    stop = false,
+  ): Promise<HermesChatCompressResult> {
+    return this.call(
+      HERMES_CHAT_COMPRESS_TOOL_NAME,
+      { agentId, chatId, stop },
+      { timeout: 12 * 60_000 },
+    );
   }
 
   /**

@@ -59,6 +59,8 @@ import {
 } from "@contexcgi/protocol";
 import type { GatewayEventFrame, HermesGateway } from "./gateway.js";
 import { ActivityTracker } from "./activity.js";
+import { registerContextTools } from "./context-tools.js";
+import { ContextWindows } from "./context-window.js";
 import {
   agentExists,
   listHermesAgents,
@@ -92,6 +94,7 @@ import {
 
 export type HermesToolsConfig = {
   hermesHome: string;
+  contextWindows?: ContextWindows;
   /** Ceiling on one streamed turn before the bridge gives up (safety net). */
   turnTimeoutMs?: number;
   /** Keepalive cadence on quiet streams (CEP-41 idle timeout is 10min). */
@@ -1857,6 +1860,14 @@ export function registerHermesTools(
       return ok(result, title ? "title-set" : "title-read");
     },
   );
+
+  registerContextTools(server, {
+    gateway,
+    hermesHome: config.hermesHome,
+    windows: config.contextWindows ?? new ContextWindows(),
+    attach,
+    isRunning: (sid) => turnBySid.has(sid),
+  });
 
   // -- model picker -----------------------------------------------------------
   // Proxies tui_gateway model.options. The app renders the payload as a modal

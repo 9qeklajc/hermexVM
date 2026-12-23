@@ -35,6 +35,11 @@ import { ActivityTracker } from "./activity.js";
 import { ChannelStore } from "./channel-store.js";
 import { registerChannelTools } from "./channel-tools.js";
 import { ChannelDoorbell } from "./channel-doorbell.js";
+import {
+  ContextWindows,
+  hermesContextWindow,
+  type ResolveContextWindow,
+} from "./context-window.js";
 
 export type HermesBridgeConfig = {
   /** Nostr secret key (hex) that identifies this bridge to clients. */
@@ -52,6 +57,8 @@ export type HermesBridgeConfig = {
   allowedPublicKeys: string[];
   /** Test seam: launch a fake gateway child instead of the real one. */
   gatewayCommand?: GatewayCommand;
+  /** Test seam: context windows without a Hermes install. */
+  resolveContextWindow?: ResolveContextWindow;
   /** Local voice transcription (whisper.cpp). Omit or leave disabled to skip it. */
   transcription?: WhisperTranscriptionConfig;
   /** Root directory for file transfer uploads. When set, file transfer tools are registered. */
@@ -100,11 +107,18 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     ? new FileTransferRegistry({ root: config.fileTransferRoot })
     : undefined;
   const activity = new ActivityTracker();
+  const contextWindows = new ContextWindows(
+    config.resolveContextWindow ??
+      (config.gatewayCommand
+        ? undefined
+        : hermesContextWindow(config.agentRoot)),
+  );
   registerHermesTools(
     server,
     gateway,
     {
       hermesHome: config.hermesHome,
+      contextWindows,
       handoffStore,
       fileTransferRegistry,
       routstrMedia: config.routstrMedia,
@@ -179,6 +193,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     channelStore,
     fileTransferRegistry,
     config.hermesHome,
+    contextWindows,
   );
   const doorbell = new ChannelDoorbell(
     channelStore,

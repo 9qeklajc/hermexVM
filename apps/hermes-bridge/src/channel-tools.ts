@@ -11,6 +11,7 @@ import {
 import { z } from "zod";
 import { readChannelAgents } from "./channel-agent.js";
 import type { ChannelStore } from "./channel-store.js";
+import type { ContextWindows } from "./context-window.js";
 
 function requireClientPubkey(extra: {
   _meta?: Record<string, unknown>;
@@ -31,6 +32,7 @@ export function registerChannelTools(
   store: ChannelStore,
   registry?: FileTransferRegistry,
   hermesHome?: string,
+  windows?: ContextWindows,
 ): void {
   server.registerTool(
     HERMES_CHANNEL_SYNC_TOOL_NAME,
@@ -51,7 +53,7 @@ export function registerChannelTools(
         args.channelsAfter,
       );
       // Read after the messages: a confirmation never arrives with old state.
-      const agents = hermesHome ? readChannelAgents(hermesHome) : {};
+      const agents = hermesHome ? readChannelAgents(hermesHome, windows) : {};
       const agent = agents[HERMES_MAIN_CHANNEL_ID];
       return structured({ ...page, agents, ...(agent ? { agent } : {}) });
     },

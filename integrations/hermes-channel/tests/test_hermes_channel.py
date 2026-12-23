@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -695,6 +695,7 @@ def test_delegation_result_returns_to_the_channel_that_asked(hermex, monkeypatch
 
 # The app's model picker sends `/model` as a channel message; Hermes' own command code answers it below.
 # Hermes derives these slugs from the names; the app sends them back unchanged.
+COMPLETIONS = []  # What Hermes asked the stand-in model below.
 SLUGS = {"claude-bridge": "custom:claude-bridge", "Claude Code (localhost:8009)": "custom:claude-code-(localhost:8009)"}
 
 
@@ -702,16 +703,42 @@ SLUGS = {"claude-bridge": "custom:claude-bridge", "Claude Code (localhost:8009)"
 def providers(plugin_home):
     class Models(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = json.dumps({"object": "list", "data": [{"id": "model-a"}, {"id": "@model-b"}]}).encode()
-            self.send_response(200 if self.path.startswith("/v1/models") else 404)
+            self.answer(200 if self.path.startswith("/v1/models") else 404, {"object": "list", "data": [
+                {"id": "model-a", "context_length": 1_000_000}, {"id": "@model-b", "context_length": 200_000},
+                {"id": "model-unknown"}]})
+
+        def do_POST(self):
+            """A model that answers everything, summaries included, with one sentence."""
+            if not self.path.endswith("/chat/completions"):
+                return self.answer(404, {})
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            COMPLETIONS.append(request)
+            choice = {"index": 0, "finish_reason": "stop"}
+            message = {"role": "assistant", "content": "SUMMARY OR ANSWER"}
+            usage = {"prompt_tokens": 90_000, "completion_tokens": 5, "total_tokens": 90_005}
+            base = {"id": "1", "created": 1, "model": request["model"]}
+            if request.get("stream"):
+                self.answer(200, *({**base, "object": "chat.completion.chunk", **chunk} for chunk in (
+                    {"choices": [{**choice, "delta": message}]}, {"choices": [], "usage": usage})))
+            else:
+                self.answer(200, {**base, "object": "chat.completion", "usage": usage,
+                                  "choices": [{**choice, "message": message}]})
+
+        def answer(self, status, *data):
+            stream = len(data) > 1
+            body = "".join(f"data: {json.dumps(item)}\n\n" for item in data) + "data: [DONE]\n\n" if stream \
+                else json.dumps(data[0])
+            self.send_response(status)
+            self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(body.encode())
 
         def log_message(self, *args):
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Models)
+    COMPLETIONS.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Models)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     path = plugin_home / "config.yaml"
     before = path.read_text()
@@ -766,6 +793,100 @@ def test_model_command_switches_refuses_while_busy_and_follows_stop(hermex, prov
             await eventually(lambda: yaml.safe_load(providers.read_text())["model"]["default"] == "@model-b")
             await eventually(lambda: recorded(plugin_home)[:2] == (None, None))
             assert yaml.safe_load(providers.read_text())["model"]["provider"] == SLUGS["claude-bridge"]
+        finally:
+            await gateway.stop(hermex.adapter)
+            await asyncio.to_thread(gateway.authority.db.close)
+
+    asyncio.run(scenario())
+
+
+# The app's context sheet sends `/compress here 3` and `/new`; Hermes' own command code answers them below.
+COMPRESS = "/compress here 3"
+
+
+def context(home):
+    """The columns behind the app's context gauge."""
+    with sqlite3.connect(f"file:{home}/state.db?mode=ro", uri=True) as db:
+        return db.execute(
+            "SELECT json_extract(entry_json, '$.last_prompt_tokens'), json_extract(entry_json, '$.session_id'),"
+            " typeof(json_extract(entry_json, '$.active_turn_started_at'))"
+            " FROM gateway_routing WHERE scope = ? AND session_key = 'agent:main:hermex:dm:phone'",
+            (str(home / "sessions"),)).fetchone()
+
+
+def test_context_commands_compress_and_start_fresh(hermex, providers, plugin_home, monkeypatch):
+    gateway = BusyGateway(hermex, monkeypatch)
+    replies = lambda: [call["text"] for call in hermex.fake.calls("send")]  # noqa: E731
+
+    async def scenario():
+        async def ask(command):
+            """Hermes' answer to the command; the stand-in turns say "ok" at any time."""
+            count = len(replies())
+            gateway.inbox.append(gateway.record(len(gateway.inbox) + 1, command))
+            hermex.fake.set_inbox(*gateway.inbox)
+            new = lambda: [text for text in replies()[count:] if text != "ok"]  # noqa: E731
+            await eventually(new)
+            return new()[0]
+
+        try:
+            await gateway.start()
+            store = gateway.runner.session_store
+            _, session, started = context(plugin_home)
+            assert started == "text"  # Only then can the bridge tell a new model's first turn from later ones.
+
+            refused = await ask(COMPRESS)
+            assert "/stop" in refused and "/compress" in refused and not COMPLETIONS
+            await gateway.settle()
+            await eventually(lambda: context(plugin_home)[2] == "null")
+            assert "Not enough conversation to compress" in await ask(COMPRESS)
+
+            turns = [f"{role} {number}" + " detail" * 400 for number in range(12) for role in ("user", "assistant")]
+            store._db_for_session_id(session).append_messages_batch(
+                session, [{"role": text.split()[0], "content": text} for text in turns])
+            await gateway.runner.async_session_store.update_session(
+                "agent:main:hermex:dm:phone", last_prompt_tokens=432_100)
+            assert context(plugin_home)[0] == 432_100
+
+            answer = await ask(COMPRESS)
+            assert answer.startswith("🗜️ Compressed: 24 → "), answer
+            assert len(COMPLETIONS) == 1 and "user 4" in json.dumps(COMPLETIONS[0])
+            # Unknown until the next answer, not the old figure; and no gauge of zero either.
+            assert context(plugin_home)[0] == 0
+            kept = [message["content"] for message in store.load_transcript(context(plugin_home)[1])]
+            assert kept[-6:] == turns[-6:]
+            assert len(kept) < len(turns) and "SUMMARY OR ANSWER" in json.dumps(kept[:-6])
+
+            before = context(plugin_home)[1]
+            gateway.finish.clear()
+            gateway.running.clear()
+            gateway.inbox.append(gateway.record(len(gateway.inbox) + 1, "long turn"))
+            hermex.fake.set_inbox(*gateway.inbox)
+            await eventually(gateway.running.is_set)
+            answer = await ask("/new")  # Hermes interrupts the running task by itself.
+            assert answer.startswith("✨"), answer  # The app draws its divider at this answer.
+            assert context(plugin_home) == (0, context(plugin_home)[1], "null")
+            assert context(plugin_home)[1] != before and not store.load_transcript(context(plugin_home)[1])
+        finally:
+            await gateway.stop(hermex.adapter)
+            await asyncio.to_thread(gateway.authority.db.close)
+
+    before = providers.read_text()
+    providers.write_text(before + "approvals: {destructive_slash_confirm: false}\n")
+    asyncio.run(scenario())
+
+
+def test_new_asks_first_where_hermes_is_configured_to(hermex, providers, monkeypatch):
+    gateway = BusyGateway(hermex, monkeypatch)
+
+    async def scenario():
+        try:
+            await gateway.start()
+            await gateway.settle()
+            hermex.fake.set_inbox(*gateway.inbox, gateway.record(4, "/new"))
+            questions = lambda: [call["text"] for call in hermex.fake.calls("send") if call["text"] != "ok"]  # noqa: E731
+            await eventually(questions)
+            question, = questions()
+            assert "/approve" in question and not question.startswith("✨")  # Hence no divider yet.
         finally:
             await gateway.stop(hermex.adapter)
             await asyncio.to_thread(gateway.authority.db.close)
@@ -852,3 +973,31 @@ def test_real_cli_inbound_message_with_attachment(hermex, real_cli, tmp_path):
     (event, content), = events
     assert (event.message_id, event.text, content) == ("from-phone", "see photo", b"photo bytes")
     assert event.media_filenames == ["photo.png"] and event.media_types == ["image/png"]
+
+
+def test_real_chat_context_and_compression(real_cli, providers, plugin_home):
+    """The bridge's own Hermes process, which serves the agents' chats, with the stand-in model."""
+    import gateway
+
+    result = subprocess.run(
+        ["node", "--disable-warning=ExperimentalWarning", str(Path(__file__).with_name("chat_context.mjs")),
+         str(_CLI.parent), str(Path(gateway.__file__).parents[1]), str(plugin_home), "@model-b"],
+        capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stderr[-4000:]
+    steps = json.loads(result.stdout)
+    known = {"size": 1_000_000, "compressAt": 500_000, "model": "model-a", "busy": False}
+    assert steps["short"]["message"].startswith("No changes from compression: 2 messages")
+    for step in ("answered", "again"):  # As the stand-in model reported it.
+        assert 90_000 <= steps[step]["used"] < 91_000 and "estimated" not in steps[step]
+        assert steps[step] | known == steps[step]
+    assert steps["compress"]["message"].startswith("Compressed: 24 → ")
+    assert steps["history"] == [text for n in range(12) for text in (f"question {n} "[:11], "SUMMARY OR ")]
+    # Hermes' estimate until the next answer, and nothing left of the model before.
+    for step in ("compressed", "switched"):
+        assert steps[step]["estimated"] and 10_000 < steps[step]["used"] < 40_000
+    assert steps["switched"]["model"] == "@model-b" and steps["switched"]["size"] == 200_000
+    assert steps["windows"] == [
+        {"size": 1_000_000, "compressAt": 500_000},
+        {"size": 200_000, "compressAt": 150_000},  # Hermes waits longer in windows below 512K.
+        {},  # Not Hermes' 256K fallback, which is a guess.
+    ]
