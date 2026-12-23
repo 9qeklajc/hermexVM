@@ -1,0 +1,30 @@
+/* A line of its own above the input. */
+.composer:has(.wake-notice) {
+  flex-wrap: wrap;
+}
+
+.wake-notice {
+  order: -1;
+  flex: 0 0 100%;
+  box-sizing: border-box;
+  padding: 0 8px;
+  color: var(--muted-foreground);
+  font-size: 0.8rem;
+  line-height: 1.4;
+  text-align: right;
+}
+
+.wake-notice::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.wake-notice[data-status="listening"],
+.wake-notice[data-status="heard"] {
+  color: var(--gold);
+}

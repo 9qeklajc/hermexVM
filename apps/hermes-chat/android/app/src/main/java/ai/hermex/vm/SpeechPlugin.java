@@ -35,6 +35,10 @@ public class SpeechPlugin extends Plugin {
     /** Tells the callbacks of the current speech from those of an earlier one. */
     private long serial;
     private boolean silent;
+    private static volatile boolean speaking;
+
+    /** Whoever listens for the name would hear Hermes. */
+    static boolean isSpeaking() { return speaking; }
 
     // Calls, alarms and other players stop the speech; a short notification
     // sound only asks to be louder than us and does not.
@@ -134,6 +138,7 @@ public class SpeechPlugin extends Plugin {
         if (current == null) return;
         PluginCall call = current;
         current = null;
+        speaking = false;
         serial++;
         ui.removeCallbacks(watch);
         if (engine != null && !status.equals("done")) engine.stop();
@@ -164,6 +169,8 @@ public class SpeechPlugin extends Plugin {
             // Refused during a phone call.
             if (audio.requestAudioFocus(focus, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { finish("stopped"); return; }
+            speaking = true;
+            if (BuildConfig.WAKE_WORD) WakePlugin.hush();
             int limit = TextToSpeech.getMaxSpeechInputLength();
             for (int start = 0; start < text.length();) {
                 int end = SpeechText.pieceEnd(text, start, limit);

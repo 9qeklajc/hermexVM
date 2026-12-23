@@ -6,6 +6,31 @@ if (releaseSigningPropertiesPath) {
     file(releaseSigningPropertiesPath).withInputStream { releaseSigningProperties.load(it) }
 }
 
+// Networks for hearing the name on the phone, from openWakeWord. The repository
+// only holds the small one that is trained for the name. Without that one the
+// app is built without the feature, its libraries and its setting.
+def wakeWord = file('src/main/assets/wake/matilde.onnx').exists()
+def wakeModels = [
+    'melspectrogram.onnx': 'ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f',
+    'embedding_model.onnx': '70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f',
+]
+def wakeAssets = layout.buildDirectory.dir('generated/wake')
+def fetchWakeModels = tasks.register('fetchWakeModels') {
+    inputs.property('models', wakeModels)
+    outputs.dir(wakeAssets)
+    doLast {
+        wakeModels.each { name, sha256 ->
+            def file = wakeAssets.get().file("wake/$name").asFile
+            def hash = { file.exists() ? java.security.MessageDigest.getInstance('SHA-256').digest(file.bytes).encodeHex().toString() : '' }
+            if (hash() == sha256) return
+            file.parentFile.mkdirs()
+            new URL("https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$name").withInputStream { input -> file.bytes = input.bytes }
+            if (hash() != sha256) { file.delete(); throw new GradleException("$name does not have the expected checksum") }
+        }
+    }
+}
+if (wakeWord) preBuild.dependsOn(fetchWakeModels)
+
 android {
     namespace "ai.hermex.vm"
     compileSdk rootProject.ext.compileSdkVersion
@@ -13,8 +38,12 @@ android {
         applicationId "ai.hermex.vm"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 12
+        versionCode 13
         versionName "0.1.4"
+        buildConfigField 'boolean', 'WAKE_WORD', "$wakeWord"
+        // The only native library is the one that runs the networks; each
+        // further architecture would add about 7 MB.
+        if (wakeWord) ndk { abiFilters 'arm64-v8a' }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -22,6 +51,8 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    buildFeatures { buildConfig true }
+    if (wakeWord) sourceSets.main.assets.srcDir(wakeAssets)
     signingConfigs {
         release {
             if (!releaseSigningProperties.isEmpty()) {
@@ -56,6 +87,9 @@ dependencies {
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    // The last version for minSdk 21; later ones need 24.
+    add(wakeWord ? 'implementation' : 'compileOnly', 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0')
+    testImplementation 'com.microsoft.onnxruntime:onnxruntime:1.20.0'
     testImplementation "junit:junit:$junitVersion"
     testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
     testImplementation 'org.json:json:20250107'

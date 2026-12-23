@@ -1,3 +1,5 @@
+import { claimMicrophone } from "./microphone";
+
 /**
  * Voice recording + transcript helpers for the composer/description fields.
  * Recording talks to the browser's MediaRecorder API directly; transcription
@@ -122,9 +124,17 @@ export async function startVoiceRecording(
     );
   }
 
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const release = await claimMicrophone();
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (cause) {
+    release();
+    throw cause;
+  }
   const stopTracks = () => {
     for (const track of stream.getTracks()) track.stop();
+    release();
   };
 
   // Anything that throws from here through a successful `recorder.start()`

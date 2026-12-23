@@ -14,6 +14,7 @@ import type { ChannelSync } from "../lib/channel";
 import type { ChatViewState } from "../lib/chat";
 import { getSpeechOutput } from "../lib/speech";
 import {
+  heardText,
   idleTalk,
   isLive,
   TalkError,
@@ -31,7 +32,9 @@ import {
 } from "../lib/talk-ask";
 import { recordUtterance } from "../lib/talk-record";
 import { blobToBase64, type VoiceRecorderResult } from "../lib/voice";
+import { questionAfterName, type HeardName } from "../lib/wake";
 import { LANGUAGE_STORAGE_KEY } from "./VoiceRecorder";
+import { useWake, WakeNotice } from "./Wake";
 import "./talk.css";
 
 const en = {
@@ -235,8 +238,8 @@ function TalkControl({
     return () => keep(false);
   }, [awake]);
 
-  /** Go on with an earlier message, or listen. */
-  function start(speakNew = false) {
+  /** Go on with an earlier message, or listen; `heard` asks one question. */
+  function start(speakNew = false, heard?: HeardName) {
     if (document.hidden) return;
     session.current?.stop();
     const key = () => opened.current ?? NEW_CHAT;
@@ -245,7 +248,9 @@ function TalkControl({
       {
         speech: getSpeechOutput(),
         language: german ? "de" : "en",
+        once: Boolean(heard),
         record: async (signal, opened) => {
+          if (heard) return heard.record(signal, opened);
           if (maxDurationMs.current === null) {
             const caps =
               await current.current.client.transcriptionCapabilities();
@@ -275,7 +280,10 @@ function TalkControl({
                 uploaded(phase === "uploading" ? Math.floor(percent) : 100),
             },
           );
-          return transcript;
+          if (!heard) return transcript;
+          const question = questionAfterName(transcript);
+          if (!heardText(question)) throw new TalkError("noQuestion");
+          return question;
         },
         ask: (message, turn) => current.current.ask(message, turn),
         keep: (message) => {
@@ -284,14 +292,20 @@ function TalkControl({
         },
       },
       (next) => {
-        if (session.current === talk) setState(next);
+        if (session.current !== talk) return;
+        setState(next);
+        // After one question, or none, the phone waits for the name again.
+        if (heard && (next.phase === "idle" || next.problem === "noQuestion"))
+          close();
       },
       job,
     );
     session.current = talk;
     if (!dialog.current?.open) dialog.current?.showModal();
-    if (blocked) talk.startPaused();
-    else if (job && !speakNew) talk.resume();
+    if (blocked) {
+      heard?.cancel();
+      talk.startPaused();
+    } else if (job && !speakNew) talk.resume();
     else talk.start();
     talk.setOnline(online);
   }
@@ -302,6 +316,10 @@ function TalkControl({
   }
 
   const { phase, problem } = state;
+  const wake = useWake(phase === "idle" && online && !occupied, (question) => {
+    if (document.hidden) question.cancel();
+    else start(true, question);
+  });
   const preparing = phase === "listening" && !state.open;
   const unavailable = occupied || !online;
   const uploading =
@@ -311,6 +329,7 @@ function TalkControl({
   const unsent = waiting?.sent === false;
   return (
     <>
+      <WakeNotice status={wake} />
       <button
         type="button"
         className="talk-launch"
