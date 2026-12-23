@@ -1,13 +1,17 @@
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
+  HermesChannel,
   HermesChannelMessage,
   HermesChannelSyncResult,
 } from "@contexcgi/protocol";
 import {
   CHANNEL_WINDOW,
+  channelList,
   ChannelSync,
+  channelView,
   deleteChannelDatabase,
+  newChannelId,
   openChannelDatabase,
   type ChannelClient,
 } from "./channel";
@@ -16,7 +20,10 @@ const message = (
   seq: number,
   id = `agent-${seq}`,
   from: "agent" | "client" = "agent",
-): HermesChannelMessage => ({ seq, id, from, text: id, at: seq, files: [] });
+  channel = "phone",
+): HermesChannelMessage => ({
+  ...{ seq, id, from, channel, text: id, at: seq, files: [] },
+});
 const page = (
   storeId: string,
   latestSeq: number,
@@ -26,6 +33,7 @@ const fake = () => ({
   syncChannel: vi.fn<ChannelClient["syncChannel"]>(),
   sendChannelMessage: vi.fn<ChannelClient["sendChannelMessage"]>(),
   readChannelFile: vi.fn<ChannelClient["readChannelFile"]>(),
+  saveChannel: vi.fn<ChannelClient["saveChannel"]>(),
 });
 let dbId = 0;
 const database = () => openChannelDatabase(`channel-test-${++dbId}`);
@@ -54,7 +62,11 @@ describe("ChannelSync", () => {
     expect(channel.trigger()).toBe(inFlight);
     deliver(page("first", 2, message(1)));
     await inFlight;
-    expect(client.syncChannel.mock.calls).toEqual([[0], [1], [2]]);
+    expect(client.syncChannel.mock.calls).toEqual([
+      [0, 0],
+      [1, 0],
+      [2, 0],
+    ]);
     expect(channel.snapshot().messages.map((item) => item.seq)).toEqual([
       1, 2, 3,
     ]);
@@ -66,7 +78,7 @@ describe("ChannelSync", () => {
     client.syncChannel.mockResolvedValueOnce(page("first", 3));
     restored.setClient(client);
     await restored.trigger();
-    expect(client.syncChannel).toHaveBeenLastCalledWith(3);
+    expect(client.syncChannel).toHaveBeenLastCalledWith(3, 0);
     expect(restored.snapshot().unread).toBe(0);
     expect(restored.snapshot().messages).toEqual(channel.snapshot().messages);
     (await db).close();
@@ -95,7 +107,10 @@ describe("ChannelSync", () => {
     );
     restored.setClient(client);
     await restored.trigger();
-    expect(client.syncChannel.mock.calls).toEqual([[0], [0]]);
+    expect(client.syncChannel.mock.calls).toEqual([
+      [0, 0],
+      [0, 0],
+    ]);
     expect(restored.snapshot().messages).toEqual([message(1)]);
     (await db).close();
   });
@@ -112,7 +127,11 @@ describe("ChannelSync", () => {
     await channel.trigger();
     await channel.markSeen();
     await channel.trigger();
-    expect(client.syncChannel.mock.calls).toEqual([[0], [2], [0]]);
+    expect(client.syncChannel.mock.calls).toEqual([
+      [0, 0],
+      [2, 0],
+      [0, 0],
+    ]);
     expect(channel.snapshot().messages).toEqual([message(1, "replacement")]);
     expect(channel.snapshot().unread).toBe(1);
     const other = new ChannelSync(database());
@@ -120,7 +139,7 @@ describe("ChannelSync", () => {
     otherClient.syncChannel.mockResolvedValue(page("unrelated", 0));
     other.setClient(otherClient);
     await other.trigger();
-    expect(otherClient.syncChannel).toHaveBeenCalledWith(0);
+    expect(otherClient.syncChannel).toHaveBeenCalledWith(0, 0);
     expect(other.snapshot().messages).toEqual([]);
     (await db).close();
   });
@@ -154,13 +173,14 @@ describe("ChannelSync", () => {
     const channel = new ChannelSync(db);
     channel.setClient(client);
     await channel.trigger();
-    await channel.enqueue("reply", ["upload-id"]);
+    await channel.enqueue("phone", "reply", ["upload-id"]);
     await vi.waitFor(() => expect(channel.snapshot().sending.size).toBe(0));
     const id = channel.snapshot().replies[0]?.id;
     if (!id) throw new Error("Failed reply was not retained");
     expect(channel.snapshot().errors.get(id)).toBe("offline");
     expect(client.sendChannelMessage).toHaveBeenCalledWith({
       id,
+      channel: "phone",
       text: "reply",
       fileIds: ["upload-id"],
     });
@@ -201,11 +221,11 @@ describe("ChannelSync", () => {
     const channel = new ChannelSync(db);
     channel.setClient(client);
     await channel.trigger();
-    expect(channel.snapshot().agent?.model).toBe("glm");
+    expect(channel.snapshot().agents.phone?.model).toBe("glm");
 
     const texts = () =>
       client.sendChannelMessage.mock.calls.map(([input]) => input.text);
-    await channel.enqueueInOrder(["/stop", "/model a", "later"]);
+    await channel.enqueueInOrder("phone", ["/stop", "/model a", "later"]);
     await vi.waitFor(() => expect(texts()).toEqual(["/stop"]));
     arrive();
     await vi.waitFor(() => expect(channel.snapshot().errors.size).toBe(1));
@@ -261,7 +281,7 @@ describe("ChannelSync", () => {
     stuck.syncChannel.mockReturnValue(never);
     stuck.sendChannelMessage.mockReturnValue(never);
     void channel.trigger();
-    await channel.enqueue("reply", []);
+    await channel.enqueue("phone", "reply", []);
     await vi.waitFor(() => expect(channel.snapshot().sending.size).toBe(1));
 
     const current = fake();
@@ -283,11 +303,11 @@ describe("ChannelSync", () => {
     client.sendChannelMessage.mockRejectedValue(new Error("upload expired"));
     const channel = new ChannelSync(db);
     channel.setClient(client);
-    await expect(channel.enqueue("é".repeat(131_073), [])).rejects.toThrow(
-      "256 KB",
-    );
+    await expect(
+      channel.enqueue("phone", "é".repeat(131_073), []),
+    ).rejects.toThrow("256 KB");
     expect(channel.snapshot().replies).toEqual([]);
-    await channel.enqueue("é".repeat(131_072), []);
+    await channel.enqueue("phone", "é".repeat(131_072), []);
     const id = channel.snapshot().replies[0]!.id;
     await vi.waitFor(() =>
       expect(channel.snapshot().errors.get(id)).toBe("upload expired"),
@@ -324,5 +344,191 @@ describe("ChannelSync", () => {
     expect(await load("kept")).toBe(1);
     await deleteChannelDatabase();
     expect(await load("kept")).toBe(0);
+  });
+
+  const channelOf = (id: string, change = {}): HermesChannel => ({
+    ...{ id, name: id, purpose: "", createdAt: 1, createdBy: "user" },
+    ...change,
+  });
+  const garden = channelOf("garden");
+  const main = channelOf("phone", { name: "Main" });
+
+  it("keeps messages, unread counts and the seen position apart by channel", async () => {
+    const db = database();
+    const client = fake();
+    client.syncChannel
+      .mockResolvedValueOnce({
+        ...page(
+          "s",
+          4,
+          message(1),
+          message(2, "g2", "agent", "garden"),
+          message(3, "g3", "agent", "garden"),
+          message(4),
+        ),
+        ...{ channels: [main, garden], channelsSeq: 2 },
+        agents: { garden: { busy: true } },
+      })
+      .mockResolvedValue({ ...page("s", 4), channelsSeq: 2 });
+    const sync = new ChannelSync(db);
+    sync.setClient(client);
+    await sync.trigger();
+    // Channels came with the first page, so one more page confirms the end.
+    expect(client.syncChannel.mock.calls).toEqual([
+      [0, 0],
+      [4, 2],
+    ]);
+    const unread = (engine: ChannelSync) => {
+      const { unread, summaries } = engine.snapshot();
+      return [
+        unread,
+        ...[...summaries].map(([id, summary]) => [id, summary.unread]),
+      ];
+    };
+    expect(unread(sync)).toEqual([4, ["phone", 2], ["garden", 2]]);
+    expect(channelView(sync.snapshot(), "phone").messages).toHaveLength(2);
+    expect(channelView(sync.snapshot(), "garden").loaded).toBe(false);
+
+    await sync.view("garden");
+    const view = channelView(sync.snapshot(), "garden");
+    expect(view.messages.map(({ id }) => id)).toEqual(["g2", "g3"]);
+    await sync.markSeen();
+    expect(unread(sync)).toEqual([2, ["phone", 2], ["garden", 0]]);
+
+    // Another channel's message counts there and leaves this view alone.
+    client.syncChannel.mockResolvedValue({
+      ...page("s", 5, message(5)),
+      channelsSeq: 2,
+    });
+    await sync.trigger();
+    expect(sync.snapshot().messages).toHaveLength(2);
+    expect(unread(sync)[0]).toBe(3);
+    expect(channelList(sync.snapshot()).active[0]?.id).toBe("phone");
+
+    const restored = new ChannelSync(db);
+    await vi.waitFor(() =>
+      expect(unread(restored)).toEqual([3, ["phone", 3], ["garden", 0]]),
+    );
+    (await db).close();
+  });
+
+  it("creates a channel, sends to it and hides it when archived", async () => {
+    const db = database();
+    const client = fake();
+    client.syncChannel.mockResolvedValue({ ...page("s", 0), channelsSeq: 1 });
+    const sync = new ChannelSync(db);
+    sync.setClient(client);
+    await sync.trigger();
+    client.saveChannel.mockResolvedValue({ channel: garden });
+    client.syncChannel
+      .mockResolvedValueOnce({
+        ...{ ...page("s", 0), channels: [garden], channelsSeq: 2 },
+      })
+      .mockResolvedValue({ ...page("s", 0), channelsSeq: 2 });
+    await sync.saveChannel({ id: "garden", name: "garden" });
+    expect(channelView(sync.snapshot(), "garden").channel).toEqual(garden);
+    client.sendChannelMessage.mockRejectedValue(new Error("archived"));
+    await sync.enqueue("garden", "water", []);
+    await vi.waitFor(() => expect(sync.snapshot().errors.size).toBe(1));
+    expect(client.sendChannelMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ channel: "garden", text: "water" }),
+    );
+    expect(channelView(sync.snapshot(), "garden").replies).toHaveLength(1);
+    expect(channelView(sync.snapshot(), "phone").replies).toHaveLength(0);
+
+    const archived = { ...garden, archivedAt: 9 };
+    client.syncChannel
+      .mockResolvedValueOnce({
+        ...page("s", 1, message(1, "g1", "agent", "garden")),
+        ...{ channels: [archived], channelsSeq: 3 },
+      })
+      .mockResolvedValue({ ...page("s", 1), channelsSeq: 3 });
+    await sync.trigger();
+    const list = channelList(sync.snapshot());
+    expect(list.active.map(({ id }) => id)).toEqual(["phone"]);
+    expect(list.archived).toEqual([archived]);
+    expect(sync.snapshot().unread).toBe(0);
+    (await db).close();
+  });
+
+  it("falls back to Main on a bridge without channels and holds back other replies", async () => {
+    const db = database();
+    const client = fake();
+    const unnamed = { ...message(1), channel: undefined };
+    client.syncChannel.mockResolvedValueOnce({
+      ...page("s", 1, unnamed),
+      agent: { busy: false, model: "m" },
+    });
+    const sync = new ChannelSync(db);
+    sync.setClient(client);
+    await sync.trigger();
+    const state = sync.snapshot();
+    expect(state.multiple).toBe(false);
+    expect(state.channels.map(({ name }) => name)).toEqual(["Main"]);
+    expect(state.messages).toEqual([message(1)]);
+    expect(state.agents.phone?.model).toBe("m");
+    await sync.enqueue("garden", "not for Main", []);
+    await vi.waitFor(() => expect(sync.snapshot().errors.size).toBe(1));
+    expect(client.sendChannelMessage).not.toHaveBeenCalled();
+    (await db).close();
+  });
+
+  it("upgrades a database from before channels", async () => {
+    const name = `channel-test-${++dbId}`;
+    await new Promise<void>((resolve, reject) => {
+      const old = indexedDB.open(`hermex-agent-channel-${name}`, 1);
+      old.onerror = () => reject(old.error);
+      old.onupgradeneeded = () => {
+        const messages = old.result.createObjectStore("messages", {
+          keyPath: "seq",
+        });
+        messages.createIndex("from", ["from", "seq"]);
+        const unnamed = { ...message(1), channel: undefined };
+        messages.put(unnamed);
+        messages.put(message(2, "g", "agent", "garden")); // From a new bridge.
+        messages.put(message(3));
+        const replies = old.result.createObjectStore("replies", {
+          keyPath: "id",
+        });
+        replies.put({ id: "r", text: "unsent", at: 1 });
+        const state = old.result.createObjectStore("state");
+        state.put({ storeId: "s", seq: 3 }, "cursor");
+        state.put({ storeId: "s", seq: 2 }, "seen");
+      };
+      old.onsuccess = () => {
+        old.result.close();
+        resolve();
+      };
+    });
+    const db = openChannelDatabase(name);
+    const sync = new ChannelSync(db);
+    await vi.waitFor(() => expect(sync.snapshot().unread).toBe(1));
+    expect(sync.snapshot().messages).toEqual([message(1), message(3)]);
+    expect(channelView(sync.snapshot(), "phone").replies).toHaveLength(1);
+    const client = fake();
+    client.syncChannel
+      .mockResolvedValueOnce({
+        ...{ ...page("s", 3), channels: [main, garden], channelsSeq: 2 },
+      })
+      .mockResolvedValue({ ...page("s", 3), channelsSeq: 2 });
+    sync.setClient(client);
+    await sync.trigger();
+    // The old position covers every channel.
+    expect(sync.snapshot().summaries.get("garden")).toMatchObject({
+      unread: 0,
+      last: { id: "g" },
+    });
+    (await db).close();
+  });
+
+  it("picks an id that no channel uses", () => {
+    const taken = [main, garden, channelOf("garden-2")];
+    expect(newChannelId("Garden!", taken)).toBe("garden-3");
+    expect(newChannelId("Phone", taken)).toBe("phone-2");
+    expect(newChannelId("Дом", taken)).toBe("channel");
+    const long = "a".repeat(40);
+    expect(newChannelId(long, [channelOf("a".repeat(32))])).toBe(
+      `${"a".repeat(30)}-2`,
+    );
   });
 });

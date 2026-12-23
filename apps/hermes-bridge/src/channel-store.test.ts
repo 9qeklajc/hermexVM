@@ -1,5 +1,6 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { mkdirSync } from "node:fs";
 import {
   mkdtemp,
   readdir,
@@ -310,6 +311,7 @@ describe("hermex CLI", () => {
         seq: 3,
         id: "reply",
         from: "client",
+        channel: "phone",
         text: "new",
         at: reply.at,
         files: [{ ...reply.files[0], path: alreadyPrinted?.files[0]?.path }],
@@ -569,5 +571,184 @@ describe("channel review regressions", () => {
     store = new ChannelStore(root);
     expect(store.get("admitted")?.files).toHaveLength(1);
     expect(store.get("too-late")).toBeUndefined();
+  });
+});
+
+/** The schema and statements of the version before channels (6a36748). */
+const oldSchema = `
+  CREATE TABLE channel_meta (storeId TEXT NOT NULL, singleton INTEGER PRIMARY KEY CHECK (singleton = 1));
+  CREATE TABLE channel_message (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+    "from" TEXT NOT NULL, sender TEXT, text TEXT NOT NULL,
+    files TEXT NOT NULL, fileDir TEXT, at INTEGER NOT NULL,
+    clientPubkey TEXT
+  );
+  CREATE INDEX channel_message_from_seq ON channel_message("from", seq);
+  CREATE TABLE channel_staging (dir TEXT PRIMARY KEY, pid INTEGER NOT NULL);
+  CREATE TABLE channel_client (
+    pubkey TEXT PRIMARY KEY, syncedSeq INTEGER NOT NULL,
+    rungSeq INTEGER NOT NULL DEFAULT 0, lastCreatedAt INTEGER NOT NULL DEFAULT 0
+  );
+  INSERT INTO channel_meta VALUES ('old-store', 1);
+  INSERT INTO channel_client VALUES ('phone-key', 2, 2, 5);
+  INSERT INTO channel_staging VALUES ('active', ${process.pid});
+`;
+const oldInsert = `INSERT INTO channel_message (id, "from", sender, text, files, fileDir, at, clientPubkey)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+
+function openOldStore() {
+  mkdirSync(join(root, "channel"));
+  const old = new DatabaseSync(join(root, "channel", "channel.db"));
+  old.exec("PRAGMA journal_mode = WAL");
+  old.exec(oldSchema);
+  return old;
+}
+
+describe("channels", () => {
+  it("migrates an old store that an old process still uses", async () => {
+    const old = openOldStore();
+    try {
+      const insert = old.prepare(oldInsert);
+      insert.run("a", "agent", "hermes", "hi", "[]", null, 1, null);
+      insert.run("b", "client", null, "yes", "[]", null, 2, "phone-key");
+      const select = old.prepare(
+        "SELECT * FROM channel_message WHERE seq > ? ORDER BY seq",
+      );
+      expect(select.all(0)).toHaveLength(2);
+
+      // Several first starts at once: one migrates, none fails.
+      const lists = await Promise.all(
+        [1, 2, 3].map(() => runCli("channel", "list").done),
+      );
+      for (const { code, stderr, stdout } of lists) {
+        expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+        expect(JSON.parse(stdout)).toMatchObject({ id: "phone", name: "Main" });
+      }
+      store = new ChannelStore(root);
+      expect(store.storeId).toBe("old-store");
+      expect(store.clients()).toEqual([
+        { pubkey: "phone-key", syncedSeq: 2, rungSeq: 2 },
+      ]);
+      const page = await store.sync("phone-key", 0, 50);
+      expect(page.messages.map(({ id, channel }) => [id, channel])).toEqual([
+        ["a", "phone"],
+        ["b", "phone"],
+      ]);
+      expect(store.get("a")).toEqual({
+        ...{ seq: 1, id: "a", from: "agent", channel: "phone" },
+        ...{ sender: "hermes", text: "hi", files: [], at: 1 },
+      });
+
+      // The old process keeps writing and reading through its open handle.
+      insert.run("c", "agent", null, "from old", "[]", null, 3, null);
+      await store.createChannel({ id: "garden", name: "Garden", purpose: "" });
+      await store.send({
+        ...{ id: "d", from: "client", channel: "garden", text: "water?" },
+        clientPubkey: "phone-key",
+      });
+      expect(store.get("c")?.channel).toBe("phone");
+      expect(select.all(2).map(({ id }) => id)).toEqual(["c", "d"]);
+    } finally {
+      old.close();
+    }
+    // Reopening changes nothing.
+    await store.close();
+    store = new ChannelStore(root);
+    expect(store.channels().map(({ id }) => id)).toEqual(["phone", "garden"]);
+  }, 20_000);
+
+  it("creates a channel once, however many processes ask", async () => {
+    const results = await Promise.all(
+      ["A", "B"].map(
+        (purpose) =>
+          runCli("channel", "create", "Home Öffice!", "--purpose", purpose)
+            .done,
+      ),
+    );
+    expect(results.map(({ code }) => code)).toEqual([0, 0]);
+    const [first, second] = results.map(({ stdout }) => JSON.parse(stdout));
+    expect(first).toEqual(second);
+    expect(first).toMatchObject({ id: "home-office", createdBy: "agent" });
+
+    const send = await runCli("send", "hi", "--channel", "home-office").done;
+    expect(send.code).toBe(0);
+    store = new ChannelStore(root);
+    expect(store.nextToRing(0)?.channel).toBe("home-office");
+
+    const archive = await runCli("channel", "archive", "home-office").done;
+    expect(JSON.parse(archive.stdout).archivedAt).toEqual(expect.any(Number));
+    for (const [args, message] of [
+      [["send", "x", "--channel", "home-office"], "Channel is archived"],
+      [["send", "x", "--channel", "nowhere"], "Unknown channel: nowhere"],
+      [["channel", "archive", "nowhere"], "Unknown channel: nowhere"],
+      [["channel", "archive", "phone"], "main channel cannot be"],
+      [["channel", "create", "Phone", "--purpose", ""], "built-in main"],
+      [["channel", "create", "Дом", "--purpose", ""], "add --id"],
+      [
+        ["channel", "create", "x", "--purpose", "", "--id", "A:b"],
+        "lower-case",
+      ],
+      [["channel", "create", "Home Office", "--purpose", ""], "is archived"],
+    ] as const) {
+      const result = await runCli(...args).done;
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(message);
+    }
+    expect((await runCli("channel", "create", "x").done).code).toBe(2);
+    expect(store.latestSeq()).toBe(1);
+  }, 30_000);
+
+  it("syncs only changed channels and rejects changes to the main one", async () => {
+    store = new ChannelStore(root);
+    const first = await store.sync("phone-key", 0, 50);
+    expect(first).toMatchObject({
+      channelsSeq: 1,
+      channels: [{ id: "phone" }],
+    });
+    const garden = await store.saveChannel({
+      ...{ id: "garden", name: " Garden ", purpose: "Plants" },
+    });
+    expect(garden).toMatchObject({ name: "Garden", createdBy: "user" });
+    // A repeated request changes nothing.
+    await store.saveChannel({
+      id: "garden",
+      name: "Garden",
+      purpose: "Plants",
+    });
+    const second = await store.sync("phone-key", 0, 50, 1);
+    expect(second).toMatchObject({ channelsSeq: 2, channels: [garden] });
+    const idle = await store.sync("phone-key", 0, 50, 2);
+    expect(idle.channelsSeq).toBe(2);
+    expect(idle.channels).toBeUndefined();
+
+    await store.saveChannel({ id: "garden", archived: true });
+    await expect(
+      store.send({ id: "x", from: "client", channel: "garden", text: "x" }),
+    ).rejects.toThrow("Channel is archived");
+    expect(await store.saveChannel({ id: "garden", archived: false })).toEqual(
+      garden,
+    );
+    await expect(
+      store.saveChannel({ id: "phone", archived: true }),
+    ).rejects.toThrow("main channel cannot be");
+    await expect(store.saveChannel({ id: "new" })).rejects.toThrow(
+      "name is required",
+    );
+  });
+
+  it("gives the listener the channel with its name and purpose", async () => {
+    store = new ChannelStore(root);
+    await store.saveChannel({
+      id: "garden",
+      name: "Garden",
+      purpose: "Plants",
+    });
+    await store.send({ id: "1", from: "client", text: "main" });
+    await store.send({ id: "2", from: "client", channel: "garden", text: "g" });
+    expect(store.replies(0)).toMatchObject([
+      { seq: 1, channel: "phone" },
+      { channel: "garden", channelName: "Garden", channelPurpose: "Plants" },
+    ]);
+    expect(store.replies(0)[0]).not.toHaveProperty("channelName");
   });
 });

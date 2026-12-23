@@ -12,11 +12,21 @@ ln -s /absolute/path/to/checkout/integrations/hermes-channel ~/.hermes/plugins/h
 hermes plugins enable hermes-channel
 ```
 
-For a named profile, symlink into that profile's `plugins/` directory and enable the plugin in that profile. On the next gateway start, the plugin listens for new messages. Use `send_message` with `target="hermex"` or set `deliver=hermex` on a cron job; both default to the single `phone` chat with no home-channel setting required. Outbound delivery writes to the store even when the gateway is down.
+For a named profile, symlink into that profile's `plugins/` directory and enable the plugin in that profile. On the next gateway start, the plugin listens for new messages. Use `send_message` with `target="hermex:<channel id>"` or set `deliver=hermex:<channel id>` on a cron job. Without an id both go to `phone`, the main channel, or to the id in `HERMEX_HOME_CHANNEL`. An unknown or archived channel is an error. Outbound delivery writes to the store even when the gateway is down.
+
+Build the CLI before you restart the gateway with a new plugin version: channels other than `phone` need a CLI that knows `--channel`.
+
+## Channels and helpers
+
+The channel id is the Hermes chat id. So every channel is a conversation of its own (`agent:main:hermex:dm:<id>`), with its own history, `/model` and running turn, all served by the profile that runs the plugin. The agent gets a channel's name and purpose through Hermes' channel prompt; the main channel has none.
+
+The main agent is the orchestrator in all of them. The platform hint tells it when to answer itself, when to hire helpers and when to create a channel. Hermes does the rest: a `delegate_task` result re-enters the session that started it, and a kanban task reports to the chat that created it. Helpers cannot send messages themselves; the main agent reports for them.
 
 ## Inbound delivery
 
 The first run starts at the end of the channel store. Later runs resume from an atomic cursor at `<Hermes home>/plugin-data/hermes-channel/cursor.json`; if the store is recreated, the new store is read from the beginning. The listener needs a `hermex` CLI that supports `listen --store`. Oversized records and events that fail dispatch three times are logged and skipped.
+
+One listener and one cursor serve all channels. Messages are handed to Hermes in order within a channel; a channel that is slow to take one does not hold up the others. The cursor only passes a message once it and every earlier one, in any channel, was handed over. After a stop in between, later messages of other channels are therefore handed over again at the next start; Hermes versions with a durable queue recognise their ids and do not run them twice.
 
 The cursor moves only after a message was handed to Hermes. While a session is busy, Hermes can hold a message briefly to merge it with the next one; if Hermes reports when such messages are committed (`when_returned_inputs_durable`), the cursor waits for that, while the listener reads on. A normal stop during this time therefore replays the held messages at the next start. Older Hermes versions without that report move the cursor right after hand-off, so they can lose a held message.
 

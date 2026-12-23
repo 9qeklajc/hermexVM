@@ -116,6 +116,26 @@ def test_send_message_tool_routes_text_and_multiple_files(hermex):
     assert second["file"] == list(map(str, paths)) and second["files"] == ["file 0", "file 1"]
 
 
+def test_send_message_and_cron_reach_the_addressed_channel(hermex):
+    from cron.scheduler_delivery import _resolve_delivery_target
+    from tools.send_message_tool import send_message_tool
+
+    path = hermex.fake.state / "plan.pdf"
+    path.write_text("plan")
+    response = json.loads(send_message_tool({"target": "hermex:home-office", "message": f'Plan\nMEDIA:"{path}"'}))
+    assert response.get("success") and response.get("media_delivered"), response
+    asyncio.run(hermex.adapter.send("garden", "live"))
+    asyncio.run(hermex.adapter.send_document("garden", str(path)))
+    asyncio.run(hermex.adapter.send("phone", "main"))
+    assert [(call["channel"], call["files"]) for call in hermex.fake.calls("send")] == [
+        ("home-office", ["plan"]), ("garden", []), ("garden", ["plan"]), ("phone", [])]
+    assert "--channel=phone" not in hermex.fake.calls("send")[-1]["argv"]  # A CLI from before channels works for Main.
+    target = _resolve_delivery_target({"deliver": "hermex:home-office"})
+    assert (target["platform"], target["chat_id"]) == ("hermex", "home-office")
+    origin = {"platform": "hermex", "chat_id": "garden"}
+    assert _resolve_delivery_target({"deliver": "origin", "origin": origin})["chat_id"] == "garden"
+
+
 def test_send_via_live_adapter_native_media(hermex, monkeypatch):
     from gateway import run
     from tools.send_message_tool import _send_via_adapter
@@ -176,9 +196,10 @@ def test_send_timeout_kills_child_and_retries_with_same_id(hermex, monkeypatch):
         os.kill(first["pid"], 0)
 
 
-def record(seq, text, files=None):
+def record(seq, text, files=None, channel=None):
     return {"seq": seq, "id": f"msg-{seq}", "from": "display name", "text": text, "files": files or [],
-            "at": 1_700_000_000_012}
+            "at": 1_700_000_000_012, **({"channel": channel, "channelName": channel.title(),
+                                         "channelPurpose": f"All about the {channel}."} if channel else {})}
 
 
 async def eventually(predicate):
@@ -408,6 +429,51 @@ def test_failed_cursor_write_is_retried_without_dispatching_again(hermex, monkey
     assert [call["after"] for call in hermex.fake.calls("listen")] == [0, 1]
 
 
+def test_blocked_channel_delays_neither_the_others_nor_loses_its_place(hermex, monkeypatch):
+    hermex.cursor.unlink(missing_ok=True)
+    hermex.fake.set_inbox()
+    monkeypatch.setattr(hermex.module, "_BACKOFF_INITIAL", 0.02)
+    inbox = [record(1, "blocks"), record(2, "waits"), record(3, "a", channel="garden"),
+             record(4, "fails", channel="shed"), record(5, "b", channel="garden")]
+    events, release = [], asyncio.Event()
+
+    async def collect(event):
+        events.append((event.source.chat_id, event.text))
+        if event.text == "fails":
+            raise RuntimeError
+        if event.text == "blocks":
+            await release.wait()
+
+    async def listen():
+        adapter = hermex.adapter
+        adapter.handle_message = collect
+        assert await adapter.connect()
+        try:
+            await eventually(lambda: hermex.fake.calls("listen"))
+            hermex.fake.set_inbox(*inbox)
+            await eventually(lambda: events.count(("shed", "fails")) == 3 and ("garden", "b") in events)
+            assert events[0] == ("phone", "blocks") and ("phone", "waits") not in events
+            assert events.index(("garden", "a")) < events.index(("garden", "b"))
+            assert cursor_is(hermex.cursor, "store-1", 0)
+            # A restarted listener goes on after what was read, not after the cursor.
+            os.kill(hermex.fake.calls("listen")[0]["pid"], signal.SIGKILL)
+            await eventually(lambda: len(hermex.fake.calls("listen")) == 2)
+            assert hermex.fake.calls("listen")[-1]["after"] == 5
+            await adapter.disconnect()
+            assert cursor_is(hermex.cursor, "store-1", 0)
+
+            # A new start replays everything after the cursor.
+            events.clear()
+            release.set()
+            assert await adapter.connect()
+            await eventually(lambda: cursor_is(hermex.cursor, "store-1", 5))
+            assert [text for channel, text in events if channel == "phone"] == ["blocks", "waits"]
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(listen())
+
+
 def test_older_hermes_without_durable_hook_checkpoints_after_return(hermex, monkeypatch):
     hermex.cursor.unlink(missing_ok=True)
     hermex.fake.set_inbox()
@@ -434,10 +500,11 @@ class BusyGateway:
 
     def __init__(self, hermex, monkeypatch):
         self.hermex, self.monkeypatch, self.executed = hermex, monkeypatch, []
+        self.events = []
         self.prefix = hermex.fake.state.name  # Hermes refuses to run an id twice, and the tests share its database.
 
-    def record(self, *args):
-        message = record(*args)
+    def record(self, *args, **kwargs):
+        message = record(*args, **kwargs)
         return {**message, "id": f"{self.prefix}-{message['seq']}"}
 
     async def start(self):
@@ -452,6 +519,7 @@ class BusyGateway:
 
         async def turn(event, source, quick_key, run_generation):
             self.executed.append((event.text, len(event.media_urls)))
+            self.events.append(event)
             await self.runner._mark_durable_active_turn(event, quick_key)  # As every real turn does.
             if event.text == "long turn":
                 self.running.set()
@@ -554,6 +622,75 @@ def test_held_busy_burst_merges_and_checkpoints_once_committed(hermex, monkeypat
 
     asyncio.run(scenario())
     assert gateway.executed == [("long turn", 0), ("", 2), ("different kind", 0)]
+
+
+def test_busy_channel_does_not_block_another_one(hermex, monkeypatch):
+    gateway = BusyGateway(hermex, monkeypatch)
+
+    async def scenario():
+        adapter = hermex.adapter
+        try:
+            await gateway.start()  # Main is in a turn and holds a burst, seq 2 and 3.
+            hermex.fake.set_inbox(*gateway.inbox, gateway.record(4, "water?", channel="garden"))
+            await eventually(lambda: [call["channel"] for call in hermex.fake.calls("send")] == ["garden"])
+            assert not gateway.finish.is_set() and gateway.executed == [("long turn", 0), ("water?", 0)]
+            assert cursor_is(hermex.cursor, "store-1", 1)  # The held burst comes first.
+            event = gateway.events[-1]
+            assert (event.source.chat_id, event.source.chat_name) == ("garden", "Garden")
+            assert "id: garden" in event.channel_prompt and "All about the garden." in event.channel_prompt
+            assert gateway.events[0].channel_prompt is None
+            assert set(gateway.runner.session_store._entries) >= {
+                "agent:main:hermex:dm:phone", "agent:main:hermex:dm:garden"}
+
+            await adapter.cancel_background_tasks()
+            await gateway.runner._bounded_adapter_teardown(adapter, adapter.platform)
+            assert cursor_is(hermex.cursor, "store-1", 1)
+            adapter = hermex.entry.adapter_factory(hermex.config.platforms[hermex.platform])
+            await gateway.connect(adapter)
+            hermex.fake.set_inbox(*gateway.inbox, gateway.record(4, "water?", channel="garden"),
+                                  gateway.record(5, "last"))
+            await eventually(lambda: cursor_is(hermex.cursor, "store-1", 5))
+            await gateway.settle()
+        finally:
+            await gateway.stop(adapter)
+            await asyncio.to_thread(gateway.authority.db.close)
+
+    asyncio.run(scenario())
+    texts = [text for text, _ in gateway.executed]
+    assert texts.count("water?") == 1 and texts[-1] == "last"  # Hermes recognised the replayed message.
+    assert sum(files for _, files in gateway.executed) == 2
+
+
+def test_delegation_result_returns_to_the_channel_that_asked(hermex, monkeypatch):
+    from tools import async_delegation
+    from tools.process_registry import process_registry
+
+    gateway = BusyGateway(hermex, monkeypatch)
+
+    async def scenario():
+        try:
+            await gateway.start()
+            hermex.fake.set_inbox(*gateway.inbox, gateway.record(4, "compare pumps", channel="garden"))
+            await eventually(lambda: len(hermex.fake.calls("send")) == 1)
+            key = "agent:main:hermex:dm:garden"
+            handle = async_delegation.dispatch_async_delegation(
+                goal="compare pumps", context=None, toolsets=None, role="leaf", model="m", session_key=key,
+                parent_session_id=gateway.runner.session_store._entries[key].session_id,
+                runner=lambda: {"status": "completed", "summary": "pump B wins"})
+            assert handle["status"] == "dispatched", handle
+            result = await asyncio.to_thread(process_registry.completion_queue.get, timeout=5)
+            assert result["delegation_id"] == handle["delegation_id"]
+            assert await gateway.runner._deliver_completion_notification("[result] pump B wins", result)
+            await eventually(lambda: len(hermex.fake.calls("send")) == 2)
+            assert "pump B wins" in gateway.events[-1].text
+            assert gateway.events[-1].source.chat_id == "garden"
+            assert [call["channel"] for call in hermex.fake.calls("send")] == ["garden", "garden"]
+            await gateway.settle()
+        finally:
+            await gateway.stop(hermex.adapter)
+            await asyncio.to_thread(gateway.authority.db.close)
+
+    asyncio.run(scenario())
 
 
 # The app's model picker sends `/model` as a channel message; Hermes' own command code answers it below.
@@ -665,6 +802,11 @@ def test_real_cli_outbound_text_and_file(hermex, real_cli, tmp_path):
     assert [(file["name"], file["sizeBytes"]) for file in message["files"]] == [("report.txt", 9)]
     stored, = (tmp_path / "bridge" / "channel" / "files").glob("*/0")
     assert stored.read_text() == "file body"
+
+    unknown = asyncio.run(hermex.adapter.send("garden", "hello"))
+    assert not unknown.success and "Unknown channel: garden" in unknown.error
+    assert real_cli("channel", "create", "Garden", "--purpose", "Plants").returncode == 0
+    assert asyncio.run(hermex.adapter.send("garden", "hello")).success
 
 
 def run_node(script, *args):

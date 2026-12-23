@@ -121,6 +121,6 @@ public class ChannelRelayTest {
         assertEquals(1059, filter.getJSONArray("kinds").getInt(0));
         assertEquals(bridge, filter.getJSONArray("authors").getString(0));
         assertEquals(client, filter.getJSONArray("#p").getString(0));
-        assertEquals(1, filter.getInt("limit"));
+        assertEquals(20, filter.getInt("limit"));
     }
 }

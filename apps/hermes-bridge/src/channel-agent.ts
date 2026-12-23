@@ -4,8 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import type { HermesChannelAgent } from "@contexcgi/protocol";
 import { parse as parseYaml } from "yaml";
 
-/** The one conversation the hermex plugin (integrations/hermes-channel) opens. */
-const SESSION_KEY = "agent:main:hermex:dm:phone";
+/** The conversations the hermex plugin (integrations/hermes-channel) opens. */
+const SESSION_PREFIX = "agent:main:hermex:dm:";
 
 type Rec = Record<string, unknown>;
 const rec = (value: unknown): Rec =>
@@ -14,40 +14,46 @@ const text = (value: unknown): string | undefined =>
   (typeof value === "string" && value.trim()) || undefined;
 
 /**
- * What the Hermes gateway has on record for the channel conversation, read
- * only. A model that cannot be determined is left out; undefined means the
- * conversation itself is unknown.
+ * What the Hermes gateway has on record for each channel's conversation, by
+ * channel id, read only. A model that cannot be determined is left out; a
+ * channel without a conversation is missing.
  */
-export function readChannelAgent(
+export function readChannelAgents(
   hermesHome: string,
-): HermesChannelAgent | undefined {
+): Record<string, HermesChannelAgent> {
   try {
     const db = new DatabaseSync(join(hermesHome, "state.db"), {
       readOnly: true,
     });
-    let row: Rec | undefined;
+    let rows: Rec[];
     try {
-      row = db
+      rows = db
         .prepare(
-          `SELECT json_extract(entry_json, '$.model_override.model') AS model,
+          `SELECT substr(session_key, ${SESSION_PREFIX.length + 1}) AS channel,
+                  json_extract(entry_json, '$.model_override.model') AS model,
                   json_extract(entry_json, '$.model_override.provider') AS provider,
                   json_extract(entry_json, '$.active_turn_token') AS turn
-           FROM gateway_routing WHERE scope = ? AND session_key = ?`,
+           FROM gateway_routing WHERE scope = ? AND session_key GLOB '${SESSION_PREFIX}*'`,
         )
-        .get(join(hermesHome, "sessions"), SESSION_KEY);
+        .all(join(hermesHome, "sessions"));
     } finally {
       db.close();
     }
-    if (!row) return undefined;
-    return {
-      busy: Boolean(row.turn),
-      ...(text(row.model)
-        ? { model: text(row.model), provider: text(row.provider) }
-        : configuredModel(hermesHome)),
-    };
+    let configured: ReturnType<typeof configuredModel> | undefined;
+    return Object.fromEntries(
+      rows.map((row) => [
+        row.channel,
+        {
+          busy: Boolean(row.turn),
+          ...(text(row.model)
+            ? { model: text(row.model), provider: text(row.provider) }
+            : (configured ??= configuredModel(hermesHome))),
+        },
+      ]),
+    );
   } catch {
     // No Hermes gateway here, or one with a different layout.
-    return undefined;
+    return {};
   }
 }
 

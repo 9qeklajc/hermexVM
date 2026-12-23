@@ -12,10 +12,12 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.service.notification.StatusBarNotification;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
@@ -32,6 +34,7 @@ public final class ChannelService extends Service {
     static final String OPEN = "ai.hermex.vm.channel.OPEN";
     static final String BRIDGE = "channelBridge";
     static final String CLIENT = "channelClient";
+    static final String CHANNEL = "channelId";
     private static final String ONGOING_CHANNEL = "channel-connection";
     private static final String ALERT_CHANNEL = "channel-messages";
     private static final int ONGOING_ID = 0x484301;
@@ -82,7 +85,7 @@ public final class ChannelService extends Service {
                     .setPriority(NotificationCompat.PRIORITY_LOW)
                     .setOngoing(true)
                     .setOnlyAlertOnce(true)
-                    .setContentIntent(openApp(null))
+                    .setContentIntent(openApp(null, null))
                     .build());
         } catch (IllegalStateException | SecurityException e) {
             // Includes ForegroundServiceStartNotAllowedException on Android 12+.
@@ -214,22 +217,25 @@ public final class ChannelService extends Service {
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setAutoCancel(true)
-                .setContentIntent(openApp(configured))
+                .setContentIntent(openApp(configured, message.channel))
                 .build();
         try {
-            NotificationManagerCompat.from(this).notify(ALERT_ID, alert);
+            NotificationManagerCompat.from(this).notify(message.channel, ALERT_ID, alert); // One per channel.
             return true;
         } catch (SecurityException e) {
             return false;
         }
     }
 
-    private PendingIntent openApp(ChannelState configured) {
+    private PendingIntent openApp(ChannelState configured, String channel) {
         Intent intent = new Intent(this, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         int id = ONGOING_ID;
         if (configured != null) {
             id = ALERT_ID;
-            intent.setAction(OPEN).putExtra(BRIDGE, configured.bridge).putExtra(CLIENT, configured.client);
+            intent.setAction(OPEN).putExtra(BRIDGE, configured.bridge).putExtra(CLIENT, configured.client)
+                    .putExtra(CHANNEL, channel)
+                    // Extras do not tell pending intents apart, so channels would share the latest one.
+                    .setData(Uri.fromParts("hermex-channel", channel, null));
         }
         return PendingIntent.getActivity(this, id, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
@@ -273,6 +279,13 @@ public final class ChannelService extends Service {
         AlarmManager alarms = context.getSystemService(AlarmManager.class);
         if (alarms != null) alarms.cancel(checkIntent(context));
         NotificationManager manager = context.getSystemService(NotificationManager.class);
-        if (manager != null) manager.cancel(ALERT_ID);
+        if (manager == null) return;
+        for (StatusBarNotification shown : manager.getActiveNotifications()) {
+            if (shown.getId() == ALERT_ID) manager.cancel(shown.getTag(), ALERT_ID);
+        }
+    }
+
+    static void cancelAlerts(Context context, List<String> channels) {
+        for (String channel : channels) NotificationManagerCompat.from(context).cancel(channel, ALERT_ID);
     }
 }

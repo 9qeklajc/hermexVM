@@ -102,6 +102,7 @@ it("emits both origins, rings only allowed clients for the newest agent message,
       type: "hermex.channel",
       storeId: store.storeId,
       seq: newest.seq,
+      channel: "phone",
       title: "builder",
       body: preview,
     });
@@ -179,6 +180,60 @@ it("caps the title of a doorbell for a legacy row with an unbounded sender", asy
     doorbell.close();
     await store.close();
     vi.useRealTimers();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("rings once per channel, in order, and announces channel changes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hermex-doorbell-test-"));
+  const phoneKey = generateSecretKey();
+  const phone = getPublicKey(phoneKey);
+  const tracker = new ActivityTracker();
+  const seen = vi.fn();
+  tracker.subscribe(seen);
+  const store = new ChannelStore(root);
+  let doorbell: ChannelDoorbell | undefined;
+  vi.useFakeTimers();
+  try {
+    const events: NostrEvent[] = [];
+    doorbell = new ChannelDoorbell(
+      store,
+      tracker,
+      generateSecretKey(),
+      new Set([phone]),
+      async (event) => void events.push(event),
+    );
+    await store.sync(phone, 0, 50);
+    await store.createChannel({ id: "garden", name: "Garden", purpose: "" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(seen.mock.calls).toEqual([[{ type: "channel.updated", seq: 0 }]]);
+    for (const [id, channel] of [
+      ["1", "phone"],
+      ["2", "garden"],
+      ["3", "phone"],
+      ["4", "garden"],
+    ] as const)
+      await store.send({ id, channel, from: "agent", text: id });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const bells = events.map(
+      ({ content, pubkey }) =>
+        JSON.parse(
+          nip44.v2.decrypt(
+            content,
+            nip44.v2.utils.getConversationKey(phoneKey, pubkey),
+          ),
+        ) as Record<string, unknown>,
+    );
+    expect(
+      bells.map(({ seq, channel, title }) => [seq, channel, title]),
+    ).toEqual([
+      [3, "phone", "Hermes"],
+      [4, "garden", "Garden · Hermes"],
+    ]);
+  } finally {
+    doorbell?.close();
+    vi.useRealTimers();
+    await store.close();
     await rm(root, { recursive: true, force: true });
   }
 });

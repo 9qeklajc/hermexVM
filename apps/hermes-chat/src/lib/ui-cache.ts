@@ -2,7 +2,7 @@ export const UI_CACHE_STORAGE_KEY = "hermexvm.ui-route.v2";
 export const UI_ROUTE_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 export type CachedRoute =
-  | { kind: "agents" }
+  | { kind: "start" }
   | { kind: "chats"; agentId: string; agentName: string }
   | {
       kind: "chat";
@@ -30,7 +30,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isCachedRoute(value: unknown): value is CachedRoute {
   if (!isRecord(value) || typeof value.kind !== "string") return false;
-  if (value.kind === "agents") return true;
+  if (value.kind === "start") return true;
   if (value.kind === "chats") {
     return (
       typeof value.agentId === "string" && typeof value.agentName === "string"
@@ -79,7 +79,7 @@ export function configureUiRouteCache(
     version: 2,
     bridgeId,
     updatedAt: Date.now(),
-    route: { kind: "agents" },
+    route: { kind: "start" },
   };
   persist = write;
 }

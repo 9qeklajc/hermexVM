@@ -3,6 +3,7 @@ import type { HermesChannelMessage } from "@contexcgi/protocol";
 import { matchesModelSearch } from "../components/ModelPicker";
 import {
   blockedSwitch,
+  messagePreview,
   modelCommand,
   modelLabel,
   parseModelCommand,
@@ -145,4 +146,23 @@ it("finds models by words from the provider and id in any notation", () => {
   expect(find("BRIDGE opus")).toBe(true);
   expect(find("opus-5.6")).toBe(true);
   expect(find("opus 5.5")).toBe(false);
+});
+
+it("previews a message as one line of plain text", () => {
+  const preview = (change: Partial<HermesChannelMessage>) =>
+    messagePreview({
+      ...{ seq: 1, id: "1", from: "agent", text: "", files: [], at: 1 },
+      ...change,
+    });
+  expect(preview({ text: "# Done\n\n- **3** [files](x) in `a_b`" })).toBe(
+    "Done - 3 files in a_b",
+  );
+  expect(
+    preview({
+      from: "client",
+      text: "/model claude-opus-5-6 --provider p --session",
+    }),
+  ).toBe("You: Switch to Claude Opus 5.6");
+  const file = { name: "a.pdf", mimeType: "", sizeBytes: 1, sha256: "" };
+  expect(preview({ files: [file] })).toBe("a.pdf");
 });

@@ -6,8 +6,8 @@ import {
 import { getPublicKey, nip44 } from "nostr-tools";
 import { bytesToHex } from "nostr-tools/utils";
 import { privateKeyBytes, publicKeyHex, type HermesConfig } from "./api";
+import type { ChannelSeen } from "./channel";
 
-type ChannelSeen = { storeId: string; seq: number };
 export type ChannelIdentity = { bridgePubkey: string; clientPubkey: string };
 
 type ChannelPlugin = {
@@ -33,7 +33,7 @@ type ChannelPlugin = {
   openFile(options: { path: string; mimeType: string }): Promise<void>;
   addListener(
     event: "channelTap",
-    listener: (event: ChannelIdentity) => void,
+    listener: (event: ChannelIdentity & { channel?: string }) => void,
   ): Promise<PluginListenerHandle>;
 };
 

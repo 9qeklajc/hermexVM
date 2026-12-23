@@ -1,7 +1,7 @@
 import { finalizeEvent, nip44, type NostrEvent } from "nostr-tools";
-import type {
-  HermesChannelDoorbell,
-  HermesChannelMessage,
+import {
+  HERMES_MAIN_CHANNEL_ID,
+  type HermesChannelDoorbell,
 } from "@contexcgi/protocol";
 import type { ActivityTracker } from "./activity.js";
 import type { ChannelStore } from "./channel-store.js";
@@ -15,6 +15,7 @@ type Publish = (
   event: NostrEvent,
   opts: { abortSignal: AbortSignal },
 ) => Promise<void>;
+type RingMessage = NonNullable<ReturnType<ChannelStore["nextToRing"]>>;
 type ClientRetry = {
   controller?: AbortController;
   delay: number;
@@ -30,6 +31,7 @@ export class ChannelDoorbell {
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly retry = new Map<string, ClientRetry>();
   private observedSeq: number;
+  private observedChannels: number;
   private stopped = false;
 
   constructor(
@@ -40,6 +42,7 @@ export class ChannelDoorbell {
     private readonly publish: Publish,
   ) {
     this.observedSeq = store.latestSeq();
+    this.observedChannels = store.channelsSeq();
     this.timer = setInterval(() => this.poll(), POLL_MS);
     this.timer.unref();
   }
@@ -57,19 +60,20 @@ export class ChannelDoorbell {
         this.activity.channelUpdated(seq);
         this.observedSeq = seq;
       }
-      const latest = this.store.latestAgentSeq();
-      if (!latest) return;
-      let message: HermesChannelMessage | undefined;
+      const channels = this.store.channelsSeq();
+      if (channels !== this.observedChannels) {
+        this.activity.channelUpdated(this.observedSeq);
+        this.observedChannels = channels;
+      }
       for (const client of this.store.clients()) {
-        if (!this.allowed.has(client.pubkey) || client.rungSeq >= latest)
-          continue;
+        if (!this.allowed.has(client.pubkey)) continue;
         let state = this.retry.get(client.pubkey);
         if (!state) {
           state = { delay: POLL_MS, retryAt: 0 };
           this.retry.set(client.pubkey, state);
         }
         if (!state.controller && state.retryAt <= Date.now()) {
-          message ??= this.store.agentMessage(latest);
+          const message = this.store.nextToRing(client.rungSeq);
           if (message) void this.ring(client.pubkey, message, state);
         }
       }
@@ -80,7 +84,7 @@ export class ChannelDoorbell {
 
   private async ring(
     pubkey: string,
-    message: HermesChannelMessage,
+    message: RingMessage,
     state: ClientRetry,
   ): Promise<void> {
     const controller = new AbortController();
@@ -91,11 +95,18 @@ export class ChannelDoorbell {
         pubkey,
         Math.floor(Date.now() / 1000),
       );
+      const sender = message.sender || "Hermes";
       const body: HermesChannelDoorbell = {
         type: "hermex.channel",
         storeId: this.store.storeId,
         seq: message.seq,
-        title: truncate(message.sender || "Hermes", 256),
+        channel: message.channel,
+        title: truncate(
+          message.channel === HERMES_MAIN_CHANNEL_ID
+            ? sender
+            : `${this.store.channelName(message.channel)} · ${sender}`,
+          256,
+        ),
         body: truncate(message.text, 200),
       };
       const content = nip44.v2.encrypt(

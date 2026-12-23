@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { hermesChannelId } from "@contexcgi/protocol";
 import { bridgeDataRoot } from "./data-root.js";
 
 const usage =
-  "Usage: hermex send TEXT [--file FILE] [--from NAME] [--id KEY] | hermex listen [--after SEQ] [--store ID] | hermex status";
+  "Usage: hermex send TEXT [--channel ID] [--file FILE] [--from NAME] [--id KEY] | hermex listen [--after SEQ] [--store ID] | hermex status | hermex channel create NAME --purpose TEXT [--id ID] | hermex channel list | hermex channel archive ID";
 
 class UsageError extends Error {}
 
@@ -17,6 +18,7 @@ function parseCommand([command, ...args]: string[]) {
         args,
         allowPositionals: true,
         options: {
+          channel: { type: "string" },
           file: { type: "string", multiple: true },
           from: { type: "string" },
           id: { type: "string" },
@@ -29,6 +31,7 @@ function parseCommand([command, ...args]: string[]) {
       ) {
         return {
           command,
+          channel: values.channel,
           text: positionals[0]!,
           paths: values.file ?? [],
           sender: values.from,
@@ -49,6 +52,32 @@ function parseCommand([command, ...args]: string[]) {
       ) {
         return { command, after, storeId: values.store } as const;
       }
+    }
+    if (command === "channel") {
+      const [action, ...rest] = args;
+      if (action === "create") {
+        const { values, positionals } = parseArgs({
+          args: rest,
+          allowPositionals: true,
+          options: { purpose: { type: "string" }, id: { type: "string" } },
+        });
+        const [name, ...extra] = positionals;
+        if (name && !extra.length && values.purpose !== undefined)
+          return {
+            command: "channel create",
+            name,
+            purpose: values.purpose,
+            id: values.id,
+          } as const;
+      }
+      if (action === "list" && !rest.length)
+        return { command: "channel list" } as const;
+      if (
+        action === "archive" &&
+        rest.length === 1 &&
+        !rest[0]!.startsWith("-")
+      )
+        return { command: "channel archive", id: rest[0]! } as const;
     }
     if (command === "status" && args.length === 0) return { command } as const;
   } catch {
@@ -85,6 +114,7 @@ async function main(): Promise<void> {
         {
           id,
           from: "agent",
+          channel: args.channel,
           ...(args.sender ? { sender: args.sender } : {}),
           text:
             args.text === "-" ? await readStdin(CHANNEL_TEXT_BYTES) : args.text,
@@ -92,6 +122,23 @@ async function main(): Promise<void> {
         () => args.paths.map((path) => ({ path })),
       );
       await printJson({ id: message.id, seq: message.seq });
+    } else if (args.command === "channel create") {
+      const id = args.id ?? hermesChannelId(args.name);
+      if (!id)
+        throw new Error("No channel id can be made from this name; add --id");
+      await printJson(
+        await store.createChannel({
+          id,
+          name: args.name,
+          purpose: args.purpose,
+        }),
+      );
+    } else if (args.command === "channel list") {
+      for (const channel of store.channels()) await printJson(channel);
+    } else if (args.command === "channel archive") {
+      if (!store.channels().some(({ id }) => id === args.id))
+        throw new Error(`Unknown channel: ${args.id}`);
+      await printJson(await store.saveChannel({ id: args.id, archived: true }));
     } else if (args.command === "status") {
       await printJson({
         storeId: store.storeId,

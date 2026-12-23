@@ -16,6 +16,7 @@ import {
   HERMES_CHAT_INTERRUPT_TOOL_NAME,
   HERMES_CHAT_SEND_TOOL_NAME,
   HERMES_CHANNEL_FILE_TOOL_NAME,
+  HERMES_CHANNEL_SAVE_TOOL_NAME,
   HERMES_CHANNEL_SEND_TOOL_NAME,
   HERMES_CHANNEL_SYNC_TOOL_NAME,
   HERMES_CHAT_SET_TITLE_TOOL_NAME,
@@ -58,6 +59,8 @@ import {
   type HermesActivityEvent,
   type HermesAgentProfile,
   type HermesChannelFileRangeResult,
+  type HermesChannelSaveInput,
+  type HermesChannelSaveResult,
   type HermesChannelSendInput,
   type HermesChannelSendResult,
   type HermesChannelSyncResult,
@@ -1022,9 +1025,22 @@ export class HermesChatClient {
 
   // -- agent channel ---------------------------------------------------------
 
-  /** One page of channel messages after `after`; repeat until `latestSeq`. */
-  syncChannel(after: number, limit = 50): Promise<HermesChannelSyncResult> {
-    return this.callWithRetry(HERMES_CHANNEL_SYNC_TOOL_NAME, { after, limit });
+  /** One page of changes after the cursors; repeat until there are none. */
+  syncChannel(
+    after: number,
+    channelsAfter = 0,
+    limit = 50,
+  ): Promise<HermesChannelSyncResult> {
+    return this.callWithRetry(HERMES_CHANNEL_SYNC_TOOL_NAME, {
+      after,
+      channelsAfter,
+      limit,
+    });
+  }
+
+  /** Create, change, archive or restore a channel; safe to repeat. */
+  saveChannel(input: HermesChannelSaveInput): Promise<HermesChannelSaveResult> {
+    return this.callWithRetry(HERMES_CHANNEL_SAVE_TOOL_NAME, { ...input });
   }
 
   /** Safe to retry: the bridge stores each `id` once. */

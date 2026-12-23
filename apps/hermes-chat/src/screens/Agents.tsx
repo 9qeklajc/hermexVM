@@ -3,11 +3,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useActivity, useConnectionState, useNav } from "../lib/store";
 import { queryKeys, visibleQueryError } from "../lib/query";
 import { canUseRetainedTransport } from "../lib/mobile-state";
-import { useChannel } from "../lib/channel-context";
+import { TabBar } from "../components/TabBar";
 import {
   Avatar,
   EmptyState,
   HermesMark,
+  SettingsButton,
   Spinner,
   TopBar,
   WorkingDot,
@@ -17,8 +18,6 @@ export function AgentsScreen() {
   const { activeBridgeId, activeBridgeName, client, transportReplacing } =
     useConnectionState();
   const nav = useNav();
-  const { state: channel } = useChannel();
-  const unread = channel.unread;
   const activity = useActivity();
   const queryClient = useQueryClient();
   const agentsQuery = useQuery({
@@ -53,59 +52,15 @@ export function AgentsScreen() {
   return (
     <div className="screen">
       <TopBar
-        title="Hermes"
+        title="Agents"
         subtitle={activeBridgeName ?? undefined}
         leading={
           <div className="topbar-logo">
             <HermesMark size={28} />
           </div>
         }
-        trailing={
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => nav.push({ kind: "settings" })}
-            aria-label="Settings"
-          >
-            <svg
-              width="21"
-              height="21"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.74v-.51a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
-              <circle cx="12" cy="12" r="3" />
-            </svg>
-          </button>
-        }
+        trailing={<SettingsButton />}
       />
-      {channel.availability === "available" ? (
-        <div className="channel-entry">
-          <button
-            type="button"
-            className="row"
-            onClick={() => nav.push({ kind: "channel" })}
-          >
-            <Avatar name="Channel" />
-            <div className="row-body">
-              <div className="row-title">Channel</div>
-              <div className="row-preview">Messages from your agents</div>
-            </div>
-            {unread ? (
-              <span
-                className="chip channel-unread"
-                aria-label={`${unread} unread`}
-              >
-                {unread > 99 ? "99+" : unread}
-              </span>
-            ) : null}
-          </button>
-        </div>
-      ) : null}
       {error ? (
         <div className="screen-error">{error}</div>
       ) : agents === null ? (
@@ -188,6 +143,7 @@ export function AgentsScreen() {
           ))}
         </div>
       )}
+      <TabBar current="agents" />
     </div>
   );
 }

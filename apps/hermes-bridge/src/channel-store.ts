@@ -15,11 +15,17 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { inferMimeType } from "@contexcgi/file-transfer";
-import type {
-  HermesChannelFile,
-  HermesChannelFileRangeResult,
-  HermesChannelMessage,
-  HermesChannelSyncResult,
+import {
+  HERMES_CHANNEL_ID_PATTERN,
+  HERMES_CHANNEL_NAME_CHARS,
+  HERMES_CHANNEL_PURPOSE_CHARS,
+  HERMES_MAIN_CHANNEL_ID,
+  type HermesChannel,
+  type HermesChannelFile,
+  type HermesChannelFileRangeResult,
+  type HermesChannelMessage,
+  type HermesChannelSaveInput,
+  type HermesChannelSyncResult,
 } from "@contexcgi/protocol";
 
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
@@ -36,31 +42,67 @@ const MAX_FILES = 20;
 const MAX_FILE_NAME_BYTES = 255;
 const MAX_MIME_TYPE_CHARS = 255;
 const PAGE_BYTES = 40 * 1024;
+const CHANNEL_PAGE = 10;
 const CHANNEL_FILE_RANGE_BYTES = 36 * 1024;
 
 type ChannelFileSource = { path: string; name?: string; mimeType?: string };
 type ChannelInsert = Omit<HermesChannelMessage, "seq" | "files" | "at"> & {
   clientPubkey?: string;
 };
-type MessageRow = Omit<HermesChannelMessage, "files" | "sender"> & {
+type StoredMessage = HermesChannelMessage & { channel: string };
+type MessageRow = Omit<StoredMessage, "files" | "sender"> & {
   sender: string | null;
   clientPubkey: string | null;
   files: string;
   fileDir: string | null;
 };
+type ChannelRow = Omit<HermesChannel, "archivedAt"> & {
+  archivedAt: number | null;
+  rev: number;
+};
 type ChannelClient = { pubkey: string; syncedSeq: number; rungSeq: number };
 
-function messageFromRow(row: MessageRow): HermesChannelMessage {
-  const { seq, id, from, sender, text, files, at } = row;
+function messageFromRow(row: MessageRow): StoredMessage {
+  const { seq, id, from, channel, sender, text, files, at } = row;
   return {
     seq,
     id,
     from,
+    channel,
     ...(sender ? { sender } : {}),
     text,
     files: JSON.parse(files) as HermesChannelFile[],
     at,
   };
+}
+
+function channelFromRow(row: ChannelRow): HermesChannel {
+  const { id, name, purpose, createdAt, createdBy, archivedAt } = row;
+  return {
+    id,
+    name,
+    purpose,
+    createdAt,
+    createdBy,
+    ...(archivedAt === null ? {} : { archivedAt }),
+  };
+}
+
+function channelText(name: string, purpose: string) {
+  const text = { name: name.trim(), purpose: purpose.trim() };
+  if (!text.name) throw new Error("Channel name is required");
+  // One line, because Hermes shows the name in prompts and lists.
+  if (/\p{Cc}/u.test(text.name))
+    throw new Error("Channel name must be a single line");
+  if (text.name.length > HERMES_CHANNEL_NAME_CHARS)
+    throw new Error(
+      `Channel name exceeds ${HERMES_CHANNEL_NAME_CHARS} characters`,
+    );
+  if (text.purpose.length > HERMES_CHANNEL_PURPOSE_CHARS)
+    throw new Error(
+      `Channel purpose exceeds ${HERMES_CHANNEL_PURPOSE_CHARS} characters`,
+    );
+  return text;
 }
 
 function privateDirectory(path: string): void {
@@ -180,6 +222,7 @@ export class ChannelStore {
           rungSeq INTEGER NOT NULL DEFAULT 0, lastCreatedAt INTEGER NOT NULL DEFAULT 0
         );
       `);
+      this.addChannels();
       // Avoid grabbing the write lock on every CLI invocation after initialization.
       const meta = this.db.prepare(
         "SELECT storeId FROM channel_meta WHERE singleton = 1",
@@ -194,6 +237,42 @@ export class ChannelStore {
         this.db.exec(`PRAGMA busy_timeout = ${BRIDGE_BUSY_TIMEOUT_MS}`);
     } catch (error) {
       this.db.close();
+      throw error;
+    }
+  }
+
+  /**
+   * Bring a store from before channels up to date. Additive only: older
+   * processes may have the store open, and must still work after a rollback.
+   */
+  private addChannels(): void {
+    const columns = this.db.prepare(
+      "SELECT 1 FROM pragma_table_info('channel_message') WHERE name = 'channel'",
+    );
+    if (columns.get()) return;
+    this.transaction(() => {
+      if (columns.get()) return; // Another process was faster.
+      this.db.exec(`
+        ALTER TABLE channel_message ADD COLUMN channel TEXT NOT NULL DEFAULT '${HERMES_MAIN_CHANNEL_ID}';
+        CREATE INDEX channel_message_channel_seq ON channel_message(channel, "from", seq);
+        CREATE TABLE channel (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, purpose TEXT NOT NULL,
+          createdAt INTEGER NOT NULL, createdBy TEXT NOT NULL, archivedAt INTEGER,
+          rev INTEGER NOT NULL UNIQUE
+        );
+        INSERT INTO channel VALUES ('${HERMES_MAIN_CHANNEL_ID}', 'Main', '', 0, 'user', NULL, 1);
+      `);
+    });
+  }
+
+  private transaction<T>(operation: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = operation();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
       throw error;
     }
   }
@@ -263,6 +342,108 @@ export class ChannelStore {
     return row && messageFromRow(row);
   }
 
+  private channel(id: string): HermesChannel | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM channel WHERE id = ?")
+      .get(id) as ChannelRow | undefined;
+    return row && channelFromRow(row);
+  }
+
+  /** Every channel, archived ones included, oldest first. */
+  channels(): HermesChannel[] {
+    const rows = this.db
+      .prepare("SELECT * FROM channel ORDER BY createdAt, rev")
+      .all() as ChannelRow[];
+    return rows.map(channelFromRow);
+  }
+
+  private insertChannel(
+    input: { id: string; name: string; purpose: string },
+    createdBy: HermesChannel["createdBy"],
+  ): HermesChannel {
+    const { name, purpose } = channelText(input.name, input.purpose);
+    if (!HERMES_CHANNEL_ID_PATTERN.test(input.id))
+      throw new Error(
+        "Channel id must be lower-case letters, digits and hyphens, at most 32 characters",
+      );
+    this.db
+      .prepare(
+        `INSERT INTO channel SELECT ?, ?, ?, ?, ?, NULL, max(rev) + 1 FROM channel`,
+      )
+      .run(input.id, name, purpose, Date.now(), createdBy);
+    return this.channel(input.id)!;
+  }
+
+  /** Create a channel for an agent; an active one with this id is returned as it is. */
+  createChannel(input: {
+    id: string;
+    name: string;
+    purpose: string;
+  }): Promise<HermesChannel> {
+    return this.writeTransaction(() => {
+      if (input.id === HERMES_MAIN_CHANNEL_ID)
+        throw new Error(`${input.id} is the built-in main channel`);
+      const existing = this.channel(input.id);
+      if (existing?.archivedAt !== undefined)
+        throw new Error(
+          `Channel ${input.id} is archived; the user can restore it in the app`,
+        );
+      return existing ?? this.insertChannel(input, "agent");
+    });
+  }
+
+  /** Create a channel for the user if the id is new, else change the given fields. */
+  saveChannel(input: HermesChannelSaveInput): Promise<HermesChannel> {
+    return this.writeTransaction(() => {
+      const current =
+        this.channel(input.id) ??
+        this.insertChannel(
+          {
+            id: input.id,
+            name: input.name ?? "",
+            purpose: input.purpose ?? "",
+          },
+          "user",
+        );
+      const text = channelText(
+        input.name ?? current.name,
+        input.purpose ?? current.purpose,
+      );
+      const archived = input.archived ?? current.archivedAt !== undefined;
+      if (
+        text.name === current.name &&
+        text.purpose === current.purpose &&
+        archived === (current.archivedAt !== undefined)
+      )
+        return current;
+      if (input.id === HERMES_MAIN_CHANNEL_ID)
+        throw new Error("The main channel cannot be changed or archived");
+      this.db
+        .prepare(
+          `UPDATE channel SET name = ?, purpose = ?, archivedAt = ?,
+           rev = (SELECT max(rev) + 1 FROM channel) WHERE id = ?`,
+        )
+        .run(
+          text.name,
+          text.purpose,
+          archived ? (current.archivedAt ?? Date.now()) : null,
+          input.id,
+        );
+      return this.channel(input.id)!;
+    });
+  }
+
+  private writeTransaction<T>(operation: () => T): Promise<T> {
+    return this.admit(() => this.write(() => this.transaction(operation)));
+  }
+
+  private requireActiveChannel(id: string): void {
+    const channel = this.channel(id);
+    if (!channel) throw new Error(`Unknown channel: ${id}`);
+    if (channel.archivedAt !== undefined)
+      throw new Error(`Channel is archived: ${id}`);
+  }
+
   /** The message already stored under this id, provided the same sender stored it. */
   private existing(input: ChannelInsert): HermesChannelMessage | undefined {
     const row = this.row(input.id);
@@ -298,6 +479,7 @@ export class ChannelStore {
       throw new Error(`Channel sender exceeds ${MAX_SENDER_CHARS} characters`);
     if (Buffer.byteLength(input.text) > CHANNEL_TEXT_BYTES)
       throw new Error("Channel text exceeds 256 KiB");
+    this.requireActiveChannel(input.channel ?? HERMES_MAIN_CHANNEL_ID);
     let fileDir: string | null = null;
     try {
       const attachments = await sources();
@@ -347,39 +529,36 @@ export class ChannelStore {
     files: HermesChannelFile[],
     fileDir: string | null,
   ): { message: HermesChannelMessage; inserted: boolean } {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.transaction(() => {
       // Recheck under the write lock: the other process may have copied the same id.
       const winner = this.existing(input);
-      if (!winner) {
-        this.db
-          .prepare(
-            `
-          INSERT INTO channel_message (id, "from", sender, text, files, fileDir, at, clientPubkey)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-          )
-          .run(
-            input.id,
-            input.from,
-            input.sender ?? null,
-            input.text,
-            JSON.stringify(files),
-            fileDir,
-            Date.now(),
-            input.clientPubkey ?? null,
-          );
-        this.db
-          .prepare("DELETE FROM channel_staging WHERE dir = ?")
-          .run(fileDir);
-      }
-      const message = winner ?? messageFromRow(this.row(input.id)!);
-      this.db.exec("COMMIT");
-      return { message, inserted: !winner };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+      if (winner) return { message: winner, inserted: false };
+      const channel = input.channel ?? HERMES_MAIN_CHANNEL_ID;
+      this.requireActiveChannel(channel);
+      this.db
+        .prepare(
+          `
+        INSERT INTO channel_message (id, "from", sender, text, files, fileDir, at, clientPubkey, channel)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+        )
+        .run(
+          input.id,
+          input.from,
+          input.sender ?? null,
+          input.text,
+          JSON.stringify(files),
+          fileDir,
+          Date.now(),
+          input.clientPubkey ?? null,
+          channel,
+        );
+      this.db.prepare("DELETE FROM channel_staging WHERE dir = ?").run(fileDir);
+      return {
+        message: messageFromRow(this.row(input.id)!),
+        inserted: true,
+      };
+    });
   }
 
   latestSeq(): number {
@@ -402,6 +581,7 @@ export class ChannelStore {
     pubkey: string,
     after: number,
     limit: number,
+    channelsAfter = 0,
   ): Promise<HermesChannelSyncResult> {
     const client = this.db
       .prepare("SELECT syncedSeq FROM channel_client WHERE pubkey = ?")
@@ -419,9 +599,14 @@ export class ChannelStore {
             .run(pubkey, after),
         ),
       );
+    const changed = this.db
+      .prepare("SELECT * FROM channel WHERE rev > ? ORDER BY rev LIMIT ?")
+      .all(channelsAfter, CHANNEL_PAGE) as ChannelRow[];
     const result: HermesChannelSyncResult = {
       storeId: this.storeId,
       latestSeq: this.latestSeq(),
+      channelsSeq: changed.at(-1)?.rev ?? channelsAfter,
+      ...(changed.length ? { channels: changed.map(channelFromRow) } : {}),
       messages: [],
     };
     let bytes = Buffer.byteLength(JSON.stringify(result));
@@ -447,7 +632,9 @@ export class ChannelStore {
     return result;
   }
 
-  replies(after: number): (Omit<HermesChannelMessage, "files" | "sender"> & {
+  replies(after: number): (Omit<StoredMessage, "files" | "sender"> & {
+    channelName?: string;
+    channelPurpose?: string;
     files: (HermesChannelFile & { path: string })[];
   })[] {
     const rows = this.db
@@ -456,11 +643,17 @@ export class ChannelStore {
       )
       .all(after) as MessageRow[];
     return rows.map((row) => {
-      const { seq, id, from, text, files, at } = messageFromRow(row);
+      const { seq, id, from, channel, text, files, at } = messageFromRow(row);
+      const topic =
+        channel === HERMES_MAIN_CHANNEL_ID ? undefined : this.channel(channel);
       return {
         seq,
         id,
         from,
+        channel,
+        ...(topic
+          ? { channelName: topic.name, channelPurpose: topic.purpose }
+          : {}),
         text,
         files: files.map((file, index) => ({
           ...file,
@@ -481,23 +674,33 @@ export class ChannelStore {
     ).map(({ seq }) => seq);
   }
 
-  latestAgentSeq(): number {
-    return (
-      this.db
-        .prepare(
-          `SELECT coalesce(max(seq), 0) AS seq FROM channel_message WHERE "from" = 'agent'`,
-        )
-        .get() as { seq: number }
-    ).seq;
-  }
-
-  agentMessage(seq: number): HermesChannelMessage | undefined {
+  /**
+   * The agent message to ring for next: of the newest one in each channel, the
+   * oldest after `rungSeq`. So every channel rings once, and in seq order.
+   */
+  nextToRing(rungSeq: number): StoredMessage | undefined {
     const row = this.db
       .prepare(
-        `SELECT * FROM channel_message WHERE seq = ? AND "from" = 'agent'`,
+        `SELECT * FROM channel_message WHERE seq = (
+           SELECT min(latest) FROM (
+             SELECT max(seq) AS latest FROM channel_message
+             WHERE "from" = 'agent' AND seq > ? GROUP BY channel))`,
       )
-      .get(seq) as MessageRow | undefined;
+      .get(rungSeq) as MessageRow | undefined;
     return row && messageFromRow(row);
+  }
+
+  /** Moves with every created or changed channel. */
+  channelsSeq(): number {
+    return (
+      this.db.prepare("SELECT max(rev) AS rev FROM channel").get() as {
+        rev: number;
+      }
+    ).rev;
+  }
+
+  channelName(id: string): string {
+    return this.channel(id)?.name ?? id;
   }
 
   reserveCreatedAt(pubkey: string, now: number): Promise<number> {
