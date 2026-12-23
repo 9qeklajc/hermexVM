@@ -60,6 +60,7 @@ import { ModelPicker } from "../components/ModelPicker";
 import { ProjectPicker } from "../components/ProjectPicker";
 import { SkillPicker } from "../components/SkillPicker";
 import { Avatar, EmptyState, Spinner, TopBar } from "../components/ui";
+import { TalkControl } from "../components/TalkControl";
 import { VoiceRecorder } from "../components/VoiceRecorder";
 import { FileUploader } from "../components/FileUploader";
 import { AttachmentChips } from "../components/AttachmentChips";
@@ -211,6 +212,7 @@ export function ChatScreen({
     return cached ? fromHistory(cached.messages) : null;
   });
   const [input, setInput] = useState("");
+  const [manualVoiceBusy, setManualVoiceBusy] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   // Title input for new conversations — empty means the user hasn't named it
   // yet. Once the first message is sent, the chatId is known and the title
@@ -781,7 +783,10 @@ export function ChatScreen({
   }, [chat?.items, chat?.activity]);
 
   const sendText = useCallback(
-    async (promptText: string) => {
+    async (
+      promptText: string,
+      talk?: { waiting: () => void; pause: () => void },
+    ) => {
       if (!canMutate || !promptText.trim() || runningRef.current) return;
       followBottomRef.current = true;
       runningRef.current = true;
@@ -837,12 +842,18 @@ export function ChatScreen({
           if (isTransientTransportError(cause)) return;
           throw cause;
         }
+        talk?.waiting();
         turnRef.current = turn;
         let resolvedChatId = "";
         let streamOutcome: StreamWatchOutcome = "error";
         streamOutcome = await consumeEventsWithStallWatch(
           turn.events,
           (event) => {
+            if (
+              event.type === "clarify.request" ||
+              event.type === "approval.request"
+            )
+              talk?.pause();
             if (event.type === "chat.started") {
               chatIdRef.current = event.chatId;
               resolvedChatId = event.chatId;
@@ -901,6 +912,13 @@ export function ChatScreen({
             .then(() => setTitleSaved(true))
             .catch(() => undefined);
         }
+        if (
+          talk &&
+          sendResult &&
+          !sendResult.interrupted &&
+          sendResult.chatId === chatIdRef.current
+        )
+          return sendResult.text;
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
         // A transient transport drop is not a turn failure — the turn keeps
@@ -1558,6 +1576,21 @@ export function ChatScreen({
           ))}
         </div>
       ) : null}
+      <TalkControl
+        key={`${agentId}:${promotedChatIdRef.current === initialChatId ? "new" : (initialChatId ?? "new")}`}
+        client={client}
+        disabled={running || manualVoiceBusy || !chat || sendQueue.length > 0}
+        blocked={
+          !canMutate ||
+          Boolean(
+            chat?.items.some(
+              (i) =>
+                (i.kind === "approval" || i.kind === "clarify") && !i.resolved,
+            ),
+          )
+        }
+        send={(text, waiting, pause) => sendText(text, { waiting, pause })}
+      />
       <div className="composer">
         <div className="composer-field">
           <textarea
@@ -1575,6 +1608,7 @@ export function ChatScreen({
             disabled={running || !canMutate}
           />
           <VoiceRecorder
+            onBusyChange={setManualVoiceBusy}
             client={client}
             disabled={!canMutate}
             onTranscript={(transcript) =>

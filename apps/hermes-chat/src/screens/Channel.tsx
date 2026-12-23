@@ -752,6 +752,16 @@ export function ChannelScreen({ id }: { id: string }) {
           {saveError}
         </div>
       ) : null}
+      {!archived && (
+        <details className="channel-talk-help">
+          <summary>Talk</summary>
+          <p>
+            {navigator.language.startsWith("de")
+              ? "Freisprechen ist im Agentenchat verfügbar. Hier lassen sich Antworten und Freigabeanfragen nicht sicher unterscheiden. Verwende das Mikrofon und prüfe den Text vor dem Senden."
+              : "Hands-free Talk is available in agent chats. This channel does not distinguish final answers from approval requests. Use the microphone and review the text before sending."}
+          </p>
+        </details>
+      )}
       {archived ? (
         <div className="channel-archived" role="status">
           <span>This channel is archived.</span>

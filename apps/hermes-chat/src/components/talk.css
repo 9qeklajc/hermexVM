@@ -1,0 +1,29 @@
+.talk-panel {
+  width: min(94vw, 36rem);
+  max-height: 84dvh;
+  box-sizing: border-box;
+  padding: 1.25rem;
+  border-radius: 1rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: inherit;
+  background: var(--surface, #222);
+}
+.talk-panel::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+.talk-panel header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.talk-panel button {
+  min-height: 44px;
+}
+.talk-panel p {
+  white-space: pre-wrap;
+}
+.talk-panel footer {
+  margin-top: 1rem;
+  font-size: 0.85em;
+}
