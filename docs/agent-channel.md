@@ -111,6 +111,13 @@ the default in `config.yaml`. An entry is absent until its conversation exists;
 the app then shows "Model" without a name. While `busy`, Hermes refuses the
 switch, and the app offers to send `/stop` first.
 
+## Voice and replies
+
+Neither needs anything from the protocol. A voice message is transcribed by the
+bridge and its text is added to the draft of the channel it was recorded in. A
+reply carries its quote as plain text, exactly as in the agent chat:
+`Replying to <author>:`, the quoted lines behind `> `, an empty line, the answer.
+
 ## Doorbell
 
 When agent messages arrive, the bridge publishes one event per channel, for its

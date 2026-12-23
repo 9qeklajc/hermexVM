@@ -1694,8 +1694,8 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  /* Anchors the WhatsApp-style attach menu that pops above the composer. */
-  position: relative;
+  /* Not positioned: the attach menu and the notices span the composer field.
+     From the button they would leave a 360px screen on the left. */
 }
 
 .file-button:disabled {
@@ -3050,7 +3050,8 @@ body {
 }
 
 .channel-screen .topbar > .icon-button,
-.channel-screen .file-uploader .icon-button,
+.channel-screen .composer-field .icon-button,
+.channel-screen .reply-preview .icon-button,
 .settings-button,
 .icon-button.agent-settings-button {
   width: 44px;
@@ -3059,6 +3060,57 @@ body {
 
 .channel-screen .composer-field textarea {
   min-height: 44px;
+}
+
+.channel-screen .composer-field :is(.file-uploader, .voice-error) button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Small to look at, 44px to touch. */
+.channel-screen .voice-lang,
+.channel-screen .attachment-chip__remove {
+  position: relative;
+}
+
+.channel-screen .voice-lang {
+  min-width: 44px;
+  margin-block: 10px;
+}
+
+.channel-screen .voice-lang::after,
+.channel-screen .attachment-chip__remove::after {
+  content: "";
+  position: absolute;
+  inset: 50% auto auto 50%;
+  width: 44px;
+  height: 44px;
+  transform: translate(-50%, -50%);
+}
+
+.message-actions button:only-child {
+  grid-column: 1 / -1;
+}
+
+/* Out of the flow, so that a confirmation does not move the messages. */
+.channel-notice {
+  position: relative;
+  z-index: 4;
+  height: 0;
+  flex-shrink: 0;
+  text-align: center;
+}
+
+.channel-notice span {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--chat-header);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.28);
+  font-size: 13px;
+  transform: translateX(-50%);
 }
 
 .channel-sheet .button.danger {

@@ -4,10 +4,15 @@ const DATABASE_NAME = "hermes-chat-drafts";
 const STORE_NAME = "voice-recordings";
 const DRAFT_KEY = "latest";
 
-type StoredVoiceDraft = VoiceRecorderResult & { id: typeof DRAFT_KEY };
+type StoredVoiceDraft = VoiceRecorderResult & { id: string };
+
+/** The recording of one channel is only offered again in that channel. */
+export const channelVoiceKey = (namespace: string, channel: string) =>
+  `channel:${namespace}/${channel}`;
 
 export async function saveVoiceDraft(
   recording: VoiceRecorderResult,
+  key = DRAFT_KEY,
 ): Promise<void> {
   const database = await openDatabase();
   if (!database) return;
@@ -16,14 +21,16 @@ export async function saveVoiceDraft(
       database
         .transaction(STORE_NAME, "readwrite")
         .objectStore(STORE_NAME)
-        .put({ id: DRAFT_KEY, ...recording } satisfies StoredVoiceDraft),
+        .put({ id: key, ...recording } satisfies StoredVoiceDraft),
     );
   } finally {
     database.close();
   }
 }
 
-export async function loadVoiceDraft(): Promise<VoiceRecorderResult | null> {
+export async function loadVoiceDraft(
+  key = DRAFT_KEY,
+): Promise<VoiceRecorderResult | null> {
   const database = await openDatabase();
   if (!database) return null;
   try {
@@ -31,7 +38,7 @@ export async function loadVoiceDraft(): Promise<VoiceRecorderResult | null> {
       database
         .transaction(STORE_NAME, "readonly")
         .objectStore(STORE_NAME)
-        .get(DRAFT_KEY),
+        .get(key),
     );
     if (!value?.blob || value.blob.size === 0) return null;
     return {
@@ -44,7 +51,9 @@ export async function loadVoiceDraft(): Promise<VoiceRecorderResult | null> {
   }
 }
 
-export async function clearVoiceDraft(): Promise<void> {
+export async function clearVoiceDraft(
+  key: string | IDBKeyRange = DRAFT_KEY,
+): Promise<void> {
   const database = await openDatabase();
   if (!database) return;
   try {
@@ -52,11 +61,18 @@ export async function clearVoiceDraft(): Promise<void> {
       database
         .transaction(STORE_NAME, "readwrite")
         .objectStore(STORE_NAME)
-        .delete(DRAFT_KEY),
+        .delete(key),
     );
   } finally {
     database.close();
   }
+}
+
+/** Forget the recordings of one connection's channels, or of all of them. */
+export async function clearChannelVoiceDrafts(namespace?: string) {
+  if (typeof indexedDB === "undefined") return;
+  const prefix = namespace ? channelVoiceKey(namespace, "") : "channel:";
+  await clearVoiceDraft(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
 }
 
 function openDatabase(): Promise<IDBDatabase | null> {

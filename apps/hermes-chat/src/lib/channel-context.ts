@@ -17,6 +17,8 @@ import {
   type ChannelSnapshot,
 } from "./channel";
 import { deleteChannelFiles } from "./channel-file";
+import { clearChannelDrafts } from "./channel-draft";
+import { clearChannelVoiceDrafts } from "./voice-draft";
 import {
   channelConversationKey,
   channelIdentity,
@@ -57,16 +59,18 @@ export function useChannel() {
 }
 
 /**
- * Erase channel history, downloads and notification state of one connection,
+ * Erase channel history, downloads, unsent recordings and notification state of one connection,
  * or of every connection when none is given.
  */
 export async function deleteChannelData(config?: HermesConfig) {
   const identity = config ? channelIdentity(config) : null;
   if (config && !identity) return;
   const namespace = identity ? channelNamespace(identity) : undefined;
+  clearChannelDrafts(namespace);
   await Promise.all([
     runChannelNative(() => channelNative.forget(identity ?? {})),
     deleteChannelDatabase(namespace),
+    clearChannelVoiceDrafts(namespace),
     hasNativeChannel ? deleteChannelFiles(namespace) : null,
   ]);
 }
