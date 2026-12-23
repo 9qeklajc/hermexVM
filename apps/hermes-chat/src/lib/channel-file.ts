@@ -1,12 +1,11 @@
 import { Directory, Filesystem } from "@capacitor/filesystem";
-import type { HermesChatClient } from "@contexcgi/client";
 import type { HermesChannelFile } from "@contexcgi/protocol";
+import { untilReplaced, type ChannelConnection } from "./channel";
 import { channelNative } from "./channel-native";
 
 export const CHANNEL_RANGE_BYTES = 36 * 1024;
 export const CHANNEL_AUTO_IMAGE_BYTES = 5 * 1024 * 1024;
 
-type ChannelFileClient = Pick<HermesChatClient, "readChannelFile">;
 export type LocalChannelFile = { path: string; uri: string };
 type ChannelDisk = {
   stat(path: string): Promise<{ size: number; uri: string } | null>;
@@ -52,7 +51,7 @@ export function sanitizeChannelFilename(name: string) {
   );
 }
 
-function filePath(file: HermesChannelFile) {
+function filePath(namespace: string, file: HermesChannelFile) {
   if (
     !/^[\da-f]{64}$/i.test(file.sha256) ||
     !Number.isSafeInteger(file.sizeBytes) ||
@@ -61,28 +60,30 @@ function filePath(file: HermesChannelFile) {
   ) {
     throw new Error("Invalid channel attachment");
   }
-  return `channel/${file.sha256.toLowerCase()}-${file.sizeBytes}/${sanitizeChannelFilename(file.name)}`;
+  return `channel/${namespace}/${file.sha256.toLowerCase()}-${file.sizeBytes}/${sanitizeChannelFilename(file.name)}`;
 }
 
 export async function cachedChannelFile(
+  namespace: string,
   file: HermesChannelFile,
   disk = nativeDisk,
 ): Promise<LocalChannelFile | null> {
-  const path = filePath(file);
+  const path = filePath(namespace, file);
   const cached = await disk.stat(path);
   return cached?.size === file.sizeBytes ? { path, uri: cached.uri } : null;
 }
 
 export async function streamChannelFile(
-  client: ChannelFileClient,
+  { client, signal }: ChannelConnection,
+  namespace: string,
   messageId: string,
   index: number,
   file: HermesChannelFile,
   progress: (bytes: number) => void,
   disk = nativeDisk,
 ): Promise<LocalChannelFile> {
-  const path = filePath(file);
-  const cached = await cachedChannelFile(file, disk);
+  const path = filePath(namespace, file);
+  const cached = await cachedChannelFile(namespace, file, disk);
   if (cached) return cached;
   // The dot prefix reserves a name that remote filenames cannot collide with.
   const part = path.replace(/\/([^/]+)$/, "/.$1.part");
@@ -95,12 +96,15 @@ export async function streamChannelFile(
   progress(offset);
   while (offset < file.sizeBytes) {
     const length = Math.min(CHANNEL_RANGE_BYTES, file.sizeBytes - offset);
-    const range = await client.readChannelFile({
-      messageId,
-      index,
-      offsetBytes: offset,
-      lengthBytes: length,
-    });
+    const range = await untilReplaced(
+      client.readChannelFile({
+        messageId,
+        index,
+        offsetBytes: offset,
+        lengthBytes: length,
+      }),
+      signal,
+    );
     if (
       range.offsetBytes !== offset ||
       range.sizeBytes !== file.sizeBytes ||
@@ -123,38 +127,53 @@ export async function streamChannelFile(
     );
   }
   await disk.rename(part, path);
-  const complete = await cachedChannelFile(file, disk);
+  const complete = await cachedChannelFile(namespace, file, disk);
   if (!complete) throw new Error("Could not save attachment");
   return complete;
 }
 
-const transfers = new Map<
-  string,
-  {
-    done: Promise<LocalChannelFile>;
-    listeners: Set<(bytes: number) => void>;
-    bytes: number;
-  }
->();
+type Transfer = {
+  connection: ChannelConnection;
+  done: Promise<LocalChannelFile>;
+  listeners: Set<(bytes: number) => void>;
+  bytes: number;
+};
+const transfers = new Map<string, Transfer>();
 
 export async function downloadChannelFile(
-  client: ChannelFileClient,
+  connection: ChannelConnection,
+  namespace: string,
   messageId: string,
   index: number,
   file: HermesChannelFile,
   progress: (bytes: number) => void,
+  disk = nativeDisk,
 ) {
-  const key = filePath(file);
+  const key = filePath(namespace, file);
   let transfer = transfers.get(key);
+  while (transfer && transfer.connection !== connection) {
+    // Only one writer may touch the partial file; a replaced one stops promptly.
+    await transfer.done.catch(() => {});
+    transfer = transfers.get(key);
+  }
   if (!transfer) {
     const listeners = new Set<(bytes: number) => void>();
-    const current = {
+    const current: Transfer = {
+      connection,
       bytes: 0,
       listeners,
-      done: streamChannelFile(client, messageId, index, file, (bytes) => {
-        current.bytes = bytes;
-        for (const listener of listeners) listener(bytes);
-      }).finally(() => transfers.delete(key)),
+      done: streamChannelFile(
+        connection,
+        namespace,
+        messageId,
+        index,
+        file,
+        (bytes) => {
+          current.bytes = bytes;
+          for (const listener of listeners) listener(bytes);
+        },
+        disk,
+      ).finally(() => transfers.delete(key)),
     };
     transfer = current;
     transfers.set(key, transfer);
@@ -165,5 +184,23 @@ export async function downloadChannelFile(
     return await transfer.done;
   } finally {
     transfer.listeners.delete(progress);
+  }
+}
+
+/** Delete one namespace's downloads, or all of them when none is given. */
+export async function deleteChannelFiles(namespace?: string) {
+  const path = namespace ? `channel/${namespace}` : "channel";
+  // Its connection is already being replaced; let the last write finish first.
+  await Promise.allSettled(
+    [...transfers]
+      .filter(([key]) => key.startsWith(`${path}/`))
+      .map(([, transfer]) => transfer.done),
+  );
+  if (await nativeDisk.stat(path)) {
+    await Filesystem.rmdir({
+      path,
+      directory: Directory.Cache,
+      recursive: true,
+    });
   }
 }

@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Capacitor } from "@capacitor/core";
 import { Share } from "@capacitor/share";
 import type { HermesChannelFile } from "@contexcgi/protocol";
@@ -19,38 +25,50 @@ import {
   type LocalChannelFile,
 } from "../lib/channel-file";
 import { channelNative, hasNativeChannel } from "../lib/channel-native";
-import type { FileTransferDescriptor, HermesChatClient } from "../lib/api";
+import type { ChannelConnection } from "../lib/channel";
+import type { FileTransferDescriptor } from "../lib/api";
 import { useConnectionState } from "../lib/store";
 
 function ChannelAttachment({
   file,
   messageId,
   index,
-  client,
+  connection,
+  namespace,
 }: {
   file: HermesChannelFile;
   messageId: string;
   index: number;
-  client: HermesChatClient | null;
+  connection: ChannelConnection | null;
+  namespace: string;
 }) {
   const kind = attachmentKind(file.name, file.mimeType);
   const [local, setLocal] = useState<LocalChannelFile | null>(null);
   const [bytes, setBytes] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [interrupted, setInterrupted] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const busy = useRef(false);
   const autoAttempted = useRef(false);
 
   const download = useCallback(async () => {
-    if (!client || busy.current) return;
+    if (!connection || busy.current) return;
     busy.current = true;
     setError(null);
     setBytes(0);
     try {
       setLocal(
-        await downloadChannelFile(client, messageId, index, file, setBytes),
+        await downloadChannelFile(
+          connection,
+          namespace,
+          messageId,
+          index,
+          file,
+          setBytes,
+        ),
       );
     } catch (cause) {
+      setInterrupted(connection.signal.aborted);
       setError(
         cause instanceof Error &&
           cause.message.startsWith("Attachment checksum")
@@ -61,12 +79,19 @@ function ChannelAttachment({
       busy.current = false;
       setBytes(null);
     }
-  }, [client, file, index, messageId]);
+  }, [connection, file, index, messageId, namespace]);
+
+  // A replaced connection only pauses the transfer; the partial file remains.
+  useEffect(() => {
+    if (!interrupted || !connection) return;
+    setInterrupted(false);
+    void download();
+  }, [connection, download, interrupted]);
 
   useEffect(() => {
     if (!hasNativeChannel) return;
     let removed = false;
-    void cachedChannelFile(file)
+    void cachedChannelFile(namespace, file)
       .then((value) => {
         if (!removed && value) setLocal(value);
       })
@@ -74,14 +99,14 @@ function ChannelAttachment({
     return () => {
       removed = true;
     };
-  }, [file]);
+  }, [file, namespace]);
 
   useEffect(() => {
     const node = ref.current;
     if (
       !node ||
       !hasNativeChannel ||
-      !client ||
+      !connection ||
       local ||
       kind !== "image" ||
       file.sizeBytes > CHANNEL_AUTO_IMAGE_BYTES
@@ -95,7 +120,7 @@ function ChannelAttachment({
     });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [client, download, file.sizeBytes, kind, local]);
+  }, [connection, download, file.sizeBytes, kind, local]);
 
   const open = async (share: boolean) => {
     if (!local) return;
@@ -162,7 +187,7 @@ function ChannelAttachment({
         <button
           type="button"
           className="button secondary compact"
-          disabled={!client || !hasNativeChannel}
+          disabled={!connection || !hasNativeChannel}
           onClick={() => void download()}
         >
           {!hasNativeChannel
@@ -182,7 +207,7 @@ const time = new Intl.DateTimeFormat(undefined, {
 });
 
 export function ChannelScreen() {
-  const { engine, state } = useChannel();
+  const { engine, namespace, state, active } = useChannel();
   const {
     client: connected,
     transportReplacing,
@@ -195,24 +220,46 @@ export function ChannelScreen() {
   const [text, setText] = useState("");
   const [files, setFiles] = useState<FileTransferDescriptor[]>([]);
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const [atBottom, setAtBottom] = useState(true);
+  const loadingFromBottom = useRef<number | null>(null);
   const onUploaded = useCallback(
     (file: FileTransferDescriptor) => setFiles((current) => [...current, file]),
     [],
   );
 
-  useEffect(() => {
-    if (follow.current && scroll.current)
-      scroll.current.scrollTop = scroll.current.scrollHeight;
+  useLayoutEffect(() => {
+    const node = scroll.current;
+    if (!node) return;
+    if (loadingFromBottom.current !== null) {
+      // Older messages were added above; stay on the one being read.
+      node.scrollTop = node.scrollHeight - loadingFromBottom.current;
+      loadingFromBottom.current = null;
+    } else if (follow.current) {
+      node.scrollTop = node.scrollHeight;
+    }
   }, [state.messages, state.replies]);
+
+  useEffect(() => {
+    if (atBottom && active) void engine?.markSeen().catch(() => {});
+  }, [active, atBottom, engine, state.cursor]);
+
+  function loadOlder() {
+    const node = scroll.current;
+    if (!node || !engine) return;
+    loadingFromBottom.current = node.scrollHeight - node.scrollTop;
+    void engine.loadOlder().catch(() => {
+      loadingFromBottom.current = null;
+    });
+  }
 
   async function send() {
     if (!canSend || !engine || saving || (!text.trim() && !files.length))
       return;
     setSaving(true);
-    setSaveError(false);
+    setSaveError(null);
     try {
       await engine.enqueue(
         text.trim(),
@@ -220,8 +267,12 @@ export function ChannelScreen() {
       );
       setText("");
       setFiles([]);
-    } catch {
-      setSaveError(true);
+    } catch (cause) {
+      setSaveError(
+        cause instanceof RangeError
+          ? cause.message
+          : "Could not save your reply. Try again.",
+      );
     } finally {
       setSaving(false);
     }
@@ -241,6 +292,7 @@ export function ChannelScreen() {
           const node = event.currentTarget;
           follow.current =
             node.scrollHeight - node.clientHeight - node.scrollTop < 80;
+          setAtBottom(follow.current);
         }}
       >
         {!state.messages.length && !state.replies.length ? (
@@ -262,6 +314,15 @@ export function ChannelScreen() {
             role="log"
             aria-label="Channel messages"
           >
+            {state.hasOlder ? (
+              <button
+                type="button"
+                className="button secondary compact"
+                onClick={loadOlder}
+              >
+                Load older
+              </button>
+            ) : null}
             {state.messages.map((message) => {
               const side = message.from === "agent" ? "assistant" : "user";
               return (
@@ -276,15 +337,17 @@ export function ChannelScreen() {
                       </div>
                     ) : null}
                     {message.text ? <Markdown text={message.text} /> : null}
-                    {message.files.map((file, index) => (
-                      <ChannelAttachment
-                        key={index}
-                        file={file}
-                        index={index}
-                        messageId={message.id}
-                        client={client}
-                      />
-                    ))}
+                    {namespace &&
+                      message.files.map((file, index) => (
+                        <ChannelAttachment
+                          key={index}
+                          file={file}
+                          index={index}
+                          messageId={message.id}
+                          connection={state.connection}
+                          namespace={namespace}
+                        />
+                      ))}
                     <time>{time.format(message.at)}</time>
                   </article>
                 </div>
@@ -304,13 +367,24 @@ export function ChannelScreen() {
                     <div role="status">Sending…</div>
                   ) : (
                     <div className="channel-file-actions" role="status">
-                      <span>Send not confirmed</span>
+                      <span>
+                        {state.errors.get(reply.id) ?? "Send not confirmed"}
+                      </span>
                       <button
                         className="button secondary compact"
                         disabled={!canSend}
                         onClick={() => void engine?.retry(reply.id)}
                       >
                         Retry
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary compact"
+                        onClick={() =>
+                          void engine?.discard(reply.id).catch(() => {})
+                        }
+                      >
+                        Discard
                       </button>
                     </div>
                   )}
@@ -330,7 +404,7 @@ export function ChannelScreen() {
       />
       {saveError ? (
         <div className="channel-composer-error" role="alert">
-          Could not save your reply. Try again.
+          {saveError}
         </div>
       ) : null}
       <form

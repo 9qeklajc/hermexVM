@@ -10,7 +10,7 @@ public final class ChannelReceiver extends BroadcastReceiver {
         if (ChannelService.CHECK.equals(action)) {
             ChannelService.alarm(context);
         } else if ((Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action))
-                && ChannelState.load(context) != null) {
+                && ChannelState.load(context) != null && ChannelService.canNotify(context)) {
             ChannelService.scheduleCheck(context);
             ChannelService.requestStart(context);
         }

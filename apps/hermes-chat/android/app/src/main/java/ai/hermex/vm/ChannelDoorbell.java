@@ -11,14 +11,12 @@ final class ChannelDoorbell {
     private static final String SUBSCRIPTION = "hermex-channel";
     final String storeId;
     final long seq;
-    final long createdAt;
     final String title;
     final String body;
 
-    private ChannelDoorbell(String storeId, long seq, long createdAt, String title, String body) {
+    private ChannelDoorbell(String storeId, long seq, String title, String body) {
         this.storeId = storeId;
         this.seq = seq;
-        this.createdAt = createdAt;
         this.title = title;
         this.body = body;
     }
@@ -36,30 +34,33 @@ final class ChannelDoorbell {
         }
     }
 
-    static ChannelDoorbell parse(String frame, String bridge, String client, byte[] key, long now) {
+    static boolean endOfStoredEvents(String frame) {
+        if (frame.length() > 128 || !boundedNesting(frame)) return false;
+        try {
+            JSONArray message = new JSONArray(frame);
+            return message.length() == 2 && "EOSE".equals(message.get(0)) && SUBSCRIPTION.equals(message.get(1));
+        } catch (JSONException e) {
+            return false;
+        }
+    }
+
+    static ChannelDoorbell parse(String frame, String bridge, String client, byte[] key) {
         if (frame.length() > MAX_FRAME_CHARS || !boundedNesting(frame)) return null;
         try {
             JSONArray message = new JSONArray(frame);
             if (message.length() != 3 || !"EVENT".equals(message.get(0)) || !SUBSCRIPTION.equals(message.get(1))) return null;
             JSONObject event = message.getJSONObject(2);
-            long createdAt = integer(event.get("created_at"));
             if (integer(event.get("kind")) != 1059 || !bridge.equals(event.get("pubkey"))
                     || !event.getString("id").matches("[0-9a-f]{64}")
-                    || !event.getString("sig").matches("[0-9a-f]{128}")
-                    || createdAt <= 0 || createdAt > now + 600) return null;
+                    || !event.getString("sig").matches("[0-9a-f]{128}")) return null;
             JSONArray tags = event.getJSONArray("tags");
             boolean addressed = false;
-            long expiration = 0;
             for (int i = 0; i < tags.length(); i++) {
                 JSONArray tag = tags.optJSONArray(i);
                 if (tag == null || tag.length() < 2) continue;
                 if ("p".equals(tag.get(0)) && client.equals(tag.get(1))) addressed = true;
-                if ("expiration".equals(tag.get(0))) {
-                    if (expiration != 0 || !(tag.get(1) instanceof String)) return null;
-                    expiration = Long.parseLong(tag.getString(1));
-                }
             }
-            if (!addressed || expiration <= now || expiration <= createdAt) return null;
+            if (!addressed) return null;
 
             // The NIP-44 conversation key authenticates the content independently of the relay.
             String plaintext = Nip44.decrypt(event.getString("content"), key);
@@ -68,7 +69,7 @@ final class ChannelDoorbell {
             String storeId = string(content, "storeId");
             long seq = integer(content.get("seq"));
             if (!"hermex.channel".equals(content.get("type")) || !validStoreId(storeId) || seq <= 0 || seq > MAX_SEQ) return null;
-            return new ChannelDoorbell(storeId, seq, createdAt, truncate(string(content, "title"), 256), truncate(string(content, "body"), 4096));
+            return new ChannelDoorbell(storeId, seq, truncate(string(content, "title"), 256), truncate(string(content, "body"), 4096));
         } catch (JSONException | GeneralSecurityException | IllegalArgumentException e) {
             return null;
         }

@@ -17,9 +17,11 @@ import android.os.IBinder;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -44,11 +46,13 @@ public final class ChannelService extends Service {
     private ConnectivityManager connectivity;
     private ConnectivityManager.NetworkCallback networkCallback;
     private ScheduledFuture<?> networkRecovery;
+    private Network activeNetwork;
 
     @Override public void onCreate() {
         super.onCreate();
         executor.setRemoveOnCancelPolicy(true);
         connectivity = getSystemService(ConnectivityManager.class);
+        activeNetwork = connectivity == null ? null : connectivity.getActiveNetwork();
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network network) { networkChanged(); }
             @Override public void onLost(Network network) { networkChanged(); }
@@ -85,7 +89,7 @@ public final class ChannelService extends Service {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        if (configured == null) {
+        if (configured == null || !canNotify(this)) {
             // A stop can race a pending startForegroundService request.
             stopSelf(startId);
             return START_NOT_STICKY;
@@ -103,9 +107,8 @@ public final class ChannelService extends Service {
         String request = ChannelDoorbell.request(configured.bridge, configured.client);
         for (String relay : configured.relays) {
             ChannelRelay connection = new ChannelRelay(http, relay, request, executor, SystemClock::elapsedRealtime, frame -> {
-                ChannelDoorbell bell = ChannelDoorbell.parse(frame, configured.bridge, configured.client, configured.key,
-                        System.currentTimeMillis() / 1000);
-                if (bell != null) ChannelState.received(this, configured, bell, message -> post(configured, message));
+                ChannelDoorbell bell = ChannelDoorbell.parse(frame, configured.bridge, configured.client, configured.key);
+                if (bell != null) ChannelState.received(this, configured, bell, (message, alert) -> post(configured, message, alert));
             });
             relays.add(connection);
             connection.check();
@@ -117,6 +120,9 @@ public final class ChannelService extends Service {
             executor.execute(() -> {
                 if (networkRecovery != null) networkRecovery.cancel(false);
                 networkRecovery = executor.schedule(() -> {
+                    Network network = connectivity.getActiveNetwork();
+                    if (Objects.equals(network, activeNetwork)) return;
+                    activeNetwork = network;
                     for (ChannelRelay relay : relays) relay.networkChanged();
                 }, 750, TimeUnit.MILLISECONDS);
             });
@@ -128,14 +134,22 @@ public final class ChannelService extends Service {
     private void verifySockets() {
         PowerManager power = getSystemService(PowerManager.class);
         PowerManager.WakeLock lock = power == null ? null : power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ai.hermex.vm:channel-check");
-        if (lock != null) lock.acquire(5_000L);
+        if (lock != null) {
+            lock.setReferenceCounted(false);
+            lock.acquire(15_000L);
+        }
         try {
             executor.execute(() -> {
-                try {
-                    for (ChannelRelay relay : relays) relay.check();
-                } finally {
-                    if (lock != null && lock.isHeld()) lock.release();
+                // Each reopened subscription releases its share after handling stored events (EOSE).
+                int[] remaining = {1};
+                Runnable completed = () -> {
+                    if (--remaining[0] == 0 && lock != null && lock.isHeld()) lock.release();
+                };
+                for (ChannelRelay relay : relays) {
+                    remaining[0]++;
+                    if (!relay.check(completed)) completed.run();
                 }
+                completed.run();
             });
         } catch (java.util.concurrent.RejectedExecutionException ignored) {
             if (lock != null && lock.isHeld()) lock.release();
@@ -177,25 +191,33 @@ public final class ChannelService extends Service {
         manager.createNotificationChannel(new NotificationChannel(ALERT_CHANNEL, "Channel messages", NotificationManager.IMPORTANCE_HIGH));
     }
 
-    private boolean post(ChannelState configured, ChannelDoorbell message) {
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        if (MainActivity.inForeground() || manager == null || !manager.areNotificationsEnabled()) return false;
+    static boolean canNotify(Context context) {
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = manager.getNotificationChannel(ALERT_CHANNEL);
-            if (channel == null || channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            NotificationChannel channel = manager == null ? null : manager.getNotificationChannel(ALERT_CHANNEL);
+            return channel == null || channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
         }
+        return true;
+    }
+
+    private boolean post(ChannelState configured, ChannelDoorbell message, ChannelReplay.Alert decision) {
+        if (MainActivity.inForeground() || !canNotify(this)) return false;
+        boolean hint = decision == ChannelReplay.Alert.SYNC_HINT;
+        String title = hint ? "New channel activity" : message.title;
+        String body = hint ? "Open to sync." : message.body;
         Notification alert = new NotificationCompat.Builder(this, ALERT_CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
-                .setContentTitle(message.title)
-                .setContentText(message.body)
-                .setStyle(new NotificationCompat.BigTextStyle().bigText(message.body))
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setAutoCancel(true)
                 .setContentIntent(openApp(configured))
                 .build();
         try {
-            manager.notify(ALERT_ID, alert);
+            NotificationManagerCompat.from(this).notify(ALERT_ID, alert);
             return true;
         } catch (SecurityException e) {
             return false;
@@ -225,6 +247,10 @@ public final class ChannelService extends Service {
 
     static void alarm(Context context) {
         if (ChannelState.load(context) == null) return;
+        if (!canNotify(context)) {
+            stop(context);
+            return;
+        }
         scheduleCheck(context);
         ChannelService service = running;
         if (service != null) service.verifySockets();
@@ -232,6 +258,7 @@ public final class ChannelService extends Service {
     }
 
     static boolean requestStart(Context context) {
+        if (!canNotify(context)) return false;
         try {
             ContextCompat.startForegroundService(context, new Intent(context, ChannelService.class));
             return true;
@@ -240,8 +267,6 @@ public final class ChannelService extends Service {
             return false;
         }
     }
-
-    static boolean isRunning() { return running != null; }
 
     static void stop(Context context) {
         context.stopService(new Intent(context, ChannelService.class));

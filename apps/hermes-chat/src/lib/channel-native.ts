@@ -3,12 +3,12 @@ import {
   registerPlugin,
   type PluginListenerHandle,
 } from "@capacitor/core";
-import { getPublicKey, nip19, nip44 } from "nostr-tools";
+import { getPublicKey, nip44 } from "nostr-tools";
 import { bytesToHex } from "nostr-tools/utils";
-import { npubFromPublicKey, privateKeyBytes, type HermesConfig } from "./api";
+import { privateKeyBytes, publicKeyHex, type HermesConfig } from "./api";
 
 type ChannelSeen = { storeId: string; seq: number };
-type ChannelIdentity = { bridgePubkey: string; clientPubkey: string };
+export type ChannelIdentity = { bridgePubkey: string; clientPubkey: string };
 
 type ChannelPlugin = {
   start(
@@ -21,7 +21,14 @@ type ChannelPlugin = {
   stop(): Promise<void>;
   setSeen(options: ChannelSeen): Promise<void>;
   requestBatteryExemption(): Promise<void>;
-  status(): Promise<Partial<ChannelIdentity> & { unrestricted: boolean }>;
+  /** Forget one identity, or everything when none is given. */
+  forget(options: Partial<ChannelIdentity>): Promise<void>;
+  status(): Promise<
+    Partial<ChannelIdentity> & {
+      notificationsAllowed: boolean;
+      unrestricted: boolean;
+    }
+  >;
   hashFile(options: { path: string }): Promise<{ sha256: string }>;
   openFile(options: { path: string; mimeType: string }): Promise<void>;
   addListener(
@@ -33,26 +40,26 @@ type ChannelPlugin = {
 export const channelNative = registerPlugin<ChannelPlugin>("Channel");
 export const hasNativeChannel = Capacitor.getPlatform() === "android";
 
-export function channelBridgePubkey(
-  config: HermesConfig | null,
-): string | null {
-  const npub = config && npubFromPublicKey(config.serverPubkey);
-  if (!npub) return null;
-  const decoded = nip19.decode(npub);
-  return decoded.type === "npub" ? decoded.data : null;
+/** The canonical identity pair, or null when either configured key is invalid. */
+export function channelIdentity(config: HermesConfig): ChannelIdentity | null {
+  const bridgePubkey = publicKeyHex(config.serverPubkey);
+  const secret = privateKeyBytes(config.privateKey);
+  return bridgePubkey && secret
+    ? { bridgePubkey, clientPubkey: getPublicKey(secret) }
+    : null;
 }
 
-export function channelNativeIdentity(
+export function channelNamespace(identity: ChannelIdentity) {
+  return `${identity.bridgePubkey}-${identity.clientPubkey}`;
+}
+
+export function channelConversationKey(
   config: HermesConfig,
   bridgePubkey: string,
 ) {
   const secret = privateKeyBytes(config.privateKey);
-  if (!secret) return null;
-  return {
-    bridgePubkey,
-    clientPubkey: getPublicKey(secret),
-    conversationKey: bytesToHex(nip44.getConversationKey(secret, bridgePubkey)),
-  };
+  if (!secret) throw new Error("Invalid client key");
+  return bytesToHex(nip44.getConversationKey(secret, bridgePubkey));
 }
 
 let nativeWork = Promise.resolve();
@@ -61,8 +68,4 @@ export function runChannelNative(action: () => Promise<void>): Promise<void> {
   const work = nativeWork.then(action);
   nativeWork = work.catch(() => {});
   return work;
-}
-
-export function stopChannelNotifications() {
-  return runChannelNative(() => channelNative.stop());
 }
