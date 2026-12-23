@@ -61,9 +61,20 @@ export function registerChannelTools(
         async () => {
           const sources = [];
           for (const fileId of fileIds ?? []) {
-            const upload = await registry?.getUpload(fileId, pubkey);
-            if (!upload) throw new Error(`Channel upload not found: ${fileId}`);
-            sources.push(upload);
+            const file = await registry?.get(fileId);
+            const path = file?.metadata?.absolutePath;
+            if (
+              !file ||
+              typeof path !== "string" ||
+              file.metadata?.uploadedBy !== pubkey
+            ) {
+              throw new Error(`Channel upload not found: ${fileId}`);
+            }
+            sources.push({
+              path,
+              name: file.filename,
+              mimeType: file.mimeType,
+            });
           }
           return sources;
         },

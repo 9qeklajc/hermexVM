@@ -267,25 +267,15 @@ export class FileTransferRegistry {
     const path = await this.resolveExistingPath(id);
     if (!path) return undefined;
     const stats = await stat(path);
-    if (!stats.isFile() || !this.acceptFilename(path)) return undefined;
+    if (!stats.isFile()) return undefined;
+    // Uploads accept any filename, so a finished one stays reachable by its id.
+    if (
+      !this.acceptFilename(path) &&
+      !(await readManifest(path)).metadata?.uploadId
+    )
+      return undefined;
     const requestedId = relative(this.root, requestedPath).split(sep).join("/");
     return this.describeFile(path, requestedId);
-  }
-
-  /**
-   * Resolve a finished upload for the client that made it. Uploads accept any
-   * filename, so the browsing filter behind `get` does not apply here.
-   */
-  async getUpload(
-    id: string,
-    uploadedBy: string,
-  ): Promise<{ path: string; name: string; mimeType: string } | undefined> {
-    const path = await this.resolveExistingPath(id);
-    if (!path || !(await stat(path)).isFile()) return undefined;
-    const manifest = await readManifest(path);
-    if (manifest.metadata?.uploadedBy !== uploadedBy) return undefined;
-    const name = basename(path);
-    return { path, name, mimeType: manifest.mimeType ?? inferMimeType(name) };
   }
 
   async readContentBase64(id: string): Promise<string | undefined> {

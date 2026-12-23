@@ -7,7 +7,6 @@ import {
   rm,
   stat,
   symlink,
-  truncate,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -160,24 +159,34 @@ describe("ChannelStore", () => {
       ]),
     ).rejects.toThrow("ENOENT");
     expect(await readdir(files)).toEqual([]);
-    // Sparse files that take far longer to copy than the poll below.
-    const large = join(root, "large");
-    await writeFile(large, "");
-    await truncate(large, 256 * 1024 * 1024);
-    const { child, done } = runCli(
-      "send",
-      "crash",
-      ...[source, large, large, large].flatMap((path) => ["--file", path]),
+    // The second path is read once the first file is copied: another opener must
+    // not reap the live copy, and then the writer crashes.
+    const script = `
+      const { ChannelStore } = await import(process.env.STORE_MODULE);
+      const root = process.env.STORE_ROOT;
+      await new ChannelStore(root).send(
+        { id: "crash", from: "agent", text: "" },
+        () => [{ path: process.env.SOURCE }, { get path() {
+          new ChannelStore(root);
+          process.kill(process.pid, "SIGKILL");
+        } }],
+      );
+    `;
+    const crashed = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      {
+        env: {
+          ...process.env,
+          STORE_MODULE: new URL("./channel-store.ts", import.meta.url).href,
+          STORE_ROOT: root,
+          SOURCE: source,
+        },
+      },
     );
-    await waitFor(async () => {
-      const [dir] = await readdir(files);
-      return Boolean(dir && (await readdir(join(files, dir))).includes("1"));
-    });
-    const during = new ChannelStore(root);
-    await during.close();
-    expect(await readdir(files)).toHaveLength(1); // another process cannot reap a live copy
-    child.kill("SIGKILL");
-    expect((await done).signal).toBe("SIGKILL");
+    expect((await once(crashed, "close"))[1]).toBe("SIGKILL");
+    const [abandoned] = await readdir(files);
+    expect(await readdir(join(files, abandoned!))).toEqual(["0"]);
     expect(store.latestSeq()).toBe(0);
     const reopened = new ChannelStore(root);
     await reopened.close();

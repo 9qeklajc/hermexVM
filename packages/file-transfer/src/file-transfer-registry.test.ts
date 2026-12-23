@@ -522,7 +522,7 @@ describe("FileTransferRegistry", () => {
     }
   });
 
-  it("resolves a finished upload with any extension for its owner only", async () => {
+  it("reaches a finished upload with any extension by its id", async () => {
     const root = await mkdtemp(join(tmpdir(), "contexcgi-ft-owned-"));
     try {
       const registry = new FileTransferRegistry({ root });
@@ -546,14 +546,15 @@ describe("FileTransferRegistry", () => {
         "phone",
       );
       const { id } = await registry.finalizeUpload(uploadId, "phone");
-      expect(await registry.get(id)).toBeUndefined();
-      expect(await registry.getUpload(id, "phone")).toEqual({
-        path: join(root, id),
-        name: "artifact.odd_extension",
-        mimeType: "application/octet-stream",
+      expect(await registry.get(id)).toMatchObject({
+        filename: "artifact.odd_extension",
+        uploadedBy: "phone",
+        metadata: { absolutePath: join(root, id) },
       });
-      expect(await registry.getUpload(id, "other")).toBeUndefined();
-      expect(await registry.getUpload("missing", "phone")).toBeUndefined();
+      await writeFile(join(root, "local.odd_extension"), "not uploaded");
+      expect(await registry.get("local.odd_extension")).toBeUndefined();
+      expect(await registry.delete(id)).toBe(true);
+      expect(await registry.get(id)).toBeUndefined();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
