@@ -78,7 +78,7 @@ const en = {
     sending: "Sending your answer…",
   } satisfies Record<QuestionStep, string>,
   byTap: "Answer on the screen",
-  tap: "Hermes needs a decision. Answer it by tapping or typing; your voice cannot.",
+  tap: "Hermes needs a decision. Answer it by tapping or typing, not by voice.",
   problem: {
     noVoice: "This phone has no voice for spoken answers.",
     noTranscription: "Speech recognition is not available.",
