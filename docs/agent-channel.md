@@ -202,11 +202,59 @@ A channel message does not say whether it is a final answer, a remark in the
 middle of a turn or a request for approval. Talk therefore relies on `busy`: it
 sends only after a fresh sync that reports no running turn, because Hermes waits
 for approvals and choices only during one, and it reads the last message after the
-turn ended. A message that names `/approve`, `/deny`, `/always` or `/cancel`, or
-starts with `❓`, ends Talk until the user taps. Where the bridge reports requests,
-their state decides instead (`hasOpenRequest` in the app). The mark also keeps a spoken "yes"
-from matching the bare words Hermes accepts as approval. Without `busy` (before the
-first message, or with an older bridge) Talk is off.
+turn ended. Where the bridge reports requests, their state decides whether Hermes
+waits for something (`hasOpenRequest` in the app); without them, a message that
+names `/approve`, `/deny`, `/always` or `/cancel`, or starts with `❓`. The mark
+keeps a spoken "yes" from matching the bare words Hermes accepts as approval. It
+does not protect a question, which takes any text as its answer, so Talk holds
+every message while a request is open. Without `busy` (before the first message, or
+with an older bridge) Talk is off.
+
+### Answers by voice
+
+Talk may answer one kind of request: a single open question (`clarify`) that looks
+ordinary (`spokenQuestion` in `apps/hermes-chat/src/lib/spoken-answer.ts`). It reads
+the question and its choices to the end, only then opens the microphone, and submits
+the answer to that request id exactly as a tap does.
+
+- A choice counts if the whole utterance is its name, its number or a clear yes or
+  no, and fits no other choice. Other words count only where the question takes
+  them, and only after Talk has read them back and heard a clear yes.
+- After two unclear answers it asks for a tap. If the request expires, is answered
+  elsewhere or is joined by another one, Talk submits nothing.
+- Approvals, slash confirmations, questions with several answers and several open
+  requests always need a tap or a typed answer.
+
+A question also needs a tap if it, a choice or the user's own words contain a term
+for deleting, publishing, deploying, merging, sending, paying, permissions,
+credentials, running or "go ahead", in German or English; if it is in another
+language; or if it contains code, a path, a link or a sign that a voice would not
+say. **This list cannot be complete.** A dangerous question in harmless words gets
+through ("Shall I let the old database vanish?"), and so does one that only refers
+to an earlier message ("Is option two fine with you?"). A television that says
+exactly "yes" or the name of a choice at that moment is taken as the answer. So the
+real protection for a dangerous action is Hermes' own command approval, which voice
+can never give.
+
+A flag from Hermes would be better than a list, because the agent knows what the
+answer sets off. It needs an optional `needs_tap` in the schema of the `clarify`
+tool, kept in its pending entry, handed to `send_clarify` and to the `clarify`
+server request, and passed on in `HermesChannelRequest` and `clarify.request`. It may
+only ever add a tap: the agent can forget it, so the list has to stay.
+
+### How long a request stays open
+
+The card counts down `expiresAt`, which the plugin takes from what Hermes really
+waits.
+
+| Request          | Limit in Hermes                                                   |
+| ---------------- | ----------------------------------------------------------------- |
+| Command approval | `approvals.timeout`, 300 s by default                             |
+| Slash confirm    | 300 s, fixed in Hermes (`slash_confirm.DEFAULT_TIMEOUT_SECONDS`)  |
+| Question         | `agent.clarify_timeout` (or `clarify.timeout`), 3600 s by default |
+
+In agent chats Hermes does not say how long it waits, so those cards have no
+countdown; they close when Hermes withdraws the question.
 
 ## Doorbell
 

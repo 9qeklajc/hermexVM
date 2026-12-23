@@ -82,6 +82,28 @@
   white-space: pre-wrap;
 }
 
+.talk-panel .talk-step {
+  color: var(--muted-foreground);
+}
+
+.talk-panel .talk-step[data-open="true"] {
+  color: var(--gold);
+  font-weight: 600;
+}
+
+.talk-panel .talk-question {
+  font-size: 1.15rem;
+}
+
+.talk-panel ol {
+  margin: 0;
+  padding-left: 1.6em;
+}
+
+.talk-panel li {
+  padding: 2px 0;
+}
+
 .talk-panel .button {
   min-height: 48px;
 }

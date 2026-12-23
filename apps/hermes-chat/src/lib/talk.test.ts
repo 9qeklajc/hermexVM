@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SpeakResult } from "./speech";
+import { spokenQuestion, type OpenRequest } from "./spoken-answer";
 import {
   heardText,
   idleTalk,
@@ -138,6 +139,8 @@ function setup({ once = false, job = null as TalkJob | null } = {}) {
       records.push(record);
       return record.promise.finally(() => (microphone = false));
     }),
+    request: vi.fn((): OpenRequest => null),
+    answer: vi.fn(async () => true),
     transcribe: vi.fn((_clip: string, _signal: AbortSignal, uploaded) => {
       upload = uploaded;
       texts.push(later<string>());
@@ -393,7 +396,8 @@ describe("TalkSession", () => {
 
   it("only says that a tap is needed when it opens on a request", async () => {
     const t = setup();
-    t.talk.startPaused();
+    t.io.request.mockReturnValue("tap");
+    t.talk.startRequest();
     await settle();
     expect(t.talk.state.phase).toBe("paused");
     expect(t.spoken[0]!.text).toMatch(/on the screen/);
@@ -461,6 +465,185 @@ describe("TalkSession", () => {
     expect(a.spoken).toEqual([]);
     expect(b.spoken).toEqual([]);
     b.talk.stop();
+  });
+});
+
+describe("a question of Hermes", () => {
+  const question = (id: string, labels = ["Yes", "No"]) =>
+    spokenQuestion({
+      ...{ id, body: "Is the meeting on Monday?", freeText: true },
+      choices: labels.map((label, index) => ({ id: `${index}`, label })),
+    })!;
+  const asked = async (t: ReturnType<typeof setup>, id = "q1") => {
+    t.io.request.mockReturnValue(question(id));
+    t.talk.requested();
+    await settle();
+  };
+  /** Let the question be read, then say `words`. */
+  const reply = async (t: ReturnType<typeof setup>, words: string) => {
+    t.spoken.at(-1)!.end("done");
+    await settle();
+    expect(t.live()).toBe(true);
+    t.records.at(-1)!.resolve("clip");
+    await settle();
+    t.texts.at(-1)!.resolve(words);
+    await settle();
+  };
+
+  it("is answered while a message waits; the message goes out later", async () => {
+    const t = setup();
+    await t.until("sending");
+    t.answers[0]!.turn.held();
+    await asked(t);
+    expect(t.talk.state).toMatchObject({ phase: "question", step: "reading" });
+    expect(t.live()).toBe(false);
+    await reply(t, "Ja.");
+    expect(t.io.answer.mock.calls).toEqual([["q1", { choices: ["0"] }]]);
+    expect(t.spoken.at(-1)!.text).toBe("Answered: Yes.");
+    // The card may still look open; it is not asked again.
+    t.spoken.at(-1)!.end("done");
+    await settle();
+    expect(t.talk.state).toMatchObject({
+      ...{ phase: "sending", transcript: "hello" },
+    });
+    expect(t.io.ask.mock.calls[1]![0]).toBe(t.io.ask.mock.calls[0]![0]);
+    expect(t.io.answer).toHaveBeenCalledTimes(1);
+    t.talk.stop();
+  });
+
+  it("never takes a recording that began before it was read out", async () => {
+    const t = setup();
+    await t.until("listening");
+    await asked(t);
+    t.records[0]!.resolve("early clip");
+    await settle();
+    expect(t.io.transcribe).not.toHaveBeenCalled();
+    const second = setup();
+    await second.until("transcribing");
+    await asked(second);
+    second.texts[0]!.resolve("yes");
+    await settle();
+    expect(second.io.answer).not.toHaveBeenCalled();
+    expect(second.io.ask).not.toHaveBeenCalled();
+    expect(second.io.record).toHaveBeenCalledTimes(1);
+    t.talk.stop();
+    second.talk.stop();
+  });
+
+  it.each([
+    ["listening", "expired or was answered on another device", null],
+    ["listening", "was joined by an approval", "tap"],
+    ["transcribing", "expired or was answered on another device", null],
+    ["reading", "expired or was answered on another device", null],
+  ] as const)("submits nothing if while %s it %s", async (step, _why, now) => {
+    const t = setup();
+    await t.until("listening");
+    await asked(t);
+    if (step !== "reading") {
+      t.spoken.at(-1)!.end("done");
+      await settle();
+    }
+    if (step === "transcribing") {
+      t.records.at(-1)!.resolve("clip");
+      await settle();
+    }
+    expect(t.talk.state.step).toBe(step);
+    t.io.request.mockReturnValue(now);
+    // The answer comes before Talk has looked again.
+    if (step === "transcribing") t.texts.at(-1)!.resolve("yes");
+    await vi.advanceTimersByTimeAsync(600);
+    expect(t.live()).toBe(false);
+    expect(t.io.answer).not.toHaveBeenCalled();
+    if (now === "tap") return expect(t.talk.state.phase).toBe("paused");
+    expect(t.spoken.at(-1)!.text).toMatch(/no longer open/);
+    t.spoken.at(-1)!.end("done");
+    await settle();
+    expect(t.talk.state.phase).toBe("listening");
+    t.talk.stop();
+  });
+
+  it("starts over when another question replaces it", async () => {
+    const t = setup();
+    await t.until("listening");
+    await asked(t);
+    t.spoken.at(-1)!.end("done");
+    await settle();
+    t.io.request.mockReturnValue(question("q2", ["No", "Yes"]));
+    await vi.advanceTimersByTimeAsync(600);
+    expect(t.talk.state).toMatchObject({ phase: "question", step: "reading" });
+    t.records.at(-1)!.resolve("old");
+    await settle();
+    expect(t.io.answer).not.toHaveBeenCalled();
+    await reply(t, "yes");
+    expect(t.io.answer.mock.calls).toEqual([["q2", { choices: ["1"] }]]);
+    t.talk.stop();
+  });
+
+  it("asks twice at most, then leaves it to a tap for good", async () => {
+    const t = setup();
+    await t.until("waiting");
+    await asked(t);
+    await reply(t, "[Musik]");
+    await reply(t, "And now, yes, the football results.");
+    // Own words are read back; the television does not say yes to them.
+    expect(t.spoken.at(-1)!.text).toMatch(/I understood/);
+    await reply(t, "Goal!");
+    expect(t.talk.state.phase).toBe("paused");
+    expect(t.io.answer).not.toHaveBeenCalled();
+    expect(t.io.record).toHaveBeenCalledTimes(4);
+    t.talk.requested();
+    await settle();
+    expect(t.talk.state.phase).toBe("paused");
+  });
+
+  it.each(["reading", "listening", "transcribing"])(
+    "leaving Talk while %s submits nothing",
+    async (step) => {
+      const t = setup();
+      await t.until("listening");
+      await asked(t);
+      if (step !== "reading") t.spoken.at(-1)!.end("done");
+      await settle();
+      if (step === "transcribing") t.records.at(-1)!.resolve("clip");
+      await settle();
+      t.talk.stop();
+      expect(t.live()).toBe(false);
+      t.records.at(-1)!.resolve("clip");
+      t.texts.at(-1)?.resolve("yes");
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(t.io.answer).not.toHaveBeenCalled();
+      expect(t.talk.state.phase).toBe("idle");
+    },
+  );
+
+  it("says so when the answer was lost or came too late, and does not repeat it", async () => {
+    const lost = setup();
+    await lost.until("listening");
+    await asked(lost);
+    lost.io.answer.mockRejectedValueOnce(new Error("connection"));
+    await reply(lost, "yes");
+    expect(lost.talk.state.problem).toBe("answerUnconfirmed");
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(lost.io.answer).toHaveBeenCalledTimes(1);
+
+    const late = setup();
+    await late.until("listening");
+    await asked(late);
+    late.io.answer.mockResolvedValueOnce(false);
+    await reply(late, "yes");
+    expect(late.spoken.at(-1)!.text).toMatch(/no longer open/);
+    late.talk.stop();
+  });
+
+  it("does not listen if the question could not be heard", async () => {
+    const t = setup();
+    t.io.request.mockReturnValue(question("q1"));
+    t.talk.startRequest();
+    await settle();
+    t.spoken[0]!.end("stopped");
+    await settle();
+    expect(t.talk.state.phase).toBe("paused");
+    expect(t.io.record).not.toHaveBeenCalled();
   });
 });
 

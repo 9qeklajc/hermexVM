@@ -10,6 +10,8 @@ import {
   asksForTap,
   askChannel,
   askChat,
+  channelRequest,
+  chatRequest,
   hasOpenRequest,
   type SendOutcome,
   type TalkChat,
@@ -453,4 +455,62 @@ it("recognises prompts, not ordinary answers", () => {
     expect(asksForTap(text)).toBe(true);
   for (const text of ["Done?", "See src/approve/index.ts", "I approve"])
     expect(asksForTap(text)).toBe(false);
+});
+
+describe("what may be asked aloud", () => {
+  const card = (
+    change: Partial<HermesChannelRequest> = {},
+  ): HermesChannelRequest => ({
+    ...{ id: "r1", messageId: "m1", channel: "phone", kind: "clarify" },
+    ...{ body: "Is the meeting on Monday?", freeText: true, state: "open" },
+    choices: ["Yes", "No"].map((label, id) => ({ id: `${id}`, label })),
+    ...{ openedAt: 0, ...change },
+  });
+  const inChannel = (...requests: HermesChannelRequest[]) =>
+    channelRequest({ ...EMPTY_CHANNEL, requests }, "phone");
+
+  it("is one ordinary question in a channel, and nothing else", () => {
+    expect(inChannel(card())).toMatchObject({ id: "r1", freeText: true });
+    expect(inChannel()).toBeNull();
+    expect(inChannel(card({ channel: "garden" }))).toBeNull();
+    for (const state of ["answering", "answered", "expired", "closed"] as const)
+      expect(inChannel(card({ state }))).toBeNull();
+    expect(inChannel(card({ expiresAt: Date.now() - 1 }))).toBeNull();
+    // The same harmless words, but not as a question of the agent.
+    expect(inChannel(card({ kind: "approval" }))).toBe("tap");
+    expect(inChannel(card({ kind: "confirm" }))).toBe("tap");
+    expect(inChannel(card({ body: "Shall I delete the data?" }))).toBe("tap");
+  });
+
+  it("is never one of several requests", () => {
+    expect(inChannel(card(), card({ id: "r2" }))).toBe("tap");
+    expect(inChannel(card(), card({ id: "r2", kind: "approval" }))).toBe("tap");
+    const text = "Run it? Reply `/approve` or `/deny`";
+    const messages = [{ ...{ seq: 1, id: "m9", from: "agent" }, text }];
+    const state = { ...EMPTY_CHANNEL, messages } as unknown as ChannelSnapshot;
+    expect(channelRequest(state, "phone")).toBe("tap");
+    expect(channelRequest({ ...state, requests: [card()] }, "phone")).toBe(
+      "tap",
+    );
+  });
+
+  it("follows the questions of an agent chat until they are closed", () => {
+    const ask = (requestId: string, question: string) =>
+      ({ type: "clarify.request", requestId, question }) as const;
+    const now = (state: { items: TalkChat["items"] }, busy = true) =>
+      chatRequest({ online: true, busy, items: state.items });
+    const one = applyEvent(emptyChat(), ask("a/q0", "What is the name?"));
+    expect(now(one)).toMatchObject({ id: "a/q0", freeText: true });
+    expect(now(one, false)).toBeNull();
+    const two = applyEvent(one, ask("a/q1", "What is the colour?"));
+    expect(now(two)).toBe("tap");
+    const status = { type: "status", text: "working…" } as const;
+    const left = applyEvent(two, { ...status, closedRequest: "a/q0" });
+    expect(now(left)).toMatchObject({ id: "a/q1" });
+    expect(now(applyEvent(two, { ...status, closedRequest: "a" }))).toBeNull();
+    const approval = applyEvent(one, {
+      ...{ type: "approval.request", command: "ls" },
+    } as never);
+    expect(now(approval)).toBe("tap");
+  });
 });

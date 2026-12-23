@@ -47,6 +47,7 @@ const send = vi.fn((_text: string, accepted: () => void) => {
   return new Promise<never>(() => {});
 });
 const stopTask = vi.fn();
+const clarify = vi.fn(async (_id: string, _answer: string) => true);
 const render = (
   props: Partial<Parameters<typeof ChatTalk>[0]> = {},
   chat: ChatViewState = emptyChat(),
@@ -61,6 +62,7 @@ const render = (
         busy={false}
         recording={false}
         send={send}
+        onClarify={clarify}
         onStopTask={stopTask}
         {...props}
       />,
@@ -166,6 +168,44 @@ it("pauses for an approval and cannot start while it is open", async () => {
   expect(phase()).toBe("paused");
   expect(recordUtterance).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("asks an ordinary question aloud and answers it by its id", async () => {
+  const question = {
+    ...{ type: "clarify.request", requestId: "srq/q0" },
+    ...{ question: "Which city do you like?", choices: ["Berlin", "Rome"] },
+  };
+  const asking = applyEvent(emptyChat(), question as never);
+  let read!: (result: string) => void;
+  speech.speak.mockImplementation(() => new Promise((done) => (read = done)));
+  await render({ busy: true }, asking);
+  await click("Talk hands-free");
+  expect(phase()).toBe("question");
+  expect(node.textContent).toContain("Listen to the question first.");
+  expect(node.textContent).toContain("Which city do you like?BerlinRome");
+  expect(recordUtterance).not.toHaveBeenCalled();
+  await act(async () => read("done"));
+  expect(node.textContent).toContain("Speak your answer now.");
+  expect(vi.mocked(recordUtterance).mock.calls[0]![1]).toBe(20_000);
+  client.transcribeAudio.mockResolvedValueOnce({ transcript: "Rome." });
+  await speak();
+  expect(clarify.mock.calls).toEqual([["srq/q0", "Rome"]]);
+  expect(send).not.toHaveBeenCalled();
+  // The language of the question, as one word is too short to tell.
+  expect(client.transcribeAudio).toHaveBeenCalledWith(
+    expect.objectContaining({ language: "en" }),
+    expect.anything(),
+  );
+  // Closed on another device while the next one is read.
+  await render(
+    { busy: true },
+    applyEvent(asking, {
+      ...{ type: "status", text: "working…", closedRequest: "srq" },
+    }),
+  );
+  await act(async () => read("done"));
+  expect(phase()).toBe("listening");
+  expect(clarify).toHaveBeenCalledTimes(1);
 });
 
 it("opens while Hermes works, holds the message and sends it once later", async () => {

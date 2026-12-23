@@ -137,6 +137,19 @@ describe("card", () => {
     }
   });
 
+  it("counts down the five minutes the gateway gives, on its clock", async () => {
+    vi.useFakeTimers();
+    await show(request({ expiresAt: Date.now() + 300_000 }));
+    expect(box.textContent).toContain("5:00 left");
+    await act(() => vi.advanceTimersByTimeAsync(61_000));
+    expect(box.textContent).toContain("3:59 left");
+    await act(() => vi.advanceTimersByTimeAsync(238_000));
+    expect(box.textContent).toContain("0:01 left");
+    expect(buttons()).toHaveLength(4);
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(buttons()).toEqual([]);
+  });
+
   it("collects several choices before it sends them", async () => {
     await show(
       request({

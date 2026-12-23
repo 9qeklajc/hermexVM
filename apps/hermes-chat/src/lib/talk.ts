@@ -1,4 +1,12 @@
+import type { HermesChannelAnswer } from "@contexcgi/protocol";
 import { speakableText, type SpeechOutput } from "./speech";
+import {
+  askAloud,
+  sayings,
+  type OpenRequest,
+  type SpokenOutcome,
+  type SpokenQuestion,
+} from "./spoken-answer";
 
 export type TalkPhase =
   | "idle"
@@ -9,8 +17,13 @@ export type TalkPhase =
   | "holding"
   | "waiting"
   | "speaking"
+  /** Hermes asks something that may be answered by voice. */
+  | "question"
   | "paused"
   | "error";
+
+/** What happens to the question right now. */
+export type QuestionStep = "reading" | "listening" | "transcribing" | "sending";
 
 /** Why Talk stopped by itself; the panel has a text for each. */
 export type TalkProblem =
@@ -28,6 +41,7 @@ export type TalkProblem =
   | "failed"
   | "timeout"
   | "speech"
+  | "answerUnconfirmed"
   | "taskStopped";
 
 export type TalkState = {
@@ -45,6 +59,8 @@ export type TalkState = {
   slow: boolean;
   /** The recording is kept, so it can be sent to be recognised again. */
   retry: boolean;
+  question: SpokenQuestion | null;
+  step: QuestionStep;
 };
 
 export type TalkEvent =
@@ -55,6 +71,11 @@ export type TalkEvent =
   | { type: "stop" }
   /** Hermes asks for something that only a tap may answer. */
   | { type: "pause" }
+  /** Hermes asks something that may be answered by voice. */
+  | { type: "question"; question: SpokenQuestion }
+  | { type: "step"; turn: number; step: QuestionStep; heard?: string }
+  /** The question is over; go on with an earlier message, or listen. */
+  | { type: "questionDone"; turn: number; transcript?: string }
   | { type: "fail"; turn: number; problem: TalkProblem }
   | { type: "opened"; turn: number }
   | { type: "speechEnded"; turn: number }
@@ -77,6 +98,8 @@ export const idleTalk: TalkState = {
   percent: null,
   slow: false,
   retry: false,
+  question: null,
+  step: "reading",
 };
 
 export const isLive = (phase: TalkPhase) =>
@@ -103,6 +126,12 @@ export function reduceTalk(state: TalkState, event: TalkEvent): TalkState {
       : state;
   if (event.type === "stop")
     return phase === "idle" ? state : { ...state, phase: "idle", open: false };
+  // Always a new turn, so that nothing recorded before can be the answer.
+  if (event.type === "question")
+    return {
+      ...idleTalk,
+      ...{ phase: "question", question: event.question, turn: state.turn + 1 },
+    };
   if (!isLive(phase)) return state;
   if (event.type === "pause") return { ...state, phase: "paused", open: false };
   if (event.turn !== state.turn) return state;
@@ -117,8 +146,27 @@ export function reduceTalk(state: TalkState, event: TalkEvent): TalkState {
   switch (event.type) {
     case "fail":
       return fail(event.problem);
+    case "step":
+      return phase === "question"
+        ? {
+            ...state,
+            ...{ step: event.step, open: false },
+            transcript: event.heard ?? state.transcript,
+          }
+        : state;
+    case "questionDone":
+      return phase === "question"
+        ? {
+            ...idleTalk,
+            phase: event.transcript === undefined ? "listening" : "sending",
+            transcript: event.transcript ?? "",
+            turn: state.turn + 1,
+          }
+        : state;
     case "opened":
-      return phase === "listening" && !state.open
+      return (phase === "listening" ||
+        (phase === "question" && state.step === "listening")) &&
+        !state.open
         ? { ...state, open: true }
         : state;
     case "speechEnded":
@@ -221,9 +269,15 @@ const LIMIT_MS: Partial<Record<TalkPhase, number>> = {
   listening: 120_000, // includes the permission question
   transcribing: 90_000, // without any progress
   sending: 60_000,
+  question: 90_000, // for each step
   holding: 20 * 60_000,
   waiting: 20 * 60_000,
 };
+
+/** How often Talk looks whether the question it reads is still open. */
+const QUESTION_POLL_MS = 500;
+/** An answer is short; a television does not stop. */
+export const ANSWER_MS = 20_000;
 
 /** Rejects as soon as `signal` aborts. */
 export function talkDelay(ms: number, signal: AbortSignal): Promise<void> {
@@ -238,6 +292,18 @@ export function talkDelay(ms: number, signal: AbortSignal): Promise<void> {
       resolve();
     }, ms);
     signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+/** The result of `work`, or a rejection as soon as `signal` aborts. */
+function unlessAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new Error("Stopped"));
+    if (signal.aborted) return abort();
+    signal.addEventListener("abort", abort, { once: true });
+    work
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
   });
 }
 
@@ -274,16 +340,26 @@ const RESUMABLE: readonly TalkProblem[] = [
   "offline",
   "outbox",
   "unknownState",
+  "answerUnconfirmed",
 ];
 
 export type TalkIO<Clip> = {
   /** Resolves at the end of speech with the microphone released. */
-  record: (signal: AbortSignal, opened: () => void) => Promise<Clip>;
+  record: (
+    signal: AbortSignal,
+    opened: () => void,
+    maxDurationMs?: number,
+  ) => Promise<Clip>;
   transcribe: (
     clip: Clip,
     signal: AbortSignal,
     uploaded: (percent: number) => void,
+    language?: TalkLanguage,
   ) => Promise<string>;
+  /** What Hermes waits for at this moment. */
+  request?: () => OpenRequest;
+  /** Answer exactly this request, as a tap does; false if it came too late. */
+  answer?: (id: string, answer: HermesChannelAnswer) => Promise<boolean>;
   /** Keep the message for when Talk opens again; null when it is done. */
   keep?: (job: TalkJob | null) => void;
   /** Stop after the answer instead of listening again. */
@@ -304,6 +380,8 @@ export class TalkSession<Clip> {
   private note: Promise<unknown> = Promise.resolve();
   private clip?: Clip;
   private resuming = false;
+  /** Questions that were answered here, or that need a tap after all. */
+  private readonly settled = new Map<string, "answered" | "tap">();
 
   constructor(
     private readonly io: TalkIO<Clip>,
@@ -321,8 +399,26 @@ export class TalkSession<Clip> {
     this.dispatch({ type: "start", phase: "sending", transcript });
     this.resuming = false;
   };
-  /** Only say that a tap is needed. */
-  startPaused = () => this.dispatch({ type: "start", phase: "paused" });
+  /** Ask what Hermes waits for, or only say that a tap is needed. */
+  startRequest = () => {
+    const open = this.open();
+    if (open && open !== "tap")
+      this.dispatch({ type: "question", question: open });
+    else this.dispatch({ type: "start", phase: "paused" });
+  };
+  /** Hermes waits for something: ask it aloud, or hand it over to a tap. */
+  requested = () => {
+    // A question that runs notices by itself that something has changed.
+    if (!isLive(this.state.phase) || this.state.phase === "question") return;
+    if (this.open()) this.askNext();
+  };
+  /** What still has to be asked; an answer of this session may not show yet. */
+  private open(): OpenRequest {
+    const open = this.io.request?.() ?? null;
+    if (!open || open === "tap") return open;
+    const settled = this.settled.get(open.id);
+    return settled === "answered" ? null : (settled ?? open);
+  }
   /** Recognise the last recording again; nothing of it was sent. */
   retry = () => this.dispatch({ type: "retry" });
   stop = () => this.dispatch({ type: "stop" });
@@ -373,9 +469,125 @@ export class TalkSession<Clip> {
     this.enter(next);
   }
 
-  /** A failure while recording does not concern an earlier message. */
+  /** A failure while recording or asking does not concern an earlier message. */
   private dropAfter(phase: TalkPhase) {
-    if (phase !== "listening" && phase !== "transcribing") this.setJob(null);
+    if (!["listening", "transcribing", "question"].includes(phase))
+      this.setJob(null);
+  }
+
+  /** Read one question aloud and pass on the answer, if it is still open. */
+  private async ask(
+    question: SpokenQuestion,
+    turn: number,
+    signal: AbortSignal,
+  ) {
+    const { speech, record, transcribe, answer } = this.io;
+    const { language: lang, id } = question;
+    const texts = sayings(lang);
+    const over = new AbortController();
+    const isOpen = () => {
+      const open = this.io.request?.();
+      return Boolean(open && open !== "tap" && open.id === id);
+    };
+    const end = () => {
+      over.abort();
+      void speech.stop().catch(noop);
+    };
+    let submitted = false;
+    const watch = setInterval(() => {
+      if (!submitted && !isOpen()) end();
+    }, QUESTION_POLL_MS);
+    signal.addEventListener("abort", end, { once: true });
+    const step = (step: QuestionStep, limit: number, heard?: string) => {
+      over.signal.throwIfAborted();
+      this.dispatch({ type: "step", turn, step, heard });
+      this.limitPhase(limit);
+    };
+    const say = async (text: string) => {
+      step("reading", 60_000 + text.length * 150);
+      const result = await speech.speak(text, { lang });
+      over.signal.throwIfAborted();
+      return result === "done";
+    };
+
+    let outcome: SpokenOutcome;
+    try {
+      outcome = await askAloud(question, {
+        say,
+        listen: async () => {
+          step("listening", LIMIT_MS.question!);
+          let clip: Clip;
+          try {
+            clip = await unlessAborted(
+              over.signal,
+              record(
+                over.signal,
+                () => this.dispatch({ type: "opened", turn }),
+                ANSWER_MS,
+              ),
+            );
+          } catch (cause) {
+            if (cause instanceof TalkError && cause.problem === "silence")
+              return "";
+            throw cause;
+          }
+          step("transcribing", LIMIT_MS.question!);
+          // Without a text it is asked again, and then left to a tap.
+          const text = await unlessAborted(
+            over.signal,
+            transcribe(clip, over.signal, noop, lang).catch(() => ""),
+          );
+          const heard = heardText(text);
+          step("transcribing", LIMIT_MS.question!, heard);
+          return heard;
+        },
+        submit: async (value) => {
+          step("sending", LIMIT_MS.sending!);
+          if (!answer || !isOpen()) return false;
+          submitted = true;
+          try {
+            return await answer(id, value);
+          } catch {
+            throw new TalkError("answerUnconfirmed");
+          }
+        },
+      });
+    } catch (cause) {
+      if (signal.aborted) return;
+      if (!over.signal.aborted) throw cause;
+      outcome = { kind: "gone" };
+    } finally {
+      clearInterval(watch);
+      signal.removeEventListener("abort", end);
+    }
+    if (signal.aborted) return;
+    this.settled.set(id, submitted ? "answered" : "tap");
+    if (outcome.kind === "tap") return this.dispatch({ type: "pause" });
+
+    if (this.open()) return this.askNext();
+    this.dispatch({ type: "step", turn, step: "reading" });
+    this.limitPhase(60_000);
+    const text =
+      outcome.kind === "answered" ? texts.done(outcome.label) : texts.gone;
+    await speech.speak(text, { lang });
+    if (signal.aborted) return;
+    if (this.open()) return this.askNext();
+    if (!this.job)
+      return this.dispatch(
+        this.io.once ? { type: "stop" } : { type: "questionDone", turn },
+      );
+    this.resuming = true;
+    const { transcript } = this.job;
+    this.dispatch({ type: "questionDone", turn, transcript });
+    this.resuming = false;
+  }
+
+  /** Hermes waits for something else already. */
+  private askNext() {
+    const open = this.open();
+    if (open && open !== "tap")
+      this.dispatch({ type: "question", question: open });
+    else this.dispatch({ type: "pause" });
   }
 
   private enter(state: TalkState) {
@@ -393,8 +605,11 @@ export class TalkSession<Clip> {
         if (signal.aborted) return;
         if (!(cause instanceof TalkError))
           this.dispatch({ type: "fail", turn, problem });
-        else if (cause.problem === "needsTap") this.dispatch({ type: "pause" });
-        else this.dispatch({ type: "fail", turn, problem: cause.problem });
+        else if (cause.problem === "needsTap") {
+          this.requested();
+          // The request may be gone already, or known from its text only.
+          if (this.state.turn === turn) this.dispatch({ type: "pause" });
+        } else this.dispatch({ type: "fail", turn, problem: cause.problem });
       });
 
     switch (phase) {
@@ -467,6 +682,8 @@ export class TalkSession<Clip> {
             this.io.once ? { type: "stop" } : { type: "spoken", turn },
           );
         });
+      case "question":
+        return run("speech", () => this.ask(state.question!, turn, signal));
       case "paused":
         void speech
           .stop()

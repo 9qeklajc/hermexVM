@@ -8,6 +8,8 @@
 - Several channels: topics with a name, a purpose and their own Hermes conversation, created in the app or with `hermex channel create`. The app starts at the channels; Hermes profiles have their own Agents section.
 - Channels have the composer and message actions of the agent chat: record a voice message, long-press any message to copy or reply, and keep an unsent draft per channel until the app closes. Upload and recording notices no longer leave a narrow screen on the left, in both chats.
 - Approvals, confirmations and questions from Hermes appear in channels as cards with buttons. A tap answers exactly that request; a typed "yes", "no", "ja" or "nein" works while one is open. Notifications for them do not show the command.
+- Talk reads an ordinary question from Hermes aloud and takes a spoken answer to it. Approvals, confirmations and questions about risky actions still need a tap or a typed answer. See `docs/agent-channel.md`.
+- Fixed: questions from the agent show in agent chats again. Newer Hermes versions send them in a form the bridge ignored, so the agent waited for an answer nobody could give.
 
 ## [0.1.4]
 

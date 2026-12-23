@@ -1,6 +1,7 @@
 import { channelView, type ChannelSnapshot, type ChannelSync } from "./channel";
 import { isBareAnswer, isOpen, openRequests } from "./channel-request";
 import type { ChatItem } from "./chat";
+import { spokenQuestion, type OpenRequest } from "./spoken-answer";
 import type {
   HermesChannelMessage,
   HermesChannelRequest,
@@ -144,6 +145,42 @@ export function hasOpenRequest(
     unanswered(channelView(state, channel).messages).some(
       (message) => !requestOf(state, message) && asksForTap(message.text),
     )
+  );
+}
+
+/** What Hermes waits for in a channel. Of several, only a tap says which. */
+export function channelRequest(
+  state: ChannelSnapshot,
+  channel: string,
+): OpenRequest {
+  if (!hasOpenRequest(state, channel)) return null;
+  const [request, ...others] = openRequests(state, channel);
+  const texts = unanswered(channelView(state, channel).messages).some(
+    (message) => !requestOf(state, message) && asksForTap(message.text),
+  );
+  return request?.kind === "clarify" && !others.length && !texts
+    ? (spokenQuestion(request) ?? "tap")
+    : "tap";
+}
+
+/** What Hermes waits for in an agent chat. */
+export function chatRequest({ busy, items }: TalkChat): OpenRequest {
+  // A question that is still open after its turn no longer waits.
+  if (!busy) return null;
+  const open = items.filter(
+    (item) =>
+      (item.kind === "approval" && !item.resolved) ||
+      (item.kind === "clarify" && !item.resolved && !item.closed),
+  );
+  const [item] = open;
+  if (!item) return null;
+  if (item.kind !== "clarify" || open.length > 1) return "tap";
+  return (
+    spokenQuestion({
+      ...{ id: item.requestId, body: item.question },
+      choices: item.choices.map((label) => ({ id: label, label })),
+      freeText: !item.choices.length,
+    }) ?? "tap"
   );
 }
 

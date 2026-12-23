@@ -1045,19 +1045,29 @@ export function ChatScreen({
     [agentId, canMutate, client],
   );
 
-  const answerClarify = useCallback(
-    (item: ChatItem & { kind: "clarify" }, answer: string) => {
-      if (!canMutate || !chatIdRef.current) return;
+  /** The only way to answer a question, by a tap or by voice. */
+  const answerQuestion = useCallback(
+    async (requestId: string, answer: string): Promise<boolean> => {
       const trimmed = answer.trim();
-      if (!trimmed) return;
-      void client
-        .answerClarify(agentId, chatIdRef.current, item.requestId, trimmed)
-        .then(() =>
-          setChat((current) =>
-            current ? markClarifyResolved(current, item.id, trimmed) : current,
-          ),
-        )
-        .catch(() => undefined);
+      if (!canMutate || !chatIdRef.current || !trimmed)
+        throw new Error("This question cannot be answered now");
+      try {
+        await client.answerClarify(
+          ...([agentId, chatIdRef.current, requestId, trimmed] as const),
+        );
+      } catch (cause) {
+        if (/no longer open/.test(String(cause))) return false;
+        throw cause;
+      }
+      setChat((current) => {
+        const item = current?.items.find(
+          (item) => item.kind === "clarify" && item.requestId === requestId,
+        );
+        return current && item
+          ? markClarifyResolved(current, item.id, trimmed)
+          : current;
+      });
+      return true;
     },
     [agentId, canMutate, client],
   );
@@ -1544,7 +1554,9 @@ export function ChatScreen({
                   item={item}
                   client={client}
                   onApprove={answerApproval}
-                  onClarify={answerClarify}
+                  onClarify={(item, answer) =>
+                    void answerQuestion(item.requestId, answer).catch(() => {})
+                  }
                   onSelectMessage={setSelectedMessage}
                   readOnly={!canMutate}
                 />
@@ -1626,6 +1638,7 @@ export function ChatScreen({
             busy={running || workingExternally || sendQueue.length > 0}
             recording={recording}
             send={sendText}
+            onClarify={answerQuestion}
             onStopTask={stop}
           />
         ) : null}
@@ -1825,9 +1838,11 @@ function ChatRow({
           status={
             item.resolved
               ? `answered: ${item.resolved}`
-              : readOnly
-                ? "Reconnect to answer"
-                : undefined
+              : item.closed
+                ? "No longer open."
+                : readOnly
+                  ? "Reconnect to answer"
+                  : undefined
           }
           onAnswer={({ choices, text }) =>
             onClarify?.(item, choices?.[0] ?? text ?? "")

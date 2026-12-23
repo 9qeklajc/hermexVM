@@ -21,14 +21,18 @@ import {
   type TalkAsk,
   type TalkJob,
   type TalkPhase,
+  type QuestionStep,
+  type TalkIO,
   type TalkProblem,
 } from "../lib/talk";
 import {
   askChannel,
   askChat,
-  hasOpenRequest,
+  channelRequest,
+  chatRequest,
   type SendOutcome,
 } from "../lib/talk-ask";
+import type { OpenRequest } from "../lib/spoken-answer";
 import { recordUtterance } from "../lib/talk-record";
 import { blobToBase64, type VoiceRecorderResult } from "../lib/voice";
 import { LANGUAGE_STORAGE_KEY } from "./VoiceRecorder";
@@ -63,10 +67,18 @@ const en = {
     holding: "Your message waits",
     waiting: "Hermes is working…",
     speaking: "Hermes is speaking",
+    question: "Hermes asks you",
     paused: "A tap is needed",
     error: "Talk stopped",
   } satisfies Record<TalkPhase, string>,
-  tap: "Hermes asks for a decision. Answer it on the screen; Talk never does.",
+  step: {
+    reading: "Listen to the question first.",
+    listening: "Speak your answer now.",
+    transcribing: "Recognising your answer…",
+    sending: "Sending your answer…",
+  } satisfies Record<QuestionStep, string>,
+  byTap: "Answer on the screen",
+  tap: "Hermes needs a decision that only a tap or a typed answer can give.",
   problem: {
     noVoice: "This phone has no voice for spoken answers.",
     noTranscription: "Speech recognition is not available.",
@@ -87,6 +99,8 @@ const en = {
     timeout:
       "This took too long. Look in the conversation before you say it again.",
     speech: "The answer could not be read to the end.",
+    answerUnconfirmed:
+      "Your answer was not confirmed. Look at the question on the screen.",
     taskStopped: "You stopped the task.",
   } satisfies Record<TalkProblem, string>,
 };
@@ -119,10 +133,18 @@ const de: typeof en = {
     holding: "Deine Nachricht wartet",
     waiting: "Hermes arbeitet…",
     speaking: "Hermes spricht",
+    question: "Hermes fragt dich",
     paused: "Bitte antippen",
     error: "Gespräch angehalten",
   },
-  tap: "Hermes braucht eine Entscheidung. Antworte auf dem Bildschirm; per Sprache geht das nicht.",
+  step: {
+    reading: "Hör dir erst die Frage an.",
+    listening: "Sprich jetzt deine Antwort.",
+    transcribing: "Ich erkenne deine Antwort…",
+    sending: "Deine Antwort wird gesendet…",
+  },
+  byTap: "Auf dem Bildschirm antworten",
+  tap: "Hermes braucht eine Entscheidung. Das geht nur durch Tippen oder Schreiben, nicht per Sprache.",
   problem: {
     noVoice: "Dieses Telefon hat keine Stimme für gesprochene Antworten.",
     noTranscription: "Die Spracherkennung ist nicht verfügbar.",
@@ -144,6 +166,8 @@ const de: typeof en = {
     timeout:
       "Das hat zu lange gedauert. Sieh im Verlauf nach, bevor du es wiederholst.",
     speech: "Die Antwort konnte nicht zu Ende vorgelesen werden.",
+    answerUnconfirmed:
+      "Deine Antwort wurde nicht bestätigt. Sieh dir die Frage auf dem Bildschirm an.",
     taskStopped: "Du hast die Aufgabe abgebrochen.",
   },
 };
@@ -161,7 +185,8 @@ function TalkControl({
   online,
   busy,
   occupied,
-  blocked,
+  request,
+  answer,
   ask,
   onStopTask,
 }: {
@@ -174,8 +199,10 @@ function TalkControl({
   busy: boolean;
   /** Something else has the microphone or the composer. */
   occupied: boolean;
-  /** An approval or a question waits for a tap. */
-  blocked: boolean;
+  /** What Hermes waits for at this moment. */
+  request: () => OpenRequest;
+  /** Answer a question exactly as a tap on its card does. */
+  answer: NonNullable<TalkIO<never>["answer"]>;
   ask: TalkAsk;
   onStopTask: () => void;
 }) {
@@ -185,8 +212,10 @@ function TalkControl({
   const session = useRef<TalkSession<VoiceRecorderResult> | null>(null);
   const [state, setState] = useState(idleTalk);
   const maxDurationMs = useRef<number | null>(null);
-  const current = useRef({ client, ask });
-  current.current = { client, ask };
+  const current = useRef({ client, ask, request, answer });
+  current.current = { client, ask, request, answer };
+  const open = request();
+  const waitsFor = open === "tap" ? open : (open?.id ?? null);
 
   const close = useCallback(() => {
     session.current?.stop();
@@ -223,8 +252,8 @@ function TalkControl({
   }, [close, conversation, jobs]);
   useEffect(() => session.current?.setOnline(online), [online]);
   useEffect(() => {
-    if (blocked) session.current?.pause();
-  }, [blocked]);
+    if (waitsFor !== null) session.current?.requested();
+  }, [waitsFor]);
 
   const awake = isLive(state.phase);
   useEffect(() => {
@@ -245,16 +274,20 @@ function TalkControl({
       {
         speech: getSpeechOutput(),
         language: german ? "de" : "en",
-        record: async (signal, opened) => {
+        record: async (signal, opened, limit = Infinity) => {
           if (maxDurationMs.current === null) {
             const caps =
               await current.current.client.transcriptionCapabilities();
             if (!caps.available) throw new TalkError("noTranscription");
             maxDurationMs.current = caps.maxDurationSeconds * 1000;
           }
-          return recordUtterance(signal, maxDurationMs.current, opened);
+          return recordUtterance(
+            signal,
+            Math.min(maxDurationMs.current, limit),
+            opened,
+          );
         },
-        transcribe: async (clip, signal, uploaded) => {
+        transcribe: async (clip, signal, uploaded, spoken) => {
           const [contentBase64, { value }] = await Promise.all([
             blobToBase64(clip.blob),
             Preferences.get({ key: LANGUAGE_STORAGE_KEY }).catch(() => ({
@@ -267,7 +300,8 @@ function TalkControl({
               contentBase64,
               mimeType: clip.mimeType,
               durationMs: clip.durationMs,
-              language: value === "de" || value === "en" ? value : "auto",
+              language:
+                value === "de" || value === "en" ? value : (spoken ?? "auto"),
             },
             {
               signal,
@@ -278,6 +312,8 @@ function TalkControl({
           return transcript;
         },
         ask: (message, turn) => current.current.ask(message, turn),
+        request: () => current.current.request(),
+        answer: (id, value) => current.current.answer(id, value),
         keep: (message) => {
           if (message) jobs.set(key(), message);
           else jobs.delete(key());
@@ -290,7 +326,7 @@ function TalkControl({
     );
     session.current = talk;
     if (!dialog.current?.open) dialog.current?.showModal();
-    if (blocked) talk.startPaused();
+    if (request()) talk.startRequest();
     else if (job && !speakNew) talk.resume();
     else talk.start();
     talk.setOnline(online);
@@ -351,6 +387,23 @@ function TalkControl({
           <p role="status">{uploading ? t.slowUpload : t.slow}</p>
         ) : null}
         {phase === "paused" ? <p>{t.tap}</p> : null}
+        {phase === "question" && state.question ? (
+          <>
+            <p className="talk-step" data-open={state.open}>
+              {state.step === "listening" && !state.open
+                ? t.preparing
+                : t.step[state.step]}
+            </p>
+            <p className="talk-question">{state.question.text}</p>
+            {state.question.choices.length ? (
+              <ol>
+                {state.question.choices.map(({ id, label }) => (
+                  <li key={id}>{label}</li>
+                ))}
+              </ol>
+            ) : null}
+          </>
+        ) : null}
         {phase === "error" && problem ? (
           <p>
             {t.problem[problem]} {state.retry ? t.kept : null}
@@ -359,8 +412,12 @@ function TalkControl({
         <dl>
           <dt>{t.you}</dt>
           <dd>{state.transcript || "–"}</dd>
-          <dt>Hermes</dt>
-          <dd>{state.answer || "–"}</dd>
+          {phase === "question" ? null : (
+            <>
+              <dt>Hermes</dt>
+              <dd>{state.answer || "–"}</dd>
+            </>
+          )}
         </dl>
         {phase === "speaking" ? (
           <button
@@ -406,9 +463,9 @@ function TalkControl({
             {t.discard}
           </button>
         ) : null}
-        {phase === "paused" ? (
+        {phase === "paused" || phase === "question" ? (
           <button type="button" className="button primary" onClick={close}>
-            {t.show}
+            {phase === "paused" ? t.show : t.byTap}
           </button>
         ) : null}
         <button type="button" className="button secondary" onClick={close}>
@@ -440,6 +497,7 @@ export function ChatTalk({
   online,
   busy,
   recording,
+  onClarify,
   ...props
 }: {
   client: HermesChatClient;
@@ -451,6 +509,8 @@ export function ChatTalk({
   /** The manual recorder has the microphone. */
   recording: boolean;
   send: (text: string, accepted: () => void) => Promise<SendOutcome>;
+  /** False if the question was no longer open. */
+  onClarify: (requestId: string, answer: string) => Promise<boolean>;
   onStopTask: () => void;
 }) {
   const latest = useRef({ chat: { online, busy, items: chat.items }, send });
@@ -471,14 +531,9 @@ export function ChatTalk({
       online={online}
       busy={busy}
       occupied={recording}
-      // A question that is still open after its turn no longer waits.
-      blocked={
-        busy &&
-        chat.items.some(
-          (item) =>
-            (item.kind === "approval" || item.kind === "clarify") &&
-            !item.resolved,
-        )
+      request={() => chatRequest(latest.current.chat)}
+      answer={(id, { choices, text }) =>
+        onClarify(id, choices?.[0] ?? text ?? "")
       }
     />
   );
@@ -498,11 +553,8 @@ export function ChannelTalk({
   occupied: boolean;
 }) {
   const ask = useMemo(() => askChannel(engine, channel), [engine, channel]);
-  const state = useSyncExternalStore(
-    engine.subscribe,
-    engine.snapshot,
-    engine.snapshot,
-  );
+  // Renders with every change of the requests.
+  useSyncExternalStore(engine.subscribe, engine.snapshot, engine.snapshot);
   let jobs = channelJobs.get(engine);
   if (!jobs) channelJobs.set(engine, (jobs = new Map()));
   return (
@@ -511,7 +563,11 @@ export function ChannelTalk({
       conversation={channel}
       jobs={jobs}
       ask={ask}
-      blocked={state.viewed === channel && hasOpenRequest(state, channel)}
+      request={() => {
+        const state = engine.snapshot();
+        return state.viewed === channel ? channelRequest(state, channel) : null;
+      }}
+      answer={(id, answer) => engine.answer(id, answer)}
       onStopTask={() =>
         void engine.enqueueInOrder(channel, ["/stop"]).catch(() => {})
       }
