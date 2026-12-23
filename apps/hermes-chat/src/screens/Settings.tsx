@@ -9,6 +9,7 @@ import {
 import { useConnectionState, useNav } from "../lib/store";
 import { RelayEditor } from "../components/RelayEditor";
 import { VoiceSettings } from "../components/SpeechControls";
+import { WakeSettingsSection } from "../components/Wake";
 import { TopBar } from "../components/ui";
 import { useChannel } from "../lib/channel-context";
 import { channelNative } from "../lib/channel-native";
@@ -165,6 +166,7 @@ export function SettingsScreen() {
           </section>
         ) : null}
         <VoiceSettings />
+        <WakeSettingsSection />
         <section className="settings-section">
           <div className="settings-section-heading settings-heading-row">
             <div>

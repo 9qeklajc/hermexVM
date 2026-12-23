@@ -68,6 +68,8 @@
          even after the user granted the microphone. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- The sign that the name was heard. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Android 13+ runtime permission for @capacitor/local-notifications -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Camera photo capture from the attach menu: the capture="environment"

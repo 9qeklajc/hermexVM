@@ -19,7 +19,24 @@ vi.mock("../lib/speech", () => ({
   getSpeechOutput: () => speech,
   speakableText: (text: string) => text,
 }));
-vi.mock("../lib/talk-record", () => ({ recordUtterance: vi.fn() }));
+vi.mock("../lib/talk-record", async (original) => ({
+  ...(await original<object>()),
+  recordUtterance: vi.fn(),
+}));
+const wake = vi.hoisted(() => ({
+  listeners: {} as Record<string, (event?: unknown) => void>,
+  native: {
+    start: vi.fn(),
+    stop: vi.fn(),
+    take: vi.fn(),
+    addListener: vi.fn(),
+  },
+}));
+vi.mock("../lib/wake", async (original) => ({
+  ...(await original<object>()),
+  hasWakeWord: () => true,
+  wakeNative: wake.native,
+}));
 vi.mock("@capacitor/app", () => ({
   App: {
     addListener: async (_name: string, listener: typeof app.change) => {
@@ -80,6 +97,10 @@ const phase = () => node.querySelector("h2")!.dataset["phase"];
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.clearAllMocks();
+  // Also drops a transcript that the test before did not use.
+  client.transcribeAudio
+    .mockReset()
+    .mockImplementation(async () => ({ transcript: "what is new" }));
   // jsdom has no dialogs.
   HTMLDialogElement.prototype.showModal = function () {
     this.open = true;
@@ -271,3 +292,134 @@ it("shows the upload and offers the same recording again", async () => {
   expect(recordUtterance).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledTimes(1);
 });
+
+/** After the name: a question, and the end of it. */
+const askByName = async (transcript: string) => {
+  client.transcribeAudio.mockResolvedValueOnce({ transcript });
+  await act(async () => wake.listeners["heard"]!({ floor: 0.002 }));
+  await act(async () => {
+    for (const level of [...Array(20).fill(0.2), ...Array(40).fill(0.001)])
+      wake.listeners["level"]!({ levels: [level] });
+  });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+};
+const withName = async (props: Parameters<typeof render>[0] = {}) => {
+  Blob.prototype.arrayBuffer ??= async () => new ArrayBuffer(1); // Not in jsdom.
+  localStorage.setItem("wake-settings", JSON.stringify({ enabled: true }));
+  wake.native.start.mockResolvedValue(undefined);
+  wake.native.stop.mockResolvedValue(undefined);
+  wake.native.take.mockImplementation(async () => ({
+    ...{ contentBase64: "aGk=", mimeType: "audio/aac", durationMs: 900 },
+  }));
+  wake.native.addListener.mockImplementation(
+    async (event: string, listener: () => void) => {
+      wake.listeners[event] = listener;
+      return { remove: async () => {} };
+    },
+  );
+  await act(async () => root.unmount());
+  root = createRoot(node);
+  await render(props);
+};
+const notice = () => node.querySelector<HTMLElement>(".wake-notice");
+afterEach(() => localStorage.clear());
+
+it("does not listen for the name unless it is turned on", () => {
+  expect(notice()).toBeNull();
+  expect(wake.native.start).not.toHaveBeenCalled();
+});
+
+it("answers one question after the name and then waits for it again", async () => {
+  await withName();
+  expect(notice()!.textContent).toBe("Say “Matilde”");
+  send.mockImplementationOnce(((_text: string, accepted: () => void) => {
+    accepted();
+    return Promise.resolve({ kind: "answer", text: "Sunny." });
+  }) as never);
+  let spoken!: (result: string) => void;
+  speech.speak.mockImplementation(
+    () => new Promise((resolve) => (spoken = resolve)),
+  );
+  await askByName("Matilde, how is the weather?");
+  expect(send.mock.calls[0]![0]).toMatch(/^🎙️ how is the weather\?$/u);
+  expect(phase()).toBe("speaking");
+  // While Hermes speaks nobody listens for the name.
+  expect(notice()).toBeNull();
+  expect(wake.native.start).toHaveBeenCalledTimes(1);
+  await act(async () => spoken("done"));
+  expect(node.querySelector("dialog")!.open).toBe(false);
+  expect(notice()!.dataset["status"]).toBe("listening");
+  expect(recordUtterance).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("sends nothing and closes when only the name was said", async () => {
+  await withName();
+  await askByName("Matilde.");
+  expect(node.querySelector("dialog")!.open).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  expect(notice()!.dataset["status"]).toBe("listening");
+});
+
+it("never answers an open approval by name", async () => {
+  const asking = applyEvent(emptyChat(), {
+    type: "approval.request",
+    command: "rm -r build",
+  } as never);
+  await withName({ busy: true, chat: asking });
+  await askByName("Matilde, yes.");
+  expect(phase()).toBe("paused");
+  expect(send).not.toHaveBeenCalled();
+  expect(client.transcribeAudio).not.toHaveBeenCalled();
+});
+
+it("records a new answer when Hermes asks back after the name", async () => {
+  await withName();
+  await askByName("Matilde, book a trip.");
+  expect(phase()).toBe("waiting");
+  speech.speak.mockImplementation(async () => "done");
+  const asking = applyEvent(emptyChat(), {
+    ...{ type: "clarify.request", requestId: "srq/q0" },
+    ...{ question: "Which city do you like?", choices: ["Berlin", "Rome"] },
+  } as never);
+  await render({ busy: true }, asking);
+  expect(phase()).toBe("question");
+  expect(recordUtterance).toHaveBeenCalledTimes(1);
+  client.transcribeAudio.mockResolvedValueOnce({ transcript: "Rome." });
+  await speak();
+  expect(clarify.mock.calls).toEqual([["srq/q0", "Rome"]]);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("reads an open question first when the name is said", async () => {
+  const asking = applyEvent(emptyChat(), {
+    ...{ type: "clarify.request", requestId: "srq/q0" },
+    ...{ question: "Which city do you like?", choices: ["Berlin", "Rome"] },
+  } as never);
+  await withName({ busy: true, chat: asking });
+  await askByName("Matilde, Rome.");
+  expect(phase()).toBe("question");
+  expect(client.transcribeAudio).not.toHaveBeenCalled();
+  expect(clarify).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("holds a question asked by name while Hermes works", async () => {
+  await withName({ busy: true });
+  await askByName("Matilde, how far are you?");
+  expect(phase()).toBe("holding");
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each<[string, () => Promise<void>]>([
+  ["the app is left", () => act(async () => app.change({ isActive: false }))],
+  ["the manual recorder runs", () => withoutName({ recording: true })],
+  ["Talk is opened by hand", () => click("Talk hands-free")],
+  ["the connection is lost", () => withoutName({ online: false })],
+])("stops listening for the name when %s", async (_name, change) => {
+  await withName();
+  await change();
+  expect(notice()).toBeNull();
+  expect(wake.native.stop).toHaveBeenCalled();
+});
+const withoutName = (props: Parameters<typeof render>[0]) => render(props);

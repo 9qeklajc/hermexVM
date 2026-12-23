@@ -1,3 +1,4 @@
+import { claimMicrophone } from "./microphone";
 import { getSpeechOutput } from "./speech";
 
 /**
@@ -124,11 +125,19 @@ export async function startVoiceRecording(
     );
   }
 
-  // The microphone must not hear a reply that is being read aloud.
-  await getSpeechOutput().stop();
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const release = await claimMicrophone();
+  let stream: MediaStream;
+  try {
+    // The microphone must not hear a reply that is being read aloud.
+    await getSpeechOutput().stop();
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (cause) {
+    release();
+    throw cause;
+  }
   const stopTracks = () => {
     for (const track of stream.getTracks()) track.stop();
+    release();
   };
 
   // Anything that throws from here through a successful `recorder.start()`

@@ -15,6 +15,7 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(ChannelPlugin.class);
         registerPlugin(SpeechPlugin.class);
+        if (BuildConfig.WAKE_WORD) registerPlugin(WakePlugin.class);
         super.onCreate(savedInstanceState);
 
         // hermexVM manages its own safe-area padding in CSS, but Android 15

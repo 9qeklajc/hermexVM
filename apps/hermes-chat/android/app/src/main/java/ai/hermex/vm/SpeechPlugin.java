@@ -49,6 +49,11 @@ public class SpeechPlugin extends Plugin {
     /** A reply goes on: more parts may follow until stop, pause or a loss of focus. */
     private boolean open;
     private boolean focused;
+    /** From the first part of a reply to its end, with the pauses in between. */
+    private static volatile boolean speaking;
+
+    /** Whoever listens for the name would hear Hermes. */
+    static boolean isSpeaking() { return speaking; }
 
     // Calls, alarms and other players stop the speech; a short notification
     // sound only asks to be louder than us and does not.
@@ -169,6 +174,7 @@ public class SpeechPlugin extends Plugin {
         ui.removeCallbacks(gap);
         if (focused) audio.abandonAudioFocus(focus);
         focused = false;
+        speaking = false;
     }
 
     private void close() {
@@ -204,6 +210,8 @@ public class SpeechPlugin extends Plugin {
             AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
         if (!focused) { finish("stopped"); return false; }
         open = true;
+        speaking = true;
+        if (BuildConfig.WAKE_WORD) WakePlugin.hush();
         return true;
     }
 
