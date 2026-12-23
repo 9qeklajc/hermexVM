@@ -1349,7 +1349,7 @@ export type HermesChannel = {
   purpose: string;
   createdAt: number;
   createdBy: "user" | "agent";
-  /** Set while the channel is archived: history stays, new messages fail. */
+  /** Set while the channel is archived: the app cannot write; an agent's message restores it. */
   archivedAt?: number;
 };
 
