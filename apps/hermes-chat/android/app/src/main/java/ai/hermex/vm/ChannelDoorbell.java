@@ -11,7 +11,7 @@ final class ChannelDoorbell {
     static final String MAIN_CHANNEL = "phone";
     private static final String SUBSCRIPTION = "hermex-channel";
     /** After a time offline, the latest doorbell of this many channels, or fewer if some rang repeatedly. */
-    private static final int STORED_DOORBELLS = 20;
+    static final int STORED_DOORBELLS = 20;
     final String storeId;
     final long seq;
     final String channel;
