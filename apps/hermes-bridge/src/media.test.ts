@@ -184,6 +184,31 @@ describe("probeEndpointModels", () => {
     expect(result?.capabilities["google/veo-3"]?.videoGeneration).toBe(true);
     expect(result?.capabilities["gpt-image-1"]?.imageGeneration).toBe(true);
   });
+
+  it("gives up on an endpoint that stalls after its headers", async () => {
+    vi.useFakeTimers();
+    try {
+      const stalled = async (_url: unknown, init?: RequestInit) =>
+        new Response(
+          new ReadableStream({
+            start: (body) =>
+              init?.signal?.addEventListener("abort", () =>
+                body.error(new Error("aborted")),
+              ),
+          }),
+        );
+      const settled = vi.fn();
+      void probeEndpointModels(
+        "http://localhost:8008/v1",
+        undefined,
+        stalled as typeof fetch,
+      ).then(settled);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).toHaveBeenCalledWith(null);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("generateRoutstrImage", () => {

@@ -299,9 +299,9 @@ async function fetchJson(
   apiKey?: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<unknown | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
     const headers: Record<string, string> = { Accept: "application/json" };
     if (apiKey && apiKey !== "not-needed") {
       headers.Authorization = `Bearer ${apiKey}`;
@@ -310,11 +310,12 @@ async function fetchJson(
       signal: controller.signal,
       headers,
     });
-    clearTimeout(timer);
     if (!resp.ok) return null;
     return (await resp.json()) as unknown;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer); // The limit covers the body as well.
   }
 }
 
