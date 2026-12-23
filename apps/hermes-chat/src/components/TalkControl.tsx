@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { App } from "@capacitor/app";
 import { Preferences } from "@capacitor/preferences";
 import type { HermesChatClient } from "@contexcgi/client";
@@ -12,10 +19,16 @@ import {
   TalkError,
   TalkSession,
   type TalkAsk,
+  type TalkJob,
   type TalkPhase,
   type TalkProblem,
 } from "../lib/talk";
-import { askChannel, askChat, type SendOutcome } from "../lib/talk-ask";
+import {
+  askChannel,
+  askChat,
+  requestOpen,
+  type SendOutcome,
+} from "../lib/talk-ask";
 import { recordUtterance } from "../lib/talk-record";
 import { blobToBase64, type VoiceRecorderResult } from "../lib/voice";
 import { LANGUAGE_STORAGE_KEY } from "./VoiceRecorder";
@@ -23,11 +36,21 @@ import "./talk.css";
 
 const en = {
   open: "Talk hands-free",
-  busy: "Talk is available when Hermes is not working",
+  unavailable: "Talk is not available right now",
   close: "Stop Talk",
   you: "You",
   interrupt: "Interrupt and speak",
   again: "Speak again",
+  more: "Say something else",
+  resend: "Send again",
+  resume: "Go on",
+  discard: "Do not send",
+  working: "Hermes is working. What you say now is sent when it is done.",
+  held: "Not sent yet: Hermes finishes its task first. If you close Talk, the message waits here until you open Talk again.",
+  uploading: (percent: number) => `Sending the recording… ${percent}%`,
+  slowUpload: "The connection is slow. Your recording is still being sent.",
+  slow: "This takes longer than usual.",
+  kept: "Your recording is kept.",
   show: "Show the request",
   stopTask: "Stop the agent's task",
   preparing: "One moment…",
@@ -37,6 +60,7 @@ const en = {
     listening: "Listening…",
     transcribing: "Recognising…",
     sending: "Sending…",
+    holding: "Your message waits",
     waiting: "Hermes is working…",
     speaking: "Hermes is speaking",
     paused: "A tap is needed",
@@ -49,7 +73,11 @@ const en = {
     microphone: "The microphone is not available. Check the permission.",
     silence: "I heard no speech. Nothing was sent.",
     transcription: "The speech could not be recognised. Nothing was sent.",
-    busy: "Hermes is still working on something. Nothing was sent.",
+    noQuestion: "I heard no question. Nothing was sent.",
+    outbox:
+      "An earlier message is not sent yet. Send or discard it in the conversation first.",
+    ambiguous:
+      "Another message was sent meanwhile, so I cannot tell which answer is yours. Look in the conversation.",
     unknownState:
       "The state of this channel is unknown. Send the first message by typing.",
     offline: "The connection was lost.",
@@ -64,11 +92,21 @@ const en = {
 };
 const de: typeof en = {
   open: "Freihändig sprechen",
-  busy: "Sprechen geht, wenn Hermes gerade nicht arbeitet",
+  unavailable: "Sprechen geht gerade nicht",
   close: "Gespräch beenden",
   you: "Du",
   interrupt: "Unterbrechen und sprechen",
   again: "Noch einmal sprechen",
+  more: "Noch etwas sagen",
+  resend: "Erneut senden",
+  resume: "Weitermachen",
+  discard: "Nicht senden",
+  working: "Hermes arbeitet gerade. Was du jetzt sagst, wird danach gesendet.",
+  held: "Noch nicht gesendet: Hermes beendet erst seine Aufgabe. Schließt du das Gespräch, wartet die Nachricht hier, bis du es wieder öffnest.",
+  uploading: (percent) => `Aufnahme wird gesendet… ${percent} %`,
+  slowUpload: "Die Verbindung ist langsam. Deine Aufnahme wird noch gesendet.",
+  slow: "Das dauert länger als sonst.",
+  kept: "Deine Aufnahme ist noch da.",
   show: "Anfrage zeigen",
   stopTask: "Aufgabe des Agenten abbrechen",
   preparing: "Einen Moment…",
@@ -78,6 +116,7 @@ const de: typeof en = {
     listening: "Ich höre zu…",
     transcribing: "Ich erkenne den Text…",
     sending: "Wird gesendet…",
+    holding: "Deine Nachricht wartet",
     waiting: "Hermes arbeitet…",
     speaking: "Hermes spricht",
     paused: "Bitte antippen",
@@ -91,7 +130,11 @@ const de: typeof en = {
       "Das Mikrofon ist nicht verfügbar. Prüfe die Berechtigung der App.",
     silence: "Ich habe nichts gehört. Es wurde nichts gesendet.",
     transcription: "Die Sprache wurde nicht erkannt. Es wurde nichts gesendet.",
-    busy: "Hermes arbeitet noch an etwas. Es wurde nichts gesendet.",
+    noQuestion: "Ich habe keine Frage gehört. Es wurde nichts gesendet.",
+    outbox:
+      "Eine frühere Nachricht ist noch nicht gesendet. Sende oder verwirf sie zuerst im Verlauf.",
+    ambiguous:
+      "Inzwischen kam eine andere Nachricht dazu. Ich weiß nicht, welche Antwort zu deiner Frage gehört. Sieh im Verlauf nach.",
     unknownState:
       "Der Zustand dieses Kanals ist unbekannt. Schreibe die erste Nachricht.",
     offline: "Die Verbindung ist abgebrochen.",
@@ -105,11 +148,19 @@ const de: typeof en = {
   },
 };
 
+/** Messages without an answer yet, by conversation; they outlive the panel. */
+type Jobs = Map<string, TalkJob>;
+export const chatJobs: Jobs = new Map();
+const channelJobs = new WeakMap<ChannelSync, Jobs>();
+const NEW_CHAT = "new";
+
 function TalkControl({
   client,
   conversation,
+  jobs,
   online,
   busy,
+  occupied,
   blocked,
   ask,
   onStopTask,
@@ -117,8 +168,12 @@ function TalkControl({
   client: HermesChatClient;
   /** null until a new conversation has its id. */
   conversation: string | null;
+  jobs: Jobs;
   online: boolean;
+  /** Hermes works; a message waits until it is done. */
   busy: boolean;
+  /** Something else has the microphone or the composer. */
+  occupied: boolean;
   /** An approval or a question waits for a tap. */
   blocked: boolean;
   ask: TalkAsk;
@@ -160,8 +215,12 @@ function TalkControl({
   const opened = useRef(conversation);
   useEffect(() => {
     if (opened.current !== null && opened.current !== conversation) close();
+    const job = jobs.get(NEW_CHAT);
+    if (opened.current === null && conversation !== null && job)
+      jobs.set(conversation, job);
+    jobs.delete(NEW_CHAT);
     opened.current = conversation;
-  }, [close, conversation]);
+  }, [close, conversation, jobs]);
   useEffect(() => session.current?.setOnline(online), [online]);
   useEffect(() => {
     if (blocked) session.current?.pause();
@@ -176,9 +235,12 @@ function TalkControl({
     return () => keep(false);
   }, [awake]);
 
-  async function start() {
+  /** Go on with an earlier message, or listen. */
+  function start(speakNew = false) {
     if (document.hidden) return;
     session.current?.stop();
+    const key = () => opened.current ?? NEW_CHAT;
+    const job = jobs.get(key()) ?? null;
     const talk = new TalkSession<VoiceRecorderResult>(
       {
         speech: getSpeechOutput(),
@@ -192,7 +254,7 @@ function TalkControl({
           }
           return recordUtterance(signal, maxDurationMs.current, opened);
         },
-        transcribe: async (clip, signal) => {
+        transcribe: async (clip, signal, uploaded) => {
           const [contentBase64, { value }] = await Promise.all([
             blobToBase64(clip.blob),
             Preferences.get({ key: LANGUAGE_STORAGE_KEY }).catch(() => ({
@@ -207,34 +269,55 @@ function TalkControl({
               durationMs: clip.durationMs,
               language: value === "de" || value === "en" ? value : "auto",
             },
-            { signal },
+            {
+              signal,
+              onProgress: ({ phase, percent }) =>
+                uploaded(phase === "uploading" ? Math.floor(percent) : 100),
+            },
           );
           return transcript;
         },
-        ask: (text, turn) => current.current.ask(text, turn),
+        ask: (message, turn) => current.current.ask(message, turn),
+        keep: (message) => {
+          if (message) jobs.set(key(), message);
+          else jobs.delete(key());
+        },
       },
       (next) => {
         if (session.current === talk) setState(next);
       },
+      job,
     );
     session.current = talk;
     if (!dialog.current?.open) dialog.current?.showModal();
-    talk.start();
+    if (blocked) talk.startPaused();
+    else if (job && !speakNew) talk.resume();
+    else talk.start();
     talk.setOnline(online);
+  }
+
+  function discard() {
+    close();
+    jobs.delete(conversation ?? NEW_CHAT);
   }
 
   const { phase, problem } = state;
   const preparing = phase === "listening" && !state.open;
-  const unavailable = busy || blocked || !online;
+  const unavailable = occupied || !online;
+  const uploading =
+    phase === "transcribing" && state.percent !== null && state.percent < 100;
+  const waiting = jobs.get(conversation ?? NEW_CHAT);
+  const resumable = Boolean(waiting);
+  const unsent = waiting?.sent === false;
   return (
     <>
       <button
         type="button"
         className="talk-launch"
         aria-label={t.open}
-        title={unavailable ? t.busy : t.open}
+        title={unavailable ? t.unavailable : t.open}
         disabled={unavailable}
-        onClick={() => void start()}
+        onClick={() => start()}
       >
         <svg
           width="22"
@@ -256,10 +339,23 @@ function TalkControl({
         onCancel={close}
       >
         <h2 role="status" data-phase={phase}>
-          {preparing ? t.preparing : t.phase[phase]}
+          {preparing
+            ? t.preparing
+            : uploading
+              ? t.uploading(state.percent!)
+              : t.phase[phase]}
         </h2>
+        {phase === "listening" && busy ? <p>{t.working}</p> : null}
+        {phase === "holding" ? <p>{t.held}</p> : null}
+        {phase === "transcribing" && state.slow ? (
+          <p role="status">{uploading ? t.slowUpload : t.slow}</p>
+        ) : null}
         {phase === "paused" ? <p>{t.tap}</p> : null}
-        {phase === "error" && problem ? <p>{t.problem[problem]}</p> : null}
+        {phase === "error" && problem ? (
+          <p>
+            {t.problem[problem]} {state.retry ? t.kept : null}
+          </p>
+        ) : null}
         <dl>
           <dt>{t.you}</dt>
           <dd>{state.transcript || "–"}</dd>
@@ -275,14 +371,39 @@ function TalkControl({
             {t.interrupt}
           </button>
         ) : null}
-        {phase === "error" ? (
+        {phase === "error" && state.retry ? (
+          <button
+            type="button"
+            className="button primary"
+            disabled={!online}
+            onClick={() => session.current?.retry()}
+          >
+            {t.resend}
+          </button>
+        ) : null}
+        {phase === "error" && !state.retry && resumable ? (
           <button
             type="button"
             className="button primary"
             disabled={unavailable}
-            onClick={() => void start()}
+            onClick={() => start()}
           >
-            {t.again}
+            {t.resume}
+          </button>
+        ) : null}
+        {phase === "error" || phase === "holding" || phase === "waiting" ? (
+          <button
+            type="button"
+            className={`button ${phase === "error" && !state.retry && !resumable ? "primary" : "secondary"}`}
+            disabled={unavailable}
+            onClick={() => start(true)}
+          >
+            {phase === "error" ? t.again : t.more}
+          </button>
+        ) : null}
+        {unsent && (phase === "holding" || phase === "error") ? (
+          <button type="button" className="button danger" onClick={discard}>
+            {t.discard}
           </button>
         ) : null}
         {phase === "paused" ? (
@@ -345,9 +466,11 @@ export function ChatTalk({
   return (
     <TalkControl
       {...props}
+      jobs={chatJobs}
       ask={ask}
       online={online}
-      busy={busy || recording}
+      busy={busy}
+      occupied={recording}
       // A question that is still open after its turn no longer waits.
       blocked={
         busy &&
@@ -372,14 +495,23 @@ export function ChannelTalk({
   channel: string;
   online: boolean;
   busy: boolean;
+  occupied: boolean;
 }) {
   const ask = useMemo(() => askChannel(engine, channel), [engine, channel]);
+  const { viewed, messages } = useSyncExternalStore(
+    engine.subscribe,
+    engine.snapshot,
+    engine.snapshot,
+  );
+  let jobs = channelJobs.get(engine);
+  if (!jobs) channelJobs.set(engine, (jobs = new Map()));
   return (
     <TalkControl
       {...props}
       conversation={channel}
+      jobs={jobs}
       ask={ask}
-      blocked={false}
+      blocked={viewed === channel && requestOpen(messages)}
       onStopTask={() =>
         void engine.enqueueInOrder(channel, ["/stop"]).catch(() => {})
       }

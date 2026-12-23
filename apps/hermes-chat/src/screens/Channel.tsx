@@ -827,13 +827,8 @@ export function ChannelScreen({ id }: { id: string }) {
               engine={engine}
               channel={id}
               online={online}
-              busy={
-                !agent ||
-                agent.busy ||
-                replies.length > 0 ||
-                recording ||
-                saving
-              }
+              busy={Boolean(agent?.busy)}
+              occupied={!agent || recording || saving}
             />
           ) : null}
           <button

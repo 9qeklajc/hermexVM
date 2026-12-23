@@ -5,6 +5,8 @@ export type TalkPhase =
   | "listening"
   | "transcribing"
   | "sending"
+  /** Recognised, but not sent before Hermes has finished its running task. */
+  | "holding"
   | "waiting"
   | "speaking"
   | "paused"
@@ -17,7 +19,9 @@ export type TalkProblem =
   | "microphone"
   | "silence"
   | "transcription"
-  | "busy"
+  | "outbox"
+  | "ambiguous"
+  | "noQuestion"
   | "unknownState"
   | "offline"
   | "unconfirmed"
@@ -35,17 +39,29 @@ export type TalkState = {
   transcript: string;
   answer: string;
   problem: TalkProblem | null;
+  /** How much of the recording is uploaded; null while that is unknown. */
+  percent: number | null;
+  /** Recognising takes longer than usual. */
+  slow: boolean;
+  /** The recording is kept, so it can be sent to be recognised again. */
+  retry: boolean;
 };
 
 export type TalkEvent =
-  | { type: "start" }
+  /** Listen, or go on at a later phase of an earlier turn. */
+  | { type: "start"; phase?: "sending" | "paused"; transcript?: string }
+  /** Recognise the kept recording again. */
+  | { type: "retry" }
   | { type: "stop" }
   /** Hermes asks for something that only a tap may answer. */
   | { type: "pause" }
   | { type: "fail"; turn: number; problem: TalkProblem }
   | { type: "opened"; turn: number }
   | { type: "speechEnded"; turn: number }
+  | { type: "uploaded"; turn: number; percent: number }
+  | { type: "slow"; turn: number }
   | { type: "transcribed"; turn: number; text: string }
+  | { type: "held"; turn: number }
   | { type: "accepted"; turn: number }
   | { type: "answered"; turn: number; text: string }
   | { type: "spoken"; turn: number }
@@ -58,6 +74,9 @@ export const idleTalk: TalkState = {
   transcript: "",
   answer: "",
   problem: null,
+  percent: null,
+  slow: false,
+  retry: false,
 };
 
 export const isLive = (phase: TalkPhase) =>
@@ -72,7 +91,16 @@ export function reduceTalk(state: TalkState, event: TalkEvent): TalkState {
   if (event.type === "start")
     return isLive(phase)
       ? state
-      : { ...idleTalk, phase: "listening", turn: state.turn + 1 };
+      : {
+          ...idleTalk,
+          phase: event.phase ?? "listening",
+          transcript: event.transcript ?? "",
+          turn: state.turn + 1,
+        };
+  if (event.type === "retry")
+    return phase === "error" && state.retry
+      ? { ...idleTalk, phase: "transcribing", turn: state.turn + 1 }
+      : state;
   if (event.type === "stop")
     return phase === "idle" ? state : { ...state, phase: "idle", open: false };
   if (!isLive(phase)) return state;
@@ -84,6 +112,7 @@ export function reduceTalk(state: TalkState, event: TalkEvent): TalkState {
     phase: "error",
     open: false,
     problem,
+    retry: phase === "transcribing" && !/^(silence|noQuestion)$/.test(problem),
   });
   switch (event.type) {
     case "fail":
@@ -96,22 +125,37 @@ export function reduceTalk(state: TalkState, event: TalkEvent): TalkState {
       return phase === "listening"
         ? { ...state, phase: "transcribing", open: false }
         : state;
+    case "uploaded":
+      return phase === "transcribing" && state.percent !== event.percent
+        ? { ...state, percent: event.percent }
+        : state;
+    case "slow":
+      return phase === "transcribing" ? { ...state, slow: true } : state;
     case "transcribed":
       if (phase !== "transcribing") return state;
       return event.text
         ? { ...state, phase: "sending", transcript: event.text, answer: "" }
         : fail("silence");
+    case "held":
+      return phase === "sending" ? { ...state, phase: "holding" } : state;
     case "accepted":
-      return phase === "sending" ? { ...state, phase: "waiting" } : state;
+      return phase === "sending" || phase === "holding"
+        ? { ...state, phase: "waiting" }
+        : state;
     case "answered":
-      if (phase !== "sending" && phase !== "waiting") return state;
+      if (phase !== "sending" && phase !== "holding" && phase !== "waiting")
+        return state;
       return event.text.trim()
         ? { ...state, phase: "speaking", answer: event.text }
         : fail("failed");
     case "spoken":
     case "interrupted":
       return phase === "speaking"
-        ? { ...state, phase: "listening", turn: state.turn + 1 }
+        ? {
+            ...state,
+            ...{ phase: "listening", turn: state.turn + 1 },
+            ...{ percent: null, slow: false },
+          }
         : state;
   }
 }
@@ -158,21 +202,26 @@ export function talkLanguage(
 const SPOKEN = {
   de: {
     working: "Ich arbeite daran.",
+    held: "Hermes arbeitet noch. Ich sende es, sobald er fertig ist.",
     tap: "Dafür brauche ich deine Eingabe auf dem Bildschirm.",
   },
   en: {
     working: "I'm working on it.",
+    held: "Hermes is still working. I'll send it when that is done.",
     tap: "I need you to answer this on the screen.",
   },
 };
 
 export const WORKING_NOTE_MS = 10_000;
+/** Recognising a short recording normally takes a few seconds. */
+export const SLOW_MS = 15_000;
 /** A shorter connection loss does not end Talk. */
 export const OFFLINE_GRACE_MS = 20_000;
 const LIMIT_MS: Partial<Record<TalkPhase, number>> = {
   listening: 120_000, // includes the permission question
-  transcribing: 90_000,
+  transcribing: 90_000, // without any progress
   sending: 60_000,
+  holding: 20 * 60_000,
   waiting: 20 * 60_000,
 };
 
@@ -192,20 +241,53 @@ export function talkDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * A spoken message until its answer is there. It outlives the panel, so that
+ * Talk can be closed and opened again without losing or repeating it.
+ */
+export type TalkJob = {
+  transcript: string;
+  /** Set for good just before the message leaves; it is never sent again. */
+  sent: boolean;
+  /** What `TalkAsk` needs to find the answer later. */
+  delivery?: unknown;
+};
+
 export type TalkTurn = {
   /** Aborts when the turn ends for any reason. */
   signal: AbortSignal;
+  /** Hermes still works on something else, so nothing has been sent yet. */
+  held: () => void;
   /** Hermes has the message. */
   accepted: () => void;
 };
 
-/** Send one message once and give the final answer to it, or a TalkError. */
-export type TalkAsk = (text: string, turn: TalkTurn) => Promise<string>;
+/**
+ * Send the message unless it is sent already, and give the final answer to it,
+ * or a TalkError.
+ */
+export type TalkAsk = (job: TalkJob, turn: TalkTurn) => Promise<string>;
+
+/** Failures after which the same message can still be sent or answered. */
+const RESUMABLE: readonly TalkProblem[] = [
+  "timeout",
+  "offline",
+  "outbox",
+  "unknownState",
+];
 
 export type TalkIO<Clip> = {
   /** Resolves at the end of speech with the microphone released. */
   record: (signal: AbortSignal, opened: () => void) => Promise<Clip>;
-  transcribe: (clip: Clip, signal: AbortSignal) => Promise<string>;
+  transcribe: (
+    clip: Clip,
+    signal: AbortSignal,
+    uploaded: (percent: number) => void,
+  ) => Promise<string>;
+  /** Keep the message for when Talk opens again; null when it is done. */
+  keep?: (job: TalkJob | null) => void;
+  /** Stop after the answer instead of listening again. */
+  once?: boolean;
   ask: TalkAsk;
   speech: SpeechOutput;
   language: TalkLanguage;
@@ -218,14 +300,31 @@ export class TalkSession<Clip> {
   private limit?: ReturnType<typeof setTimeout>;
   private working?: ReturnType<typeof setTimeout>;
   private offline?: ReturnType<typeof setTimeout>;
+  private slow?: ReturnType<typeof setTimeout>;
   private note: Promise<unknown> = Promise.resolve();
+  private clip?: Clip;
+  private resuming = false;
 
   constructor(
     private readonly io: TalkIO<Clip>,
     private readonly changed: (state: TalkState) => void,
+    private job: TalkJob | null = null,
   ) {}
 
+  /** Listen. An unsent earlier message goes out together with the new one. */
   start = () => this.dispatch({ type: "start" });
+  /** Go on with the earlier message. */
+  resume = () => {
+    if (!this.job || isLive(this.state.phase)) return;
+    this.resuming = true;
+    const { transcript } = this.job;
+    this.dispatch({ type: "start", phase: "sending", transcript });
+    this.resuming = false;
+  };
+  /** Only say that a tap is needed. */
+  startPaused = () => this.dispatch({ type: "start", phase: "paused" });
+  /** Recognise the last recording again; nothing of it was sent. */
+  retry = () => this.dispatch({ type: "retry" });
   stop = () => this.dispatch({ type: "stop" });
   pause = () => this.dispatch({ type: "pause" });
   interrupt = () =>
@@ -239,7 +338,21 @@ export class TalkSession<Clip> {
       this.offline = setTimeout(() => this.fail("offline"), OFFLINE_GRACE_MS);
   }
 
-  private dispatch(event: TalkEvent, clip?: Clip) {
+  private setJob(job: TalkJob | null) {
+    this.job = job;
+    this.io.keep?.(job);
+  }
+
+  private limitPhase(ms: number) {
+    const { turn } = this.state;
+    clearTimeout(this.limit);
+    this.limit = setTimeout(
+      () => this.dispatch({ type: "fail", turn, problem: "timeout" }),
+      ms,
+    );
+  }
+
+  private dispatch(event: TalkEvent) {
     const before = this.state;
     const next = reduceTalk(before, event);
     if (next === before) return;
@@ -248,15 +361,24 @@ export class TalkSession<Clip> {
       return this.changed(next);
     clearTimeout(this.limit);
     clearTimeout(this.working);
+    clearTimeout(this.slow);
+    if (next.phase === "speaking") this.setJob(null);
+    else if (next.problem && !RESUMABLE.includes(next.problem) && this.job)
+      this.dropAfter(before.phase);
     if (!isLive(next.phase) || next.turn !== before.turn) {
       this.turn.abort();
       this.turn = new AbortController();
     }
     this.changed(next);
-    this.enter(next, clip);
+    this.enter(next);
   }
 
-  private enter(state: TalkState, clip?: Clip) {
+  /** A failure while recording does not concern an earlier message. */
+  private dropAfter(phase: TalkPhase) {
+    if (phase !== "listening" && phase !== "transcribing") this.setJob(null);
+  }
+
+  private enter(state: TalkState) {
     const { phase, turn } = state;
     const { speech } = this.io;
     const { signal } = this.turn;
@@ -265,11 +387,7 @@ export class TalkSession<Clip> {
       phase === "speaking"
         ? 60_000 + state.answer.length * 150
         : LIMIT_MS[phase];
-    if (limit)
-      this.limit = setTimeout(
-        () => this.dispatch({ type: "fail", turn, problem: "timeout" }),
-        limit,
-      );
+    if (limit) this.limitPhase(limit);
     const run = (problem: TalkProblem, work: () => Promise<void>) =>
       void work().catch((cause: unknown) => {
         if (signal.aborted) return;
@@ -289,26 +407,53 @@ export class TalkSession<Clip> {
           const recorded = await this.io.record(signal, () =>
             this.dispatch({ type: "opened", turn }),
           );
-          this.dispatch({ type: "speechEnded", turn }, recorded);
+          if (signal.aborted) return;
+          this.clip = recorded;
+          this.dispatch({ type: "speechEnded", turn });
         });
       case "transcribing":
+        this.slow = setTimeout(
+          () => this.dispatch({ type: "slow", turn }),
+          SLOW_MS,
+        );
         return run("transcription", async () => {
-          const text = await this.io.transcribe(clip as Clip, signal);
+          const text = await this.io.transcribe(
+            this.clip as Clip,
+            signal,
+            (percent) => {
+              if (signal.aborted || this.state.phase !== "transcribing") return;
+              if (this.state.percent !== percent)
+                this.limitPhase(LIMIT_MS.transcribing!);
+              this.dispatch({ type: "uploaded", turn, percent });
+            },
+          );
+          if (signal.aborted) return;
+          this.clip = undefined;
           this.dispatch({ type: "transcribed", turn, text: heardText(text) });
         });
       case "sending":
-        // The only place that sends: a turn enters this phase at most once.
+        // The only place that sends, and `ask` sends a job at most once.
         return run("unconfirmed", async () => {
-          const text = await this.io.ask(SPOKEN_MARK + state.transcript, {
+          let { job } = this;
+          if (!job || !this.resuming) {
+            const { transcript } = state;
+            const earlier = job && !job.sent ? `${job.transcript}\n` : "";
+            job = { transcript: earlier + transcript, sent: false };
+            this.setJob(job);
+          }
+          const text = await this.io.ask(job, {
             signal,
+            held: () => this.dispatch({ type: "held", turn }),
             accepted: () => this.dispatch({ type: "accepted", turn }),
           });
           await this.note;
           this.dispatch({ type: "answered", turn, text });
         });
+      case "holding":
       case "waiting":
         this.working = setTimeout(() => {
-          this.note = speech.speak(SPOKEN[lang].working, { lang }).catch(noop);
+          const note = phase === "holding" ? "held" : "working";
+          this.note = speech.speak(SPOKEN[lang][note], { lang }).catch(noop);
         }, WORKING_NOTE_MS);
         return;
       case "speaking":
@@ -318,7 +463,9 @@ export class TalkSession<Clip> {
           const result = text ? await speech.speak(text) : "done";
           // "stopped" here is a call or another app that took the speaker.
           if (result !== "done") throw new TalkError("speech");
-          this.dispatch({ type: "spoken", turn });
+          this.dispatch(
+            this.io.once ? { type: "stop" } : { type: "spoken", turn },
+          );
         });
       case "paused":
         void speech
