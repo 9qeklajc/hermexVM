@@ -19,7 +19,12 @@ export function classifyMediaUrl(
   if (!trimmed) return null;
 
   if (trimmed.startsWith("hermex-file://")) {
-    const fileId = decodeURIComponent(trimmed.slice("hermex-file://".length));
+    let fileId: string;
+    try {
+      fileId = decodeURIComponent(trimmed.slice("hermex-file://".length));
+    } catch {
+      return null; // Malformed: a message must never break the whole screen.
+    }
     if (VIDEO_EXT_RE.test(fileId)) return { kind: "video", fileId };
     if (IMAGE_EXT_RE.test(fileId)) return { kind: "image", fileId };
     return null;

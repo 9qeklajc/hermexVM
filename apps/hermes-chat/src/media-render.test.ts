@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { Markdown } from "./components/Markdown";
 import {
   classifyMediaUrl,
   formatBridgeMediaMarkdown,
@@ -33,5 +34,15 @@ describe("media url classification and formatting", () => {
     expect(formatBridgeMediaMarkdown("clip 1.mp4", "a [cool] video")).toBe(
       "![a cool video](hermex-file://clip%201.mp4)",
     );
+  });
+
+  it("renders a heading that contains a lone carriage return", () => {
+    expect(Markdown({ text: "# Build\rdone" })).toBeTruthy();
+  });
+
+  it("shows a malformed media reference as text", () => {
+    const text = "![x](hermex-file://%zz.png)";
+    expect(classifyMediaUrl("hermex-file://%zz.png")).toBeNull();
+    expect(() => Markdown({ text })).not.toThrow();
   });
 });

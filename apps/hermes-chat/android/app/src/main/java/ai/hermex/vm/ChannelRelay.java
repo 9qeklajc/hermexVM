@@ -17,6 +17,8 @@ final class ChannelRelay {
     // Just under the 15-minute alarm, so an exactly periodic alarm finds a quiet socket stale.
     private static final long HEALTH_MILLIS = 14 * 60_000L;
     private static final long STABLE_MILLIS = 65_000L;
+    // Bounds memory, but holds all stored doorbells and their EOSE, which arrive in one burst.
+    private static final int MAX_PENDING_FRAMES = 2 * ChannelDoorbell.STORED_DOORBELLS;
 
     private final OkHttpClient client;
     private final Request request;
@@ -75,7 +77,7 @@ final class ChannelRelay {
             }
 
             @Override public void onMessage(WebSocket ws, String text) {
-                if (text.length() > ChannelDoorbell.MAX_FRAME_CHARS || pendingFrames.get() >= 16) return;
+                if (text.length() > ChannelDoorbell.MAX_FRAME_CHARS || pendingFrames.get() >= MAX_PENDING_FRAMES) return;
                 pendingFrames.incrementAndGet();
                 dispatch(() -> {
                     try {
