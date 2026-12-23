@@ -177,6 +177,12 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
     ),
     allowedPublicKeys: parseBridgeAllowlist(env.CONTEXCGI_ALLOWED_NPUBS),
     transcription,
+    speech: {
+      serviceUrl: optionalHttpUrl(
+        env.HERMES_SPEECH_SERVICE_URL,
+        "HERMES_SPEECH_SERVICE_URL",
+      ),
+    },
     routstrMedia: routstrNodeUrl
       ? { nodeUrl: routstrNodeUrl, apiKey: routstrApiKey }
       : undefined,

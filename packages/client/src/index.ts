@@ -884,6 +884,7 @@ export type {
 
 export {
   HermesChatClient,
+  HermesSpeechError,
   HermesTranscriptionError,
   type HermesActivityStream,
   type HermesChatClientConfig,
@@ -962,6 +963,9 @@ export type {
   HermesSetTitleResult,
   HermesSkill,
   HermesSkillsResult,
+  HermesSpeechCapabilities,
+  HermesSpeechSynthesizeErrorCode,
+  HermesSpeechVoice,
   HermesTranscribeAudioErrorCode,
   HermesTranscriptionCapabilities,
   HermesTranscriptionLanguage,

@@ -11,6 +11,7 @@
 - Talk reads an ordinary question from Hermes aloud and takes a spoken answer to it. Approvals, confirmations and questions about risky actions still need a tap or a typed answer. See `docs/agent-channel.md`.
 - Fixed: command approvals show in agent chats, as the same cards as in channels. A tap answers exactly that request; voice never does. Older app versions show them but cannot answer; update the app and the bridge.
 - Fixed: questions from the agent show in agent chats again. Newer Hermes versions send them in a form the bridge ignored, so the agent waited for an answer nobody could give.
+- Replies can be read aloud with a natural voice for German and English from an optional speech service on the bridge's machine. The phone's voice takes over when the service is missing or slow. See `integrations/hermes-speech`.
 
 ## [0.1.4]
 

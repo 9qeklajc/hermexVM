@@ -18,6 +18,8 @@ import {
   WhisperTranscriptionService,
   type WhisperTranscriptionConfig,
 } from "./transcription.js";
+import { SpeechService, type SpeechServiceConfig } from "./speech.js";
+import { registerSpeechTools } from "./speech-tools.js";
 import { ChunkedUploadBuffer } from "./upload-buffer.js";
 import { HandoffStore } from "./handoff-store.js";
 import {
@@ -61,6 +63,8 @@ export type HermesBridgeConfig = {
   resolveContextWindow?: ResolveContextWindow;
   /** Local voice transcription (whisper.cpp). Omit or leave disabled to skip it. */
   transcription?: WhisperTranscriptionConfig;
+  /** Self-hosted voice for reading replies aloud. Omit to skip it. */
+  speech?: SpeechServiceConfig;
   /** Root directory for file transfer uploads. When set, file transfer tools are registered. */
   fileTransferRoot?: string;
   /** Optional direct routstr-rs node URL + prepaid sk- key for image/video generation. */
@@ -74,6 +78,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
   publicKey: string;
   relays: string[];
   transcription: WhisperTranscriptionService;
+  speech: SpeechService;
   close(): Promise<void>;
 }> {
   const signer = new PrivateKeySigner(config.privateKey);
@@ -89,6 +94,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
   const transcription = new WhisperTranscriptionService(
     config.transcription ?? { enabled: false },
   );
+  const speech = new SpeechService(config.speech);
   const uploadBuffer = new ChunkedUploadBuffer();
   const dataRoot =
     config.dataRoot ?? `${config.hermesHome}/../.hermes-bridge/data`;
@@ -127,6 +133,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     uploadBuffer,
     activity,
   );
+  registerSpeechTools(server, speech);
   registerRelayTools(
     server,
     new RelayConfiguration(relayPool, relayConfigPath),
@@ -218,6 +225,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     publicKey,
     relays,
     transcription,
+    speech,
     close: async () => {
       doorbell.close();
       // Drain while clients can still receive the replies to their sends.

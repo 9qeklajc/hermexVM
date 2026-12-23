@@ -34,6 +34,7 @@ async function main(): Promise<void> {
   const bridge = await startHermesBridge(config);
   const agents = listHermesAgents(hermesHome);
   const voiceCapabilities = await bridge.transcription.capabilities();
+  const speechCapabilities = await bridge.speech.capabilities();
 
   console.log("");
   console.log(
@@ -55,6 +56,9 @@ async function main(): Promise<void> {
     : "local whisper.cpp";
   console.log(
     `  voice:         ${voiceCapabilities.available ? `ready (${voiceBackend})` : `unavailable (${voiceCapabilities.reason ?? "disabled"})`}`,
+  );
+  console.log(
+    `  speech:        ${speechCapabilities.available ? `ready (${speechCapabilities.voices.map(({ name }) => name).join(", ")})` : `unavailable (${speechCapabilities.reason})`}`,
   );
   console.log(
     "  Paste EITHER pubkey form into the app's Bridge public key field.",

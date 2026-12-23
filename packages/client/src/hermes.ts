@@ -41,6 +41,9 @@ import {
   HERMES_RELAYS_ENSURE_TOOL_NAME,
   HERMES_SESSION_CWD_SET_TOOL_NAME,
   HERMES_SKILLS_LIST_TOOL_NAME,
+  HERMES_SPEECH_CANCEL_TOOL_NAME,
+  HERMES_SPEECH_CAPABILITIES_TOOL_NAME,
+  HERMES_SPEECH_SYNTHESIZE_TOOL_NAME,
   HERMES_TRANSCRIBE_AUDIO_TOOL_NAME,
   HERMES_TRANSCRIBE_FILE_TOOL_NAME,
   HERMES_TRANSCRIPTION_CANCEL_TOOL_NAME,
@@ -94,6 +97,10 @@ import {
   type HermesSetCwdResult,
   type HermesSetTitleResult,
   type HermesSkillsResult,
+  type HermesSpeechCapabilities,
+  type HermesSpeechSynthesizeErrorCode,
+  type HermesSpeechSynthesizeRequest,
+  type HermesSpeechSynthesizeResult,
   type HermesTranscribeAudioErrorCode,
   type HermesTranscribeAudioResult,
   type HermesTranscriptionCapabilities,
@@ -151,6 +158,18 @@ export class HermesTranscriptionError extends Error {
   ) {
     super(message);
     this.name = "HermesTranscriptionError";
+  }
+}
+
+/** A failure of `hermes.speech.synthesize` that the bridge reported. */
+export class HermesSpeechError extends Error {
+  constructor(
+    readonly code: HermesSpeechSynthesizeErrorCode,
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "HermesSpeechError";
   }
 }
 
@@ -825,6 +844,60 @@ export class HermesChatClient {
       offset = result.nextOffset;
     }
     throw new Error("Hermes skills pagination exceeded 100 pages");
+  }
+
+  // -- speech output ---------------------------------------------------------
+  /** The bridge's own voices; an older bridge simply has none. */
+  async speechCapabilities(
+    options: { signal?: AbortSignal; timeout?: number } = {},
+  ): Promise<HermesSpeechCapabilities> {
+    try {
+      return await this.call<HermesSpeechCapabilities>(
+        HERMES_SPEECH_CAPABILITIES_TOOL_NAME,
+        {},
+        options,
+      );
+    } catch (cause) {
+      if (!isUnknownToolError(cause)) throw cause;
+      return {
+        available: false,
+        voices: [],
+        maxChars: 0,
+        reason: "old-bridge",
+      };
+    }
+  }
+
+  /**
+   * One sentence as Ogg Opus. Not repeated on failure: the caller has the
+   * phone's voice, and speech that comes late is worth nothing.
+   */
+  async synthesizeSpeech(
+    input: Omit<HermesSpeechSynthesizeRequest, "requestId">,
+    options: { signal?: AbortSignal; timeout?: number } = {},
+  ): Promise<{ contentBase64: string; durationSeconds: number }> {
+    const requestId = generateUploadId();
+    const result = await this.call<HermesSpeechSynthesizeResult>(
+      HERMES_SPEECH_SYNTHESIZE_TOOL_NAME,
+      { requestId, ...input },
+      options,
+    ).catch((cause: unknown) => {
+      // Aborted or timed out here; free the voice for the next sentence.
+      void this.call(HERMES_SPEECH_CANCEL_TOOL_NAME, { requestId }).catch(
+        () => undefined,
+      );
+      throw cause;
+    });
+    if (result.status === "error")
+      throw new HermesSpeechError(
+        result.code,
+        result.message,
+        result.retryable,
+      );
+    return {
+      contentBase64: result.contentBase64,
+      durationSeconds: result.durationSeconds,
+    };
   }
 
   // -- voice transcription (local whisper.cpp on the bridge) -----------------
@@ -1638,6 +1711,9 @@ export type {
   HermesSetTitleResult,
   HermesSkill,
   HermesSkillsResult,
+  HermesSpeechCapabilities,
+  HermesSpeechSynthesizeErrorCode,
+  HermesSpeechVoice,
   HermesTranscribeAudioErrorCode,
   HermesTranscriptionCapabilities,
   HermesTranscriptionLanguage,

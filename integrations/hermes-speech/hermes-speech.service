@@ -1,0 +1,25 @@
+# systemd USER unit; see README.md. Copy it to ~/.config/systemd/user/.
+[Unit]
+Description=Hermes speech: natural voice on 127.0.0.1
+
+[Service]
+WorkingDirectory=%h/services/hermes-speech
+Environment=HERMES_SPEECH_MODEL_DIR=%h/services/hermes-speech/model
+Environment=HERMES_SPEECH_PORT=8021
+Environment=HERMES_SPEECH_THREADS=3
+Environment=PYTHONUNBUFFERED=1
+# Start only with exactly the model files that were tested.
+ExecStartPre=/usr/bin/sh -c 'cd model && sha256sum --check --quiet ../model.sha256'
+ExecStart=%h/services/hermes-speech/.venv/bin/python server.py
+Restart=always
+RestartSec=5
+# Needs about 620 MB. Speech recognition and everything else go first.
+MemoryMax=1G
+MemorySwapMax=0
+Nice=5
+CPUWeight=50
+TasksMax=64
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

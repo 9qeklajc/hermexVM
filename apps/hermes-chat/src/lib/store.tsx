@@ -47,6 +47,7 @@ import {
   saveQueryCache,
 } from "./query";
 import { isCurrentTransport, shouldRunActivityStream } from "./mobile-state";
+import { clearSpeechCache, setSpeechServer } from "./speechServer";
 import { useConnectionResume } from "./use-connection-resume";
 import {
   ChannelContext,
@@ -514,6 +515,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
   }, [config, generation, setTransportReplacement]);
 
+  // The bridge's own voice for reading replies aloud.
+  useEffect(
+    () =>
+      setSpeechServer(
+        status === "connected" && !transportReplacing ? client : null,
+      ),
+    [client, status, transportReplacing],
+  );
+
   // Restore Query focus only after React has committed the replacement client.
   // Foreground probes restore focus directly when the existing client is
   // healthy; failed probes leave it false until replacement completes.
@@ -822,6 +832,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       Preferences.remove({ key: UI_CACHE_STORAGE_KEY }),
     ]);
     clearUiRouteCache();
+    clearSpeechCache();
     setConnections(null);
     setConfig(null);
     setStack([{ kind: "connect" }]);

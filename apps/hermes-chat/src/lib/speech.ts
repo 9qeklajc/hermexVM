@@ -3,6 +3,8 @@ export type SpeechVoice = {
   name: string;
   lang: string;
   offline: boolean;
+  /** Spoken by the user's own server instead of the phone. */
+  server?: boolean;
 };
 export type SpeakResult = "done" | "stopped" | "error";
 export interface SpeechOutput {
@@ -14,5 +16,6 @@ export interface SpeechOutput {
   ): Promise<SpeakResult>;
   stop(): Promise<void>;
 }
-export { getSpeechOutput } from "./speechDriver";
+export { getSpeechOutput, speakPieces } from "./speechDriver";
+export type { SpeechPiece } from "./speechPieces";
 export { speakableText } from "./speechText";

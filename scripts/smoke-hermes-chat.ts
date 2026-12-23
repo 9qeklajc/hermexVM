@@ -9,6 +9,8 @@
  *   HERMES_SMOKE_RELAY=ws://...  # use an already-running relay instead
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -102,6 +104,39 @@ function fakeHermesFixture(): {
   return { root, hermesHome: home, dataRoot };
 }
 
+const SPEECH_BYTES = 36 * 1024;
+
+/** Answers short texts; the one that hangs shows whether a cancel arrives. */
+async function fakeSpeechService() {
+  let hangs = () => {};
+  let drops = () => {};
+  const hanging = new Promise<void>((resolve) => (hangs = resolve));
+  const dropped = new Promise<void>((resolve) => (drops = resolve));
+  const server = createServer(async (request, response) => {
+    if (request.url === "/health") {
+      const voice = { id: "matilde", name: "Matilde", languages: ["de", "en"] };
+      return void response.end(JSON.stringify({ voices: [voice] }));
+    }
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    if (body.includes("hängt")) {
+      response.on("close", drops);
+      return hangs();
+    }
+    const audio = Buffer.alloc(SPEECH_BYTES, 7);
+    audio.write("OggS");
+    response.end(audio);
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    hanging,
+    dropped,
+    close: () => server.close(),
+  };
+}
+
 async function main(): Promise<void> {
   let relayProc: ChildProcess | null = null;
   let relayUrl = process.env.HERMES_SMOKE_RELAY ?? "";
@@ -129,7 +164,9 @@ async function main(): Promise<void> {
 
     const clientKey = generateSecretKey();
     const watcherKey = generateSecretKey();
+    const speech = await fakeSpeechService();
     const bridge = await startHermesBridge({
+      speech: { serviceUrl: speech.url },
       privateKey: bytesToHex(generateSecretKey()),
       relays: [relayUrl],
       agentRoot: "/unused-in-smoke",
@@ -423,8 +460,48 @@ async function main(): Promise<void> {
     );
     console.log(`✓ idempotent cross-agent handoff chat=${destinationChatId}`);
 
+    // The bridge's own voice: the largest reply, and a cancelled one.
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (...args) => lines.push(args.join(" "));
+    const voices = await client.speechCapabilities();
+    const spoken = await client.synthesizeSpeech(
+      { text: "Privater Satz.", lang: "de", voice: "matilde" },
+      { timeout: 5_000 },
+    );
+    const cancel = new AbortController();
+    const cancelled = client.synthesizeSpeech(
+      { text: "Privater Satz, der hängt.", lang: "de", voice: "matilde" },
+      { signal: cancel.signal },
+    );
+    await speech.hanging;
+    cancel.abort();
+    await cancelled.then(
+      () => fail("a cancelled sentence was spoken"),
+      () => undefined,
+    );
+    await Promise.race([
+      speech.dropped,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("synthesis not cancelled")), 5_000),
+      ),
+    ]);
+    console.log = log;
+    assert(voices.voices[0]?.id === "matilde", "bridge offers its voice");
+    assert(
+      Buffer.from(spoken.contentBase64, "base64").length === SPEECH_BYTES,
+      "the largest speech reply arrives whole",
+    );
+    assert(
+      lines.some((line) => line.includes("hermes.speech.synthesize")) &&
+        !lines.join().includes("Privat"),
+      "spoken text is not logged",
+    );
+    console.log("✓ speech output, cancelled on the bridge, text not logged");
+
     await client.close();
     await bridge.close();
+    speech.close();
     console.log(
       "\nSMOKE OK — agents, streaming turn, follow-up, history, list all pass",
     );
