@@ -67,7 +67,7 @@ export const DEFAULT_RELAYS = parseRelays(
 export const DEFAULT_SERVER_PUBKEY =
   import.meta.env.VITE_HERMEX_DEFAULT_SERVER_PUBKEY?.trim() ?? "";
 
-function privateKeyBytes(privateKey: string): Uint8Array | null {
+export function privateKeyBytes(privateKey: string): Uint8Array | null {
   const value = privateKey.trim();
   try {
     const secret = value.startsWith("nsec1")

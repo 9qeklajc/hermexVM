@@ -49,6 +49,8 @@ import {
 } from "./query";
 import { isCurrentTransport, shouldRunActivityStream } from "./mobile-state";
 import { useConnectionResume } from "./use-connection-resume";
+import { ChannelContext, useChannelController } from "./channel-context";
+import { stopChannelNotifications } from "./channel-native";
 
 // ---------------------------------------------------------------------------
 // Navigation — a simple mobile screen stack with Android back support.
@@ -57,6 +59,7 @@ import { useConnectionResume } from "./use-connection-resume";
 export type Screen =
   | { kind: "connect" }
   | { kind: "agents" }
+  | { kind: "channel" }
   | { kind: "settings" }
   | {
       kind: "profile-settings";
@@ -273,6 +276,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
   const [error, setError] = useState<string | null>(null);
   const [stack, setStack] = useState<Screen[]>([{ kind: "connect" }]);
+  const committedConfigRef = useRef<HermesConfig | null>(null);
+  const openChannel = useCallback(() => {
+    setStack((current) =>
+      current.at(-1)?.kind === "channel"
+        ? current
+        : [{ kind: "agents" }, { kind: "channel" }],
+    );
+  }, []);
+  const channel = useChannelController({
+    config,
+    client:
+      status === "connected" &&
+      !transportReplacing &&
+      config === committedConfigRef.current
+        ? client
+        : null,
+    ready,
+    viewing: stack.at(-1)?.kind === "channel",
+    openChannel,
+  });
+  const channelEngine = channel.engine;
   // Bumped to replace a failed transport with fresh relay sockets. Foreground
   // transitions first probe the existing client instead of always rebuilding.
   const [generation, setGeneration] = useState(0);
@@ -437,6 +461,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
           activeClient = candidate;
           clientRef.current = candidate;
+          committedConfigRef.current = config;
           setClient(candidate);
           setTransportReplacement(false);
           for (const waiter of clientWaitersRef.current) waiter(candidate);
@@ -557,6 +582,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     const handleEvent = (event: HermesActivityEvent) => {
       if (!isClientCurrent(client)) return;
+      if (event.type === "channel.updated") {
+        void channelEngine?.trigger();
+        return;
+      }
       if (event.type === "activity.snapshot") {
         setActivity((previous) => ({
           ...withRunning(
@@ -640,7 +669,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       void current?.abort("teardown");
     };
-  }, [client, isClientCurrent, transportReplacing]);
+  }, [channelEngine, client, isClientCurrent, transportReplacing]);
 
   useEffect(() => {
     if (status === "connected") {
@@ -794,6 +823,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       persistConnections(updated);
       setStack([{ kind: updated ? "agents" : "connect" }]);
+      if (!updated) await stopChannelNotifications();
     },
     [activateRouteCache, connections, persistConnections, queryClient],
   );
@@ -809,6 +839,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setConnections(null);
     setConfig(null);
     setStack([{ kind: "connect" }]);
+    await stopChannelNotifications();
   }, [queryClient]);
 
   useEffect(() => {
@@ -920,7 +951,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   return (
     <ConnectionContext.Provider value={connection}>
       <ActivityContext.Provider value={activity}>
-        <NavContext.Provider value={nav}>{children}</NavContext.Provider>
+        <NavContext.Provider value={nav}>
+          <ChannelContext.Provider value={channel}>
+            {children}
+          </ChannelContext.Provider>
+        </NavContext.Provider>
       </ActivityContext.Provider>
     </ConnectionContext.Provider>
   );

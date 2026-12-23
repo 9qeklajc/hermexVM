@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useActivity, useConnectionState, useNav } from "../lib/store";
 import { queryKeys, visibleQueryError } from "../lib/query";
 import { canUseRetainedTransport } from "../lib/mobile-state";
+import { useChannel } from "../lib/channel-context";
+import { unreadChannelMessages } from "../lib/channel";
 import {
   Avatar,
   EmptyState,
@@ -16,6 +18,8 @@ export function AgentsScreen() {
   const { activeBridgeId, activeBridgeName, client, transportReplacing } =
     useConnectionState();
   const nav = useNav();
+  const { state: channel } = useChannel();
+  const unread = unreadChannelMessages(channel);
   const activity = useActivity();
   const queryClient = useQueryClient();
   const agentsQuery = useQuery({
@@ -80,6 +84,29 @@ export function AgentsScreen() {
           </button>
         }
       />
+      {channel.availability === "available" ? (
+        <div className="channel-entry">
+          <button
+            type="button"
+            className="row"
+            onClick={() => nav.push({ kind: "channel" })}
+          >
+            <Avatar name="Channel" />
+            <div className="row-body">
+              <div className="row-title">Channel</div>
+              <div className="row-preview">Messages from your agents</div>
+            </div>
+            {unread ? (
+              <span
+                className="chip channel-unread"
+                aria-label={`${unread} unread`}
+              >
+                {unread > 99 ? "99+" : unread}
+              </span>
+            ) : null}
+          </button>
+        </div>
+      ) : null}
       {error ? (
         <div className="screen-error">{error}</div>
       ) : agents === null ? (

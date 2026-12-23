@@ -1,0 +1,112 @@
+package ai.hermex.vm;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import java.util.ArrayList;
+import java.util.List;
+import okhttp3.Request;
+import okio.ByteString;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+final class ChannelState {
+    private static final String CONFIG = "configuration";
+    final String bridge;
+    final String client;
+    final String keyHex;
+    final byte[] key;
+    final List<String> relays;
+
+    private ChannelState(String bridge, String client, String key, List<String> relays) {
+        this.bridge = bridge;
+        this.client = client;
+        this.keyHex = key;
+        this.key = ByteString.decodeHex(key).toByteArray();
+        this.relays = relays;
+    }
+
+    static ChannelState fromJson(JSONObject json) throws JSONException {
+        String bridge = hex(json.getString("bridgePubkey"));
+        String client = hex(json.getString("clientPubkey"));
+        String key = hex(json.getString("conversationKey"));
+        JSONArray urls = json.getJSONArray("relays");
+        if (urls.length() == 0 || urls.length() > 32) throw new IllegalArgumentException();
+        List<String> relays = new ArrayList<>();
+        for (int i = 0; i < urls.length(); i++) {
+            String url = urls.getString(i);
+            if (url.length() > 2048 || !(url.startsWith("wss://") || url.startsWith("ws://"))) throw new IllegalArgumentException();
+            new Request.Builder().url(url).build();
+            if (!relays.contains(url)) relays.add(url);
+        }
+        return new ChannelState(bridge, client, key, relays);
+    }
+
+    private static String hex(String value) {
+        if (!value.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
+        return value;
+    }
+
+    private static SharedPreferences prefs(Context context) {
+        return context.getSharedPreferences("hermex_channel", Context.MODE_PRIVATE);
+    }
+
+    static synchronized ChannelState load(Context context) {
+        String stored = prefs(context).getString(CONFIG, null);
+        if (stored == null) return null;
+        try {
+            return fromJson(new JSONObject(stored));
+        } catch (JSONException | IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    static synchronized void save(Context context, ChannelState state, String storeId, long seq) throws JSONException {
+        JSONObject json = new JSONObject().put("bridgePubkey", state.bridge).put("clientPubkey", state.client)
+                .put("conversationKey", state.keyHex).put("relays", new JSONArray(state.relays));
+        SharedPreferences store = prefs(context);
+        SharedPreferences.Editor transaction = store.edit().putString(CONFIG, json.toString());
+        if (storeId != null) {
+            ChannelReplay replay = state.replay(store);
+            replay.setSeen(storeId, seq);
+            transaction.putString(state.replayKey(), replay.serialize());
+        }
+        if (!transaction.commit()) throw new IllegalStateException("Could not save channel state");
+    }
+
+    static synchronized void stop(Context context) {
+        if (!prefs(context).edit().remove(CONFIG).commit()) throw new IllegalStateException("Could not clear channel state");
+    }
+
+    static synchronized void setSeen(Context context, String storeId, long seq) {
+        ChannelState state = load(context);
+        if (state == null) return;
+        SharedPreferences store = prefs(context);
+        ChannelReplay replay = state.replay(store);
+        replay.setSeen(storeId, seq);
+        if (!store.edit().putString(state.replayKey(), replay.serialize()).commit()) {
+            throw new IllegalStateException("Could not save channel position");
+        }
+    }
+
+    interface Notify { boolean post(ChannelDoorbell bell); }
+
+    static synchronized void received(Context context, ChannelState subscription, ChannelDoorbell bell, Notify notify) {
+        if (!subscription.sameAs(load(context))) return;
+        SharedPreferences store = prefs(context);
+        ChannelReplay replay = subscription.replay(store);
+        if (replay.shouldNotify(bell) && notify.post(bell)) replay.recordNotification(bell.seq);
+        // Synchronous disk write: a sticky restart must not ring the same doorbell again.
+        store.edit().putString(subscription.replayKey(), replay.serialize()).commit();
+    }
+
+    boolean sameAs(ChannelState other) {
+        return other != null && bridge.equals(other.bridge) && client.equals(other.client)
+                && keyHex.equals(other.keyHex) && relays.equals(other.relays);
+    }
+
+    private String replayKey() { return "replay:" + bridge + ":" + client; }
+    private ChannelReplay replay(SharedPreferences store) {
+        return ChannelReplay.restore(store.getString(replayKey(), null));
+    }
+}
