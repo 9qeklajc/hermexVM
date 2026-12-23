@@ -8,3 +8,4 @@ export {
   type FileTransferManifest,
 } from "./file-transfer-registry.js";
 export { registerFileTransferTools } from "./file-transfer-tools.js";
+export { inferMimeType } from "./mime.js";

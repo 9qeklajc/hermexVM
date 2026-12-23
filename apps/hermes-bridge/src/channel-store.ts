@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
-  createReadStream,
+  constants,
   createWriteStream,
   mkdirSync,
   openSync,
@@ -13,6 +13,8 @@ import { basename, join, resolve, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as sleep } from "node:timers/promises";
+import { inferMimeType } from "@contexcgi/file-transfer";
 import type {
   HermesChannelFile,
   HermesChannelFileRangeResult,
@@ -23,13 +25,26 @@ import type {
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
 export const CHANNEL_TEXT_BYTES = 256 * 1024;
 const BUSY_TIMEOUT_MS = 5_000;
+/** SQLite waits synchronously, so the bridge's event loop needs a short wait. */
+const BRIDGE_BUSY_TIMEOUT_MS = 250;
+const BUSY_RETRY_DELAY_MS = 100;
+const DRAIN_TIMEOUT_MS = 10_000;
+// These keep one `hermex listen` line far below its reader's 4 MiB limit.
+const MAX_ID_CHARS = 128;
+const MAX_SENDER_CHARS = 64;
+const MAX_FILES = 20;
+const MAX_FILE_NAME_BYTES = 255;
+const MAX_MIME_TYPE_CHARS = 255;
 const PAGE_BYTES = 40 * 1024;
 const CHANNEL_FILE_RANGE_BYTES = 36 * 1024;
 
 type ChannelFileSource = { path: string; name?: string; mimeType?: string };
-type ChannelInsert = Omit<HermesChannelMessage, "seq" | "files" | "at">;
+type ChannelInsert = Omit<HermesChannelMessage, "seq" | "files" | "at"> & {
+  clientPubkey?: string;
+};
 type MessageRow = Omit<HermesChannelMessage, "files" | "sender"> & {
   sender: string | null;
+  clientPubkey: string | null;
   files: string;
   fileDir: string | null;
 };
@@ -53,6 +68,11 @@ function privateDirectory(path: string): void {
   chmodSync(path, 0o700);
 }
 
+function isBusy(error: unknown): boolean {
+  // The low byte is the primary code, SQLITE_BUSY.
+  return ((error as { errcode?: number }).errcode ?? 0) % 256 === 5;
+}
+
 function enableWal(db: DatabaseSync): void {
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   const deadline = Date.now() + BUSY_TIMEOUT_MS;
@@ -68,11 +88,7 @@ function enableWal(db: DatabaseSync): void {
     } catch (error) {
       // A concurrent first open can make the journal-mode change return SQLITE_BUSY
       // immediately, even with SQLite's busy handler configured.
-      if (
-        (error as { errcode?: number }).errcode !== 5 ||
-        Date.now() >= deadline
-      )
-        throw error;
+      if (!isBusy(error) || Date.now() >= deadline) throw error;
       Atomics.wait(wait, 0, 0, 20);
     }
   }
@@ -91,10 +107,27 @@ async function copyAttachment(
   source: ChannelFileSource,
   target: string,
 ): Promise<HermesChannelFile> {
+  const name = win32.basename(basename(source.name ?? source.path));
+  const mimeType = source.mimeType || inferMimeType(name);
+  if (Buffer.byteLength(name) > MAX_FILE_NAME_BYTES)
+    throw new Error(`Channel file name exceeds ${MAX_FILE_NAME_BYTES} bytes`);
+  if (mimeType.length > MAX_MIME_TYPE_CHARS)
+    throw new Error(
+      `Channel file MIME type exceeds ${MAX_MIME_TYPE_CHARS} characters`,
+    );
+  // O_NONBLOCK: opening a FIFO without a writer would otherwise hang.
+  const handle = await open(
+    source.path,
+    constants.O_RDONLY | constants.O_NONBLOCK,
+  );
+  if (!(await handle.stat()).isFile()) {
+    await handle.close();
+    throw new Error(`Not a regular file: ${source.path}`);
+  }
   const hash = createHash("sha256");
   let sizeBytes = 0;
   await pipeline(
-    createReadStream(source.path),
+    handle.createReadStream(),
     new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         sizeBytes += chunk.length;
@@ -107,8 +140,8 @@ async function copyAttachment(
     createWriteStream(target, { flags: "wx", mode: 0o600 }),
   );
   return {
-    name: win32.basename(basename(source.name ?? source.path)),
-    mimeType: source.mimeType ?? "application/octet-stream",
+    name,
+    mimeType,
     sizeBytes,
     sha256: hash.digest("hex"),
   };
@@ -118,8 +151,10 @@ export class ChannelStore {
   readonly storeId: string;
   private readonly db: DatabaseSync;
   private readonly filesRoot: string;
+  private readonly activeWrites = new Set<Promise<unknown>>();
+  private closed?: Promise<void>;
 
-  constructor(dataRoot: string) {
+  constructor(dataRoot: string, owner: "cli" | "bridge" = "cli") {
     const root = resolve(dataRoot, "channel");
     this.filesRoot = join(root, "files");
     privateDirectory(root);
@@ -135,7 +170,8 @@ export class ChannelStore {
         CREATE TABLE IF NOT EXISTS channel_message (
           seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
           "from" TEXT NOT NULL, sender TEXT, text TEXT NOT NULL,
-          files TEXT NOT NULL, fileDir TEXT, at INTEGER NOT NULL
+          files TEXT NOT NULL, fileDir TEXT, at INTEGER NOT NULL,
+          clientPubkey TEXT
         );
         CREATE INDEX IF NOT EXISTS channel_message_from_seq ON channel_message("from", seq);
         CREATE TABLE IF NOT EXISTS channel_staging (dir TEXT PRIMARY KEY, pid INTEGER NOT NULL);
@@ -144,6 +180,7 @@ export class ChannelStore {
           rungSeq INTEGER NOT NULL DEFAULT 0, lastCreatedAt INTEGER NOT NULL DEFAULT 0
         );
       `);
+      this.addClientPubkeyColumn();
       // Avoid grabbing the write lock on every CLI invocation after initialization.
       const meta = this.db.prepare(
         "SELECT storeId FROM channel_meta WHERE singleton = 1",
@@ -154,14 +191,67 @@ export class ChannelStore {
           .run(randomUUID());
       this.storeId = (meta.get() as { storeId: string }).storeId;
       this.recoverStaging();
+      if (owner === "bridge")
+        this.db.exec(`PRAGMA busy_timeout = ${BRIDGE_BUSY_TIMEOUT_MS}`);
     } catch (error) {
       this.db.close();
       throw error;
     }
   }
 
-  close(): void {
+  /** Stop admitting writes, give the active ones time to finish, then close. */
+  close(): Promise<void> {
+    return (this.closed ??= this.drainAndClose());
+  }
+
+  private async drainAndClose(): Promise<void> {
+    if (this.activeWrites.size)
+      await Promise.race([
+        Promise.allSettled(this.activeWrites),
+        sleep(DRAIN_TIMEOUT_MS, undefined, { ref: false }),
+      ]);
     this.db.close();
+  }
+
+  private async admit<T>(write: () => Promise<T>): Promise<T> {
+    if (this.closed) throw new Error("Channel store is closing");
+    const active = write();
+    this.activeWrites.add(active);
+    try {
+      return await active;
+    } finally {
+      this.activeWrites.delete(active);
+    }
+  }
+
+  /** Run one synchronous write, retrying while another process holds the lock. */
+  private async write<T>(operation: () => T): Promise<T> {
+    const deadline = Date.now() + BUSY_TIMEOUT_MS;
+    for (;;) {
+      try {
+        return operation();
+      } catch (error) {
+        if (!isBusy(error) || Date.now() >= deadline) throw error;
+      }
+      await sleep(BUSY_RETRY_DELAY_MS);
+    }
+  }
+
+  /** Stores created before message ownership was recorded lack this column. */
+  private addClientPubkeyColumn(): void {
+    const exists = () =>
+      this.db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('channel_message') WHERE name = 'clientPubkey'",
+        )
+        .get();
+    if (exists()) return;
+    try {
+      this.db.exec("ALTER TABLE channel_message ADD COLUMN clientPubkey TEXT");
+    } catch (error) {
+      // Another process may have added it first.
+      if (!exists()) throw error;
+    }
   }
 
   private recoverStaging(): void {
@@ -191,25 +281,55 @@ export class ChannelStore {
     return row && messageFromRow(row);
   }
 
-  async send(
+  /** The message already stored under this id, provided the same sender stored it. */
+  private existing(input: ChannelInsert): HermesChannelMessage | undefined {
+    const row = this.row(input.id);
+    if (!row) return undefined;
+    // Client rows stored before ownership was recorded have no pubkey to compare.
+    if (
+      row.from !== input.from ||
+      (row.clientPubkey && row.clientPubkey !== input.clientPubkey)
+    )
+      throw new Error(
+        "Channel message id was already used by a different sender",
+      );
+    return messageFromRow(row);
+  }
+
+  send(
     input: ChannelInsert,
     sources: () =>
       ChannelFileSource[] | Promise<ChannelFileSource[]> = () => [],
   ): Promise<HermesChannelMessage> {
-    const existing = this.get(input.id);
+    return this.admit(() => this.store(input, sources));
+  }
+
+  private async store(
+    input: ChannelInsert,
+    sources: () => ChannelFileSource[] | Promise<ChannelFileSource[]>,
+  ): Promise<HermesChannelMessage> {
+    const existing = this.existing(input);
     if (existing) return existing;
     if (!input.id) throw new Error("Channel message id is required");
+    if (input.id.length > MAX_ID_CHARS)
+      throw new Error(`Channel message id exceeds ${MAX_ID_CHARS} characters`);
+    if (input.sender && input.sender.length > MAX_SENDER_CHARS)
+      throw new Error(`Channel sender exceeds ${MAX_SENDER_CHARS} characters`);
     if (Buffer.byteLength(input.text) > CHANNEL_TEXT_BYTES)
       throw new Error("Channel text exceeds 256 KiB");
     let fileDir: string | null = null;
     try {
       const attachments = await sources();
+      if (attachments.length > MAX_FILES)
+        throw new Error(`Channel message exceeds ${MAX_FILES} files`);
       const files: HermesChannelFile[] = [];
       if (attachments.length) {
         const dir = randomUUID();
-        this.db
-          .prepare("INSERT INTO channel_staging VALUES (?, ?)")
-          .run(dir, process.pid);
+        await this.write(() =>
+          this.db
+            .prepare("INSERT INTO channel_staging VALUES (?, ?)")
+            .run(dir, process.pid),
+        );
         fileDir = dir;
         const path = join(this.filesRoot, dir);
         await mkdir(path, { mode: 0o700 });
@@ -220,20 +340,42 @@ export class ChannelStore {
           );
         }
       }
-      const at = Date.now();
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        // Recheck under the write lock: the other process may have copied the same id.
-        const winner = this.get(input.id);
-        if (winner) {
-          this.db.exec("COMMIT");
-          return winner;
-        }
-        const result = this.db
+      const { message, inserted } = await this.write(() =>
+        this.commit(input, files, fileDir),
+      );
+      if (inserted) fileDir = null; // The message now owns the directory.
+      return message;
+    } catch (error) {
+      // This also covers a retry whose original uploads were deleted after it started.
+      const winner = this.existing(input);
+      if (winner) return winner;
+      throw error;
+    } finally {
+      if (fileDir) {
+        const dir = fileDir;
+        await rm(join(this.filesRoot, dir), { recursive: true, force: true });
+        await this.write(() =>
+          this.db.prepare("DELETE FROM channel_staging WHERE dir = ?").run(dir),
+        );
+      }
+    }
+  }
+
+  private commit(
+    input: ChannelInsert,
+    files: HermesChannelFile[],
+    fileDir: string | null,
+  ): { message: HermesChannelMessage; inserted: boolean } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Recheck under the write lock: the other process may have copied the same id.
+      const winner = this.existing(input);
+      if (!winner) {
+        this.db
           .prepare(
             `
-          INSERT INTO channel_message (id, "from", sender, text, files, fileDir, at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO channel_message (id, "from", sender, text, files, fileDir, at, clientPubkey)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `,
           )
           .run(
@@ -243,34 +385,19 @@ export class ChannelStore {
             input.text,
             JSON.stringify(files),
             fileDir,
-            at,
+            Date.now(),
+            input.clientPubkey ?? null,
           );
-        if (fileDir)
-          this.db
-            .prepare("DELETE FROM channel_staging WHERE dir = ?")
-            .run(fileDir);
-        this.db.exec("COMMIT");
-        fileDir = null; // From this point on the message owns the directory.
-        return { ...input, seq: Number(result.lastInsertRowid), files, at };
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        throw error;
-      }
-    } catch (error) {
-      // This also covers a retry whose original uploads were deleted after it started.
-      const winner = this.get(input.id);
-      if (winner) return winner;
-      throw error;
-    } finally {
-      if (fileDir) {
-        await rm(join(this.filesRoot, fileDir), {
-          recursive: true,
-          force: true,
-        });
         this.db
           .prepare("DELETE FROM channel_staging WHERE dir = ?")
           .run(fileDir);
       }
+      const message = winner ?? messageFromRow(this.row(input.id)!);
+      this.db.exec("COMMIT");
+      return { message, inserted: !winner };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
   }
 
@@ -290,16 +417,27 @@ export class ChannelStore {
       .all() as ChannelClient[];
   }
 
-  sync(pubkey: string, after: number, limit: number): HermesChannelSyncResult {
-    this.db
-      .prepare(
-        `
+  async sync(
+    pubkey: string,
+    after: number,
+    limit: number,
+  ): Promise<HermesChannelSyncResult> {
+    const client = this.db
+      .prepare("SELECT syncedSeq FROM channel_client WHERE pubkey = ?")
+      .get(pubkey);
+    if (client?.syncedSeq !== after)
+      await this.admit(() =>
+        this.write(() =>
+          this.db
+            .prepare(
+              `
       INSERT INTO channel_client (pubkey, syncedSeq) VALUES (?, ?)
       ON CONFLICT(pubkey) DO UPDATE SET syncedSeq = excluded.syncedSeq
-      WHERE syncedSeq != excluded.syncedSeq
     `,
-      )
-      .run(pubkey, after);
+            )
+            .run(pubkey, after),
+        ),
+      );
     const result: HermesChannelSyncResult = {
       storeId: this.storeId,
       latestSeq: this.latestSeq(),
@@ -381,22 +519,31 @@ export class ChannelStore {
     return row && messageFromRow(row);
   }
 
-  reserveCreatedAt(pubkey: string, now: number): number {
-    return (
-      this.db
-        .prepare(
-          `UPDATE channel_client SET lastCreatedAt = max(lastCreatedAt + 1, ?) WHERE pubkey = ? RETURNING lastCreatedAt`,
-        )
-        .get(now, pubkey) as { lastCreatedAt: number }
-    ).lastCreatedAt;
+  reserveCreatedAt(pubkey: string, now: number): Promise<number> {
+    return this.admit(() =>
+      this.write(
+        () =>
+          (
+            this.db
+              .prepare(
+                `UPDATE channel_client SET lastCreatedAt = max(lastCreatedAt + 1, ?) WHERE pubkey = ? RETURNING lastCreatedAt`,
+              )
+              .get(now, pubkey) as { lastCreatedAt: number }
+          ).lastCreatedAt,
+      ),
+    );
   }
 
-  markRung(pubkey: string, seq: number): void {
-    this.db
-      .prepare(
-        "UPDATE channel_client SET rungSeq = max(rungSeq, ?) WHERE pubkey = ?",
-      )
-      .run(seq, pubkey);
+  async markRung(pubkey: string, seq: number): Promise<void> {
+    await this.admit(() =>
+      this.write(() =>
+        this.db
+          .prepare(
+            "UPDATE channel_client SET rungSeq = max(rungSeq, ?) WHERE pubkey = ?",
+          )
+          .run(seq, pubkey),
+      ),
+    );
   }
 
   async readFile(

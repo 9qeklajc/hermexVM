@@ -203,6 +203,8 @@ export class HermesChatClient {
   private transport: NostrClientTransport;
   private readonly config: HermesChatClientConfig;
   private reconnecting: Promise<void> | null = null;
+  /** Set by an explicit close(), after which this client never reconnects. */
+  private closed = false;
   private readonly historyRequests = new Map<
     string,
     Promise<HermesChatHistoryResult>
@@ -288,10 +290,13 @@ export class HermesChatClient {
     this.reconnecting ??= (async () => {
       const previous = this.mcpClient;
       await previous.close().catch(() => undefined);
+      this.assertOpen();
       const { mcpClient, transport } = this.createConnection(this.config);
       this.mcpClient = mcpClient;
       this.transport = transport;
       await mcpClient.connect(transport);
+      // close() may have run before this connection was ready to be closed.
+      if (this.closed) await mcpClient.close();
     })();
     try {
       await this.reconnecting;
@@ -300,7 +305,12 @@ export class HermesChatClient {
     }
   }
 
+  private assertOpen(): void {
+    if (this.closed) throw new Error("Hermes client is closed");
+  }
+
   async connect(): Promise<void> {
+    this.assertOpen();
     await this.mcpClient.connect(this.transport);
   }
 
@@ -316,6 +326,7 @@ export class HermesChatClient {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     await this.mcpClient.close();
   }
 
@@ -324,14 +335,17 @@ export class HermesChatClient {
     args: Record<string, unknown> = {},
     options?: RequestOptions,
   ): Promise<T> {
+    this.assertOpen();
     // ContextVM SDK 0.11.8 loses small direct responses when an MCP progress
     // token is present. Keep ordinary Hermes calls token-free; large history
     // payloads still need pagination before CEP-22 can be re-enabled safely.
-    const result = await this.mcpClient.callTool(
-      { name, arguments: args },
-      undefined,
-      options,
-    );
+    const result = await this.mcpClient
+      .callTool({ name, arguments: args }, undefined, options)
+      .catch((error: unknown) => {
+        // Closing fails in-flight calls with an error that looks retryable.
+        this.assertOpen();
+        throw error;
+      });
     if (result.isError) {
       const content = Array.isArray(result.content)
         ? (result.content as Array<{ type?: unknown; text?: unknown }>)

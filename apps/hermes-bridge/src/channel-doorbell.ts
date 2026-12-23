@@ -21,6 +21,11 @@ type ClientRetry = {
   retryAt: number;
 };
 
+/** Cut to whole code points, spreading only the part that can be kept. */
+function truncate(text: string, max: number): string {
+  return [...text.slice(0, max * 2)].slice(0, max).join("");
+}
+
 export class ChannelDoorbell {
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly retry = new Map<string, ClientRetry>();
@@ -82,7 +87,7 @@ export class ChannelDoorbell {
     state.controller = controller;
     try {
       // Persist the reservation before sending, including attempts accepted just before a crash.
-      const created_at = this.store.reserveCreatedAt(
+      const created_at = await this.store.reserveCreatedAt(
         pubkey,
         Math.floor(Date.now() / 1000),
       );
@@ -90,8 +95,8 @@ export class ChannelDoorbell {
         type: "hermex.channel",
         storeId: this.store.storeId,
         seq: message.seq,
-        title: message.sender || "Hermes",
-        body: [...message.text.slice(0, 400)].slice(0, 200).join(""),
+        title: truncate(message.sender || "Hermes", 256),
+        body: truncate(message.text, 200),
       };
       const content = nip44.v2.encrypt(
         JSON.stringify(body),
@@ -115,7 +120,7 @@ export class ChannelDoorbell {
           AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
         ]),
       });
-      if (!this.stopped) this.store.markRung(pubkey, message.seq);
+      if (!this.stopped) await this.store.markRung(pubkey, message.seq);
       this.retry.delete(pubkey);
     } catch {
       state.retryAt = Date.now() + state.delay;

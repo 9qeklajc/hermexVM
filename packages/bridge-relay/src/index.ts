@@ -42,6 +42,10 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
   private deliveryTimer?: ReturnType<typeof setInterval>;
   private stopDeliverySubscription?: () => void;
   private deliveryProbe?: { id: string; finish: (delivered: boolean) => void };
+  private deliveryPubkey?: string;
+  /** The relay set that last echoed a probe; every (re)build replaces it. */
+  private echoingRelays?: PoolInternals["relays"];
+  private inboundSinceProbe = false;
   private deliveryFailures = 0;
   private deliveryDegraded = false;
   private warnedInternalsMismatch = false;
@@ -68,10 +72,29 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
     await super.disconnect();
   }
 
+  override subscribe(
+    ...[filters, onEvent, onEose]: Parameters<ApplesauceRelayPool["subscribe"]>
+  ): Promise<() => void> {
+    return super.subscribe(
+      filters,
+      (event) => {
+        if (event.pubkey !== this.deliveryPubkey) this.inboundSinceProbe = true;
+        onEvent(event);
+      },
+      onEose,
+    );
+  }
+
+  /**
+   * Rebuild connected but deaf pools. Relays may legitimately refuse or not
+   * echo probes, so only pools that have echoed one since their last build
+   * can miss, and any other inbound event proves delivery too.
+   */
   async watchDelivery(
     signer: Pick<PrivateKeySigner, "signEvent">,
     pubkey: string,
   ): Promise<void> {
+    this.deliveryPubkey = pubkey;
     // Keep a long-lived subscription, so a fresh REQ cannot mask old subscriptions going deaf.
     this.stopDeliverySubscription = await this.subscribe(
       [{ kinds: [DELIVERY_PROBE_KIND], authors: [pubkey], "#p": [pubkey] }],
@@ -97,6 +120,7 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
       this.deliveryFailures = 0;
       return;
     }
+    let published = false;
     let delivered = false;
     try {
       const event = await signer.signEvent({
@@ -118,26 +142,33 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
         };
         this.deliveryProbe = { id: event.id, finish };
         // An OK alone is insufficient: only our subscription can confirm delivery.
-        void this.publish(event, { abortSignal: controller.signal }).catch(
+        void this.publish(event, { abortSignal: controller.signal }).then(
+          () => {
+            published = true;
+          },
           () => {
             if (this.deliveryProbe?.id === event.id) finish(false);
           },
         );
       });
     } catch {
-      // A failed probe is handled by the same hysteresis as a missing event.
+      // A probe that could not be signed says nothing about delivery.
     }
+    const inbound = this.inboundSinceProbe;
+    this.inboundSinceProbe = false;
     if (!this.deliveryTimer || !isConnected()) {
       this.deliveryFailures = 0;
       return;
     }
-    if (delivered) {
+    if (delivered) this.echoingRelays = pool?.relays;
+    if (delivered || inbound) {
       if (this.deliveryDegraded)
         console.log("[relay-watchdog] subscription delivery recovered");
       this.deliveryDegraded = false;
       this.deliveryFailures = 0;
       return;
     }
+    if (!published || this.echoingRelays !== pool?.relays) return;
     this.deliveryFailures += 1;
     if (!this.deliveryDegraded) {
       this.deliveryDegraded = true;
@@ -154,7 +185,6 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
       "[relay-watchdog] subscription self-check repeatedly failed; rebuilding pool",
     );
     this.lastWatchdogRebuildAt = Date.now();
-    this.deliveryFailures = 0;
     pool?.rebuild?.("watchdog-deaf");
   }
 
@@ -226,7 +256,6 @@ export class ResilientRelayPool extends ApplesauceRelayPool {
       `[relay-watchdog] ${connected}/${configured} relays connected for ${this.degradedChecks} checks (down: ${disconnected}); rebuilding pool`,
     );
     this.degradedChecks = 0;
-    this.deliveryFailures = 0;
     this.lastWatchdogRebuildAt = Date.now();
     pool.rebuild?.("watchdog-degraded");
   }

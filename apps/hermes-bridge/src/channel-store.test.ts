@@ -6,11 +6,13 @@ import {
   readlink,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ChannelStore } from "./channel-store.js";
@@ -69,7 +71,7 @@ afterEach(async () => {
       await closed;
     }),
   );
-  store?.close();
+  await store?.close();
   store = undefined;
   await rm(root, { recursive: true, force: true });
 });
@@ -91,9 +93,8 @@ describe("ChannelStore", () => {
     try {
       expect(reopened.storeId).toBe(store.storeId);
       expect(
-        reopened
-          .sync("phone", 0, 50)
-          .messages.map(({ id }) => id)
+        (await reopened.sync("phone", 0, 50)).messages
+          .map(({ id }) => id)
           .sort(),
       ).toEqual(["a", "b"]);
       expect((await stat(join(root, "channel"))).mode & 0o777).toBe(0o700);
@@ -104,36 +105,46 @@ describe("ChannelStore", () => {
         0o600,
       );
     } finally {
-      reopened.close();
+      await reopened.close();
     }
   }, 15_000);
 
   it("commits only one of two same-id writers already staging attachments", async () => {
     store = new ChannelStore(root);
-    const files = join(root, "channel/files");
-    const fifoA = join(root, "a");
-    const fifoB = join(root, "b");
-    execFileSync("mkfifo", [fifoA, fifoB]);
-    const a = runCli("send", "one", "--file", fifoA, "--id", "same");
-    const b = runCli("send", "two", "--file", fifoB, "--id", "same");
-    await waitFor(async () => (await readdir(files)).length === 2);
-    const reopened = new ChannelStore(root);
-    reopened.close();
-    expect(await readdir(files)).toHaveLength(2); // another process cannot reap a live copy
-    await Promise.all([writeFile(fifoA, "a"), writeFile(fifoB, "bb")]);
-    const results = await Promise.all([a.done, b.done]);
-    expect(results.map(({ code }) => code)).toEqual([0, 0]);
-    expect(results.map(({ stdout }) => JSON.parse(stdout))).toEqual([
-      { id: "same", seq: 1 },
-      { id: "same", seq: 1 },
-    ]);
-    expect(store.latestSeq()).toBe(1);
-    expect(await readdir(files)).toHaveLength(1);
-    const file = await store.readFile("same", 0, 0, 36 * 1024);
-    expect(["a", "bb"]).toContain(
-      Buffer.from(file.contentBase64, "base64").toString(),
-    );
-  }, 15_000);
+    const other = new ChannelStore(root);
+    try {
+      // Neither writer may copy before both have passed the initial id check.
+      let waiting = 2;
+      let release!: () => void;
+      const bothAdmitted = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const results = await Promise.all(
+        [store, other].map(async (writer, index) => {
+          const path = join(root, String(index));
+          await writeFile(path, "x".repeat(index + 1));
+          return writer.send(
+            { id: "same", from: "agent", text: String(index) },
+            async () => {
+              if (--waiting === 0) release();
+              await bothAdmitted;
+              return [{ path }];
+            },
+          );
+        }),
+      );
+      expect(results[0]).toEqual(results[1]);
+      expect(results[0]?.seq).toBe(1);
+      expect(store.latestSeq()).toBe(1);
+      expect(await readdir(join(root, "channel/files"))).toHaveLength(1);
+      const file = await store.readFile("same", 0, 0, 36 * 1024);
+      expect(Buffer.from(file.contentBase64, "base64").toString()).toBe(
+        "x".repeat(Number(results[0]?.text) + 1),
+      );
+    } finally {
+      await other.close();
+    }
+  });
 
   it("cleans failed and crash-abandoned copies without publishing a partial row", async () => {
     store = new ChannelStore(root);
@@ -148,25 +159,37 @@ describe("ChannelStore", () => {
       ]),
     ).rejects.toThrow("ENOENT");
     expect(await readdir(files)).toEqual([]);
-    const fifo = join(root, "blocked");
-    execFileSync("mkfifo", [fifo]);
-    const { child, done } = runCli(
-      "send",
-      "crash",
-      "--file",
-      source,
-      "--file",
-      fifo,
+    // The second path is read once the first file is copied: another opener must
+    // not reap the live copy, and then the writer crashes.
+    const script = `
+      const { ChannelStore } = await import(process.env.STORE_MODULE);
+      const root = process.env.STORE_ROOT;
+      await new ChannelStore(root).send(
+        { id: "crash", from: "agent", text: "" },
+        () => [{ path: process.env.SOURCE }, { get path() {
+          new ChannelStore(root);
+          process.kill(process.pid, "SIGKILL");
+        } }],
+      );
+    `;
+    const crashed = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      {
+        env: {
+          ...process.env,
+          STORE_MODULE: new URL("./channel-store.ts", import.meta.url).href,
+          STORE_ROOT: root,
+          SOURCE: source,
+        },
+      },
     );
-    await waitFor(async () => {
-      const [dir] = await readdir(files);
-      return Boolean(dir && (await readdir(join(files, dir))).includes("1"));
-    });
-    child.kill("SIGKILL");
-    expect((await done).signal).toBe("SIGKILL");
+    expect((await once(crashed, "close"))[1]).toBe("SIGKILL");
+    const [abandoned] = await readdir(files);
+    expect(await readdir(join(files, abandoned!))).toEqual(["0"]);
     expect(store.latestSeq()).toBe(0);
     const reopened = new ChannelStore(root);
-    reopened.close();
+    await reopened.close();
     expect(await readdir(files)).toEqual([]);
   }, 15_000);
 
@@ -190,12 +213,12 @@ describe("ChannelStore", () => {
     ).rejects.toThrow("256 KiB");
     for (const after of [0, 1, 2])
       expect(
-        store.sync("phone", after, 50).messages.map(({ seq }) => seq),
+        (await store.sync("phone", after, 50)).messages.map(({ seq }) => seq),
       ).toEqual([after + 1]);
-    expect(store.sync("phone", 4, 500).messages).toHaveLength(50);
-    expect(store.sync("phone", 54, 50).messages.map(({ seq }) => seq)).toEqual([
-      55,
-    ]);
+    expect((await store.sync("phone", 4, 500)).messages).toHaveLength(50);
+    expect(
+      (await store.sync("phone", 54, 50)).messages.map(({ seq }) => seq),
+    ).toEqual([55]);
     expect(store.clients()).toEqual([
       { pubkey: "phone", syncedSeq: 54, rungSeq: 0 },
     ]);
@@ -293,8 +316,8 @@ describe("hermex CLI", () => {
       });
       expect(alreadyPrinted?.files[0]?.path).toMatch(/^\//);
     }
-    store.sync("phone", 3, 50);
-    store.markRung("phone", 4);
+    await store.sync("phone", 3, 50);
+    await store.markRung("phone", 4);
     expect(JSON.parse((await runCli("status").done).stdout)).toEqual({
       storeId: store.storeId,
       latestSeq: 4,
@@ -317,4 +340,255 @@ describe("hermex CLI", () => {
       stderr: expect.stringMatching(/^ENOENT:[^\n]+\n$/),
     });
   }, 15_000);
+});
+
+describe("channel review regressions", () => {
+  it("rejects foreign ids even through the CLI shortcut and post-copy race", async () => {
+    store = new ChannelStore(root);
+    const reply = {
+      id: "owned",
+      from: "client" as const,
+      clientPubkey: "phone-a",
+      text: "private response",
+    };
+    await store.send(reply);
+    const cliResult = await runCli("send", "other", "--id", reply.id).done;
+    const collision = { ...reply, clientPubkey: "phone-b" };
+    const outcomes = await Promise.allSettled([
+      store.send(collision),
+      store.send({ ...collision, id: "racing" }, async () => {
+        await store!.send({ ...reply, id: "racing" });
+        throw new Error("upload expired");
+      }),
+      store.send({ ...collision, id: "commit-race" }, async () => {
+        await store!.send({ ...reply, id: "commit-race" });
+        return [];
+      }),
+    ]);
+    expect(cliResult).toMatchObject({
+      code: 1,
+      stdout: "",
+      stderr: expect.stringMatching(/different sender/i),
+    });
+    for (const outcome of outcomes) {
+      expect(outcome).toEqual({
+        status: "rejected",
+        reason: expect.objectContaining({
+          message: expect.stringMatching(/different sender/i),
+        }),
+      });
+    }
+    expect(await store.send({ ...reply, text: "ignore" })).toMatchObject({
+      id: reply.id,
+      text: reply.text,
+    });
+  });
+
+  it("rejects a FIFO without blocking and follows a symlink to a regular file", async () => {
+    const fifo = join(root, "blocked");
+    execFileSync("mkfifo", [fifo]);
+    const cli = runCli("send", "no", "--file", fifo);
+    const timer = setTimeout(() => cli.child.kill("SIGKILL"), 2_500);
+    try {
+      expect(await cli.done).toMatchObject({
+        code: 1,
+        stdout: "",
+        stderr: expect.stringMatching(/regular file/i),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    const original = join(root, "regular");
+    const link = join(root, "link.txt");
+    await writeFile(original, "contents");
+    await symlink(original, link);
+    expect((await runCli("send", "yes", "--file", link).done).code).toBe(0);
+  });
+
+  it("bounds ids, sender labels, display names, and number of attachments", async () => {
+    store = new ChannelStore(root);
+    const path = join(root, "attachment");
+    await writeFile(path, "contents");
+    const input = { id: "bounded", from: "agent" as const, text: "x" };
+    const outcomes = await Promise.allSettled([
+      store.send({ ...input, id: "i".repeat(129) }),
+      store.send({ ...input, id: "sender", sender: "s".repeat(65) }),
+      store.send({ ...input, id: "count" }, () =>
+        Array.from({ length: 21 }, () => ({ path })),
+      ),
+      store.send({ ...input, id: "name" }, () => [
+        { path, name: "🦦".repeat(64) },
+      ]),
+      store.send({ ...input, id: "mime" }, () => [
+        { path, mimeType: "x".repeat(4096) },
+      ]),
+    ]);
+    expect(outcomes.map(({ status }) => status)).toEqual(
+      Array(5).fill("rejected"),
+    );
+    expect(
+      await store.send({ ...input, from: "client", clientPubkey: "phone" }),
+    ).toMatchObject({ seq: 1 });
+    expect(Buffer.byteLength(JSON.stringify(store.replies(0)[0]))).toBeLessThan(
+      4 * 1024 * 1024,
+    );
+  });
+
+  it("records ownership in stores created before it existed", async () => {
+    await new ChannelStore(root).close();
+    const legacy = new DatabaseSync(join(root, "channel/channel.db"));
+    legacy.exec(`
+      ALTER TABLE channel_message DROP COLUMN clientPubkey;
+      INSERT INTO channel_message (id, "from", text, files, at)
+      VALUES ('old', 'client', 'old', '[]', 1);
+    `);
+    legacy.close();
+    store = new ChannelStore(root);
+    const input = { id: "old", from: "client" as const, text: "retry" };
+    expect(await store.send({ ...input, clientPubkey: "phone" })).toMatchObject(
+      { seq: 1, text: "old" },
+    );
+    const sent = await store.send({ ...input, id: "new", clientPubkey: "a" });
+    expect(sent).not.toHaveProperty("clientPubkey");
+    await expect(
+      store.send({ ...input, id: "new", clientPubkey: "b" }),
+    ).rejects.toThrow("different sender");
+  });
+
+  it("listens normally when --store matches", async () => {
+    store = new ChannelStore(root);
+    await store.send({ id: "reply", from: "client", text: "hello" });
+    const listener = runCli("listen", "--after", "0", "--store", store.storeId);
+    await waitFor(() => listener.stdout().includes("\n"));
+    expect(JSON.parse(listener.stdout())).toMatchObject({ id: "reply" });
+    expect(await runCli("listen", "--stroe", "x").done).toMatchObject({
+      code: 2,
+      stdout: "",
+    });
+  });
+
+  it("fails fast if listen opens the wrong store", async () => {
+    const wrong = runCli("listen", "--after", "100", "--store", "old-store");
+    const timer = setTimeout(() => wrong.child.kill("SIGKILL"), 2_500);
+    try {
+      expect(await wrong.done).toMatchObject({
+        code: 1,
+        stdout: "",
+        stderr: expect.stringMatching(/^[^\n]*store.*mismatch[^\n]*\n$/i),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  it("infers MIME types from attachments sent through hermex", async () => {
+    const types = {
+      "img.HeIC": "image/heic",
+      "img.webp": "image/webp",
+      "img.svg": "image/svg+xml",
+      "clip.mp4": "video/mp4",
+      "audio.m4a": "audio/mp4",
+      "audio.opus": "audio/opus",
+      "audio.ogg": "audio/ogg",
+      "book.pdf": "application/pdf",
+      "app.apk": "application/vnd.android.package-archive",
+      "file.zip": "application/zip",
+      "file.txt": "text/plain",
+      "file.md": "text/markdown",
+      "file.json": "application/json",
+      "file.csv": "text/csv",
+      "file.docx":
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "file.unknown-ext": "application/octet-stream",
+    };
+    const paths = Object.keys(types).map((name) => join(root, name));
+    await Promise.all(paths.map((path) => writeFile(path, "contents")));
+    expect(
+      (
+        await runCli(
+          "send",
+          "formats",
+          "--id",
+          "formats",
+          ...paths.flatMap((path) => ["--file", path]),
+        ).done
+      ).code,
+    ).toBe(0);
+    store = new ChannelStore(root);
+    expect(
+      Object.fromEntries(
+        store
+          .get("formats")!
+          .files.map(({ name, mimeType }) => [name, mimeType]),
+      ),
+    ).toEqual(types);
+  });
+
+  it("lets the bridge skip unchanged cursors and asynchronously retry busy writes", async () => {
+    store = new ChannelStore(root, "bridge");
+    await store.sync("phone", 0, 50);
+    const locker = new DatabaseSync(join(root, "channel/channel.db"));
+    locker.exec("BEGIN IMMEDIATE");
+    const unblock = setTimeout(() => locker.exec("ROLLBACK"), 400);
+    try {
+      const started = Date.now();
+      await store.sync("phone", 0, 50);
+      expect(Date.now() - started).toBeLessThan(180);
+      let timerFired = false;
+      const checkTimer = setTimeout(() => {
+        timerFired = true;
+      }, 25);
+      try {
+        expect(
+          await store.send({ id: "waits", from: "agent", text: "x" }),
+        ).toMatchObject({ seq: 1 });
+        expect(timerFired).toBe(true);
+        expect(Date.now() - started).toBeLessThan(2_000);
+      } finally {
+        clearTimeout(checkTimer);
+      }
+    } finally {
+      clearTimeout(unblock);
+      locker.close();
+    }
+  }, 8_000);
+
+  it("rejects new sends and drains a write admitted before shutdown", async () => {
+    store = new ChannelStore(root, "bridge");
+    const path = join(root, "attachment");
+    await writeFile(path, "contents");
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const write = store.send(
+      { id: "admitted", from: "agent", text: "x" },
+      async () => {
+        await waiting;
+        return [{ path }];
+      },
+    );
+    const outcome = Promise.allSettled([write]);
+    const closing = store.close();
+    let rejected: unknown;
+    try {
+      await store.send({ id: "too-late", from: "agent", text: "x" });
+    } catch (error) {
+      rejected = error;
+    }
+    release();
+    const [result] = await outcome;
+    await closing;
+    store = undefined;
+    expect(rejected).toMatchObject({
+      message: expect.stringMatching(/closing/i),
+    });
+    expect(result).toMatchObject({
+      status: "fulfilled",
+      value: { id: "admitted" },
+    });
+    store = new ChannelStore(root);
+    expect(store.get("admitted")?.files).toHaveLength(1);
+    expect(store.get("too-late")).toBeUndefined();
+  });
 });

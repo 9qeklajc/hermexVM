@@ -336,7 +336,7 @@ async function main(): Promise<void> {
     const uploadData = Buffer.from("phone attachment bytes");
     const upload = await within(
       "phone attachment upload",
-      client.uploadFile({ filename: "phone.heic", data: uploadData }),
+      client.uploadFile({ filename: "phone.odd_extension", data: uploadData }),
     );
     const reply = await within(
       "client channel reply",

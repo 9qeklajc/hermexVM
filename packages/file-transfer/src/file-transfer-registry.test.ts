@@ -522,6 +522,44 @@ describe("FileTransferRegistry", () => {
     }
   });
 
+  it("reaches a finished upload with any extension by its id", async () => {
+    const root = await mkdtemp(join(tmpdir(), "contexcgi-ft-owned-"));
+    try {
+      const registry = new FileTransferRegistry({ root });
+      const data = Buffer.from("phone data");
+      const { uploadId } = await registry.initUpload(
+        {
+          filename: "artifact.odd_extension",
+          sizeBytes: data.length,
+          sha256: sha256(data),
+          manifest: { metadata: { absolutePath: "/etc/passwd" } },
+        },
+        "phone",
+      );
+      await registry.uploadChunk(
+        {
+          uploadId,
+          index: 0,
+          totalChunks: 1,
+          contentBase64: data.toString("base64"),
+        },
+        "phone",
+      );
+      const { id } = await registry.finalizeUpload(uploadId, "phone");
+      expect(await registry.get(id)).toMatchObject({
+        filename: "artifact.odd_extension",
+        uploadedBy: "phone",
+        metadata: { absolutePath: join(root, id) },
+      });
+      await writeFile(join(root, "local.odd_extension"), "not uploaded");
+      expect(await registry.get("local.odd_extension")).toBeUndefined();
+      expect(await registry.delete(id)).toBe(true);
+      expect(await registry.get(id)).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("makes retried init and finalize idempotent", async () => {
     const root = await mkdtemp(join(tmpdir(), "contexcgi-ft-"));
     try {

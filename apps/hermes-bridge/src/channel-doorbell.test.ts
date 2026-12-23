@@ -1,5 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import {
   generateSecretKey,
@@ -38,8 +39,8 @@ it("emits both origins, rings only allowed clients for the newest agent message,
       new Set([phone]),
       rejected,
     );
-    store.sync(phone, 0, 50);
-    store.sync(other, 0, 50);
+    await store.sync(phone, 0, 50);
+    await store.sync(other, 0, 50);
     await store.send({ id: "old", from: "agent", text: "old" });
     const preview = "🦦".repeat(200);
     const newest = await store.send({
@@ -69,7 +70,7 @@ it("emits both origins, rings only allowed clients for the newest agent message,
     ).toBe(0);
     const previousAttempt = rejected.mock.calls[1]![0];
     doorbell.close();
-    store.close();
+    await store.close();
     store = new ChannelStore(root);
     const publish = vi.fn(async (event: NostrEvent) => {
       await accepted();
@@ -111,7 +112,7 @@ it("emits both origins, rings only allowed clients for the newest agent message,
       store.clients().find(({ pubkey }) => pubkey === other)?.rungSeq,
     ).toBe(0);
     doorbell.close();
-    store.close();
+    await store.close();
     store = new ChannelStore(root);
     doorbell = new ChannelDoorbell(
       store,
@@ -124,7 +125,59 @@ it("emits both origins, rings only allowed clients for the newest agent message,
     expect(accepted).toHaveBeenCalledOnce(); // no replay on restart; neither client row rang
   } finally {
     doorbell?.close();
-    store.close();
+    await store.close();
+    vi.useRealTimers();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("caps the title of a doorbell for a legacy row with an unbounded sender", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hermex-doorbell-title-"));
+  const senderKey = generateSecretKey();
+  const phoneKey = generateSecretKey();
+  const phone = getPublicKey(phoneKey);
+  const store = new ChannelStore(root);
+  const publish = vi.fn<(event: NostrEvent) => Promise<void>>(async () => {});
+  const doorbell = new ChannelDoorbell(
+    store,
+    new ActivityTracker(),
+    senderKey,
+    new Set([phone]),
+    publish,
+  );
+  vi.useFakeTimers();
+  try {
+    await store.sync(phone, 0, 50);
+    await store.send({ id: "legacy", from: "agent", text: "hi" });
+    const legacy = new DatabaseSync(join(root, "channel/channel.db"));
+    try {
+      legacy
+        .prepare("UPDATE channel_message SET sender = ?")
+        .run("🦦".repeat(300));
+    } finally {
+      legacy.close();
+    }
+    doorbell.close();
+    const running = new ChannelDoorbell(
+      store,
+      new ActivityTracker(),
+      senderKey,
+      new Set([phone]),
+      publish,
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(1_000);
+      const event = publish.mock.calls[0]![0];
+      const key = nip44.v2.utils.getConversationKey(phoneKey, event.pubkey);
+      expect(JSON.parse(nip44.v2.decrypt(event.content, key)).title).toBe(
+        "🦦".repeat(256),
+      );
+    } finally {
+      running.close();
+    }
+  } finally {
+    doorbell.close();
+    await store.close();
     vi.useRealTimers();
     await rm(root, { recursive: true, force: true });
   }

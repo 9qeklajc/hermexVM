@@ -38,9 +38,9 @@ export function registerChannelTools(
         limit: z.number().int().positive().default(50),
       },
     },
-    (args, extra) =>
+    async (args, extra) =>
       structured(
-        store.sync(requireClientPubkey(extra), args.after, args.limit),
+        await store.sync(requireClientPubkey(extra), args.after, args.limit),
       ),
   );
   server.registerTool(
@@ -57,7 +57,7 @@ export function registerChannelTools(
     async ({ id, text, fileIds }, extra) => {
       const pubkey = requireClientPubkey(extra);
       const message = await store.send(
-        { id, text, from: "client" },
+        { id, text, from: "client", clientPubkey: pubkey },
         async () => {
           const sources = [];
           for (const fileId of fileIds ?? []) {
