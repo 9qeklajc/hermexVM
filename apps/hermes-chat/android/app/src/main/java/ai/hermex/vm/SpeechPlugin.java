@@ -2,100 +2,197 @@ package ai.hermex.vm;
 
 import android.app.KeyguardManager;
 import android.content.Context;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
-import com.getcapacitor.*;
+
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 
-@CapacitorPlugin(name="SpeechOutput")
+/** Reads text aloud with the phone's own voices; all state lives on the main thread. */
+@CapacitorPlugin(name = "SpeechOutput")
 public class SpeechPlugin extends Plugin {
+    private static final long WATCH_MS = 2000;
+
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ArrayList<PluginCall> waiting = new ArrayList<>();
     private TextToSpeech engine;
     private AudioManager audio;
-    private boolean initialized, destroyed;
+    private boolean ready, destroyed;
     private PluginCall current;
+    /** Tells the callbacks of the current speech from those of an earlier one. */
     private long serial;
+    private boolean silent;
+
+    // Calls, alarms and other players stop the speech; a short notification
+    // sound only asks to be louder than us and does not.
     private final AudioManager.OnAudioFocusChangeListener focus = change -> {
-        if (change < 0) ui.post(() -> finish("stopped"));
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            ui.post(() -> finish("stopped"));
     };
-    private boolean installed(Voice v) {
-        return v.getFeatures() == null || !v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED);
-    }
+
+    // An engine that crashes reports nothing; do not leave the caller waiting.
+    private final Runnable watch = new Runnable() {
+        @Override public void run() {
+            if (current == null || engine == null) return;
+            boolean quiet = !engine.isSpeaking();
+            if (quiet && silent) { closeEngine(); finish("error"); return; }
+            silent = quiet;
+            ui.postDelayed(this, WATCH_MS);
+        }
+    };
+
     @PluginMethod public void listVoices(PluginCall call) {
         ui.post(() -> {
-            if (destroyed || initialized) { voices(call); return; }
+            if (destroyed || ready) { resolveVoices(call); return; }
             waiting.add(call);
             if (engine != null) return;
-            audio = (AudioManager)getContext().getSystemService(Context.AUDIO_SERVICE);
-            engine = new TextToSpeech(getContext(), status -> ui.post(() -> {
-                if (destroyed) return;
-                initialized = true;
-                if (status != TextToSpeech.SUCCESS) { engine.shutdown(); engine = null; }
-                else engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                    public void onStart(String id) {}
-                    public void onDone(String id) { callback(id, "done"); }
-                    public void onError(String id) { callback(id, "error"); }
-                    public void onStop(String id, boolean interrupted) { callback(id, "stopped"); }
-                });
-                for (PluginCall pending : waiting) voices(pending);
-                waiting.clear();
-            }));
+            engine = new TextToSpeech(getContext(), status -> ui.post(() -> opened(status)));
         });
     }
-    private void voices(PluginCall call) {
-        JSArray list = new JSArray();
-        Set<Voice> voices = engine == null ? null : engine.getVoices();
-        if (voices != null) for (Voice v : voices) if (installed(v)) {
-            JSObject row = new JSObject(); row.put("id", v.getName()); row.put("name", v.getName());
-            row.put("lang", v.getLocale().toLanguageTag()); row.put("offline", !v.isNetworkConnectionRequired()); list.put(row);
+
+    private void opened(int status) {
+        if (destroyed || engine == null) return;
+        if (status == TextToSpeech.SUCCESS) {
+            ready = true;
+            engine.setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+            engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override public void onStart(String id) {}
+                @Override public void onDone(String id) { report(id, "done"); }
+                @Override public void onError(String id) { report(id, "error"); }
+                @Override public void onStop(String id, boolean interrupted) { report(id, "stopped"); }
+            });
+        } else {
+            closeEngine(); // The next request tries again: an engine may be installed by then.
         }
-        JSObject result = new JSObject(); result.put("voices",list); call.resolve(result);
+        for (PluginCall call : waiting) resolveVoices(call);
+        waiting.clear();
     }
-    private void callback(String id, String status) {
-        ui.post(() -> { if (id != null && id.startsWith(serial + ":") && (!status.equals("done") || id.endsWith(":last"))) finish(status); });
+
+    private void closeEngine() {
+        if (engine != null) engine.shutdown();
+        engine = null;
+        ready = false;
     }
+
+    /** Installed voices, the best ones first. */
+    private List<Voice> voices() {
+        ArrayList<Voice> installed = new ArrayList<>();
+        if (!ready) return installed;
+        try {
+            Set<Voice> all = engine.getVoices();
+            if (all != null) for (Voice voice : all) {
+                Set<String> features = voice.getFeatures();
+                if (features == null || !features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))
+                    installed.add(voice);
+            }
+        } catch (RuntimeException broken) {
+            // Some engines fail here instead of returning nothing.
+        }
+        installed.sort((a, b) -> a.getQuality() != b.getQuality()
+            ? b.getQuality() - a.getQuality() : a.getName().compareTo(b.getName()));
+        return installed;
+    }
+
+    private void resolveVoices(PluginCall call) {
+        JSArray list = new JSArray();
+        for (Voice voice : voices()) {
+            JSObject row = new JSObject();
+            row.put("id", voice.getName());
+            row.put("name", voice.getName());
+            row.put("lang", voice.getLocale().toLanguageTag());
+            row.put("offline", !voice.isNetworkConnectionRequired());
+            list.put(row);
+        }
+        JSObject result = new JSObject();
+        result.put("voices", list);
+        call.resolve(result);
+    }
+
+    private void report(String id, String status) {
+        ui.post(() -> {
+            if (id == null || !id.startsWith(serial + ":")) return;
+            if (!status.equals("done") || id.endsWith(":last")) finish(status);
+        });
+    }
+
     private void finish(String status) {
         if (current == null) return;
-        PluginCall pending = current; current = null; serial++;
+        PluginCall call = current;
+        current = null;
+        serial++;
+        ui.removeCallbacks(watch);
         if (engine != null && !status.equals("done")) engine.stop();
         if (audio != null) audio.abandonAudioFocus(focus);
-        JSObject result = new JSObject(); result.put("result",status); pending.resolve(result);
+        JSObject result = new JSObject();
+        result.put("result", status);
+        call.resolve(result);
     }
+
     @PluginMethod public void speak(PluginCall call) {
         ui.post(() -> {
-            finish("stopped"); current = call;
-            KeyguardManager lock = (KeyguardManager)getContext().getSystemService(Context.KEYGUARD_SERVICE);
-            if (!MainActivity.inForeground() || lock.isKeyguardLocked()) { finish("stopped"); return; }
+            finish("stopped");
+            current = call;
+            KeyguardManager lock = (KeyguardManager) getContext().getSystemService(Context.KEYGUARD_SERVICE);
+            if (destroyed || !MainActivity.inForeground() || lock.isKeyguardLocked()) { finish("stopped"); return; }
             String text = call.getString("text", "");
-            Set<Voice> voices = engine == null ? null : engine.getVoices();
             Voice voice = null;
-            if (voices != null) for (Voice v : voices) if (v.getName().equals(call.getString("voiceId")) && installed(v)) voice = v;
-            if (voice == null || (voice.isNetworkConnectionRequired() && !call.getBoolean("allowNetwork",false)) || text.isEmpty() || engine.setVoice(voice) != TextToSpeech.SUCCESS || engine.setSpeechRate(call.getFloat("rate",1f)) != TextToSpeech.SUCCESS || audio.requestAudioFocus(focus,AudioManager.STREAM_MUSIC,AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { finish("error"); return; }
+            for (Voice candidate : voices())
+                if (candidate.getName().equals(call.getString("voiceId"))) voice = candidate;
+            if (text.isEmpty() || voice == null
+                || (voice.isNetworkConnectionRequired() && !call.getBoolean("allowNetwork", false))
+                || engine.setVoice(voice) != TextToSpeech.SUCCESS
+                || engine.setSpeechRate(call.getFloat("rate", 1f)) != TextToSpeech.SUCCESS) {
+                finish("error");
+                return;
+            }
+            if (audio == null) audio = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            // Refused during a phone call.
+            if (audio.requestAudioFocus(focus, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { finish("stopped"); return; }
             int limit = TextToSpeech.getMaxSpeechInputLength();
             for (int start = 0; start < text.length();) {
-                int end = Math.min(start + limit,text.length());
-                if (end < text.length()) {
-                    int space = text.lastIndexOf(' ', end - 1);
-                    if (space > start) end = space + 1;
-                    else if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
-                }
+                int end = SpeechText.pieceEnd(text, start, limit);
                 String id = serial + ":" + (end == text.length() ? "last" : start);
-                if (engine.speak(text.substring(start,end),TextToSpeech.QUEUE_ADD,null,id) != TextToSpeech.SUCCESS) { finish("error"); break; }
+                if (engine.speak(text.substring(start, end), TextToSpeech.QUEUE_ADD, null, id) != TextToSpeech.SUCCESS) {
+                    closeEngine(); // Its service is gone; the next request opens a new one.
+                    finish("error");
+                    return;
+                }
                 start = end;
             }
+            silent = false;
+            ui.postDelayed(watch, WATCH_MS);
         });
     }
-    @PluginMethod public void stop(PluginCall call) { ui.post(() -> { finish("stopped"); call.resolve(); }); }
+
+    @PluginMethod public void stop(PluginCall call) {
+        ui.post(() -> { finish("stopped"); call.resolve(); });
+    }
+
     @Override protected void handleOnPause() { ui.post(() -> finish("stopped")); }
-    @Override protected void handleOnDestroy() { ui.post(() -> {
-        destroyed = true; finish("stopped"); if (engine != null) engine.shutdown(); engine = null;
-        for (PluginCall call : waiting) voices(call); waiting.clear();
-    }); }
+
+    @Override protected void handleOnDestroy() {
+        ui.post(() -> {
+            destroyed = true;
+            finish("stopped");
+            closeEngine();
+            for (PluginCall call : waiting) resolveVoices(call);
+            waiting.clear();
+        });
+    }
 }
