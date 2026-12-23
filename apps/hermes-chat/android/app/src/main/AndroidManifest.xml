@@ -82,6 +82,7 @@
          targetSdk 30+, so the camera silently falls back to the document
          picker ("Media capture intent could not be launched"). -->
     <queries>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
         <intent>
             <action android:name="android.media.action.IMAGE_CAPTURE" />
         </intent>
