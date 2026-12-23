@@ -1,0 +1,12 @@
+name: hermes-channel
+kind: platform
+label: Hermex
+version: 0.1.0
+description: Send and receive messages on a phone running Hermes Chat via the local hermex CLI.
+optional_env:
+  - name: HERMEX_CLI
+    description: Path to the hermex executable (defaults to hermex on PATH)
+    password: false
+  - name: HERMEX_HOME_CHANNEL
+    description: Home chat label for the single phone channel (defaults to phone)
+    password: false
