@@ -1594,7 +1594,8 @@ export function ChatScreen({
             ref={composerRef}
             rows={1}
             enterKeyHint="enter"
-            placeholder={`Message ${agentName}…`}
+            aria-label={`Message ${agentName}`}
+            placeholder="Message…"
             value={input}
             onChange={(event) => setInput(event.target.value)}
           />
