@@ -1311,7 +1311,8 @@ export function parseHermesActivityChunk(chunk: string): HermesActivityEvent[] {
 }
 
 // ---------------------------------------------------------------------------
-// Agent channel — a durable, ordered inbox shared by local agents and the app.
+// Agent channels — a durable, ordered inbox shared by local agents and the app,
+// divided into channels: topics, each with its own Hermes conversation.
 // Sync is cursor-based, so nothing depends on the phone being online. See
 // docs/agent-channel.md.
 // ---------------------------------------------------------------------------
@@ -1319,6 +1320,26 @@ export function parseHermesActivityChunk(chunk: string): HermesActivityEvent[] {
 export const HERMES_CHANNEL_SYNC_TOOL_NAME = "hermes.channel.sync";
 export const HERMES_CHANNEL_SEND_TOOL_NAME = "hermes.channel.send";
 export const HERMES_CHANNEL_FILE_TOOL_NAME = "hermes.channel.file";
+export const HERMES_CHANNEL_SAVE_TOOL_NAME = "hermes.channel.save";
+
+/** The built-in channel, shown as "Main". It cannot be changed or archived. */
+export const HERMES_MAIN_CHANNEL_ID = "phone";
+/** Lower-case letters, digits and hyphens, at most 32 characters. */
+export const HERMES_CHANNEL_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const HERMES_CHANNEL_NAME_CHARS = 64;
+export const HERMES_CHANNEL_PURPOSE_CHARS = 500;
+
+/** A topic with its own Hermes conversation; not an agent or a profile. */
+export type HermesChannel = {
+  id: string;
+  name: string;
+  /** One or two sentences the agent gets as context; may be empty. */
+  purpose: string;
+  createdAt: number;
+  createdBy: "user" | "agent";
+  /** Set while the channel is archived: history stays, new messages fail. */
+  archivedAt?: number;
+};
 
 export type HermesChannelFile = {
   /** Original filename, for display and saving. */
@@ -1334,6 +1355,8 @@ export type HermesChannelMessage = {
   /** Sender-chosen idempotency key. */
   id: string;
   from: "agent" | "client";
+  /** Channel id; absent on older bridges, which only have the main channel. */
+  channel?: string;
   /** Display name of the sending agent, when it gave one. */
   sender?: string;
   /** Markdown; may be empty when files are attached. */
@@ -1344,13 +1367,20 @@ export type HermesChannelMessage = {
   at: number;
 };
 
-/** The Hermes gateway's own state for the channel conversation. */
+/** The Hermes gateway's own state for one channel's conversation. */
 export type HermesChannelAgent = {
   /** Model and provider slug of the next turn; absent when not known. */
   model?: string;
   provider?: string;
   /** A turn is running, so Hermes refuses `/model` until it ends or `/stop`. */
   busy: boolean;
+};
+
+export type HermesChannelSyncInput = {
+  after: number;
+  limit?: number;
+  /** The last `channelsSeq`, 0 at first. */
+  channelsAfter?: number;
 };
 
 export type HermesChannelSyncResult = {
@@ -1360,12 +1390,33 @@ export type HermesChannelSyncResult = {
   messages: HermesChannelMessage[];
   /** Highest seq in the store; keep syncing until the cursor reaches it. */
   latestSeq: number;
-  /** Absent when no Hermes gateway serves the channel, and on older bridges. */
+  /** State of the main channel. Absent when no Hermes gateway serves it. */
   agent?: HermesChannelAgent;
+  /** State by channel id, for each conversation that exists. */
+  agents?: Record<string, HermesChannelAgent>;
+  /**
+   * Channels created or changed after `channelsAfter`; sync again until there
+   * are none. Channels are never deleted.
+   */
+  channels?: HermesChannel[];
+  /** Cursor for `channels`; absent on bridges with the main channel only. */
+  channelsSeq?: number;
 };
+
+/** Creates the channel if the id is new, else changes the given fields. */
+export type HermesChannelSaveInput = {
+  id: string;
+  name?: string;
+  purpose?: string;
+  archived?: boolean;
+};
+
+export type HermesChannelSaveResult = { channel: HermesChannel };
 
 export type HermesChannelSendInput = {
   id: string;
+  /** Default: the main channel. */
+  channel?: string;
   text: string;
   /** Ids of files already uploaded with contexcgi.fileTransfer.upload.*. */
   fileIds?: string[];
@@ -1387,6 +1438,8 @@ export type HermesChannelDoorbell = {
   type: "hermex.channel";
   storeId: string;
   seq: number;
+  /** Channel id; absent on older bridges. */
+  channel?: string;
   title: string;
   body: string;
 };
