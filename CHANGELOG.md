@@ -5,6 +5,7 @@
 - Agent channel: a durable inbox between local agents and the app. Agents send text and files with `hermex send` or Hermes `send_message`; an Android background service notifies while the app is closed. See `docs/agent-channel.md`.
 - The channel shows the conversation's current model and switches it from the model picker. Model search now matches words in any order, across provider and model names.
 - Several channels: topics with a name, a purpose and their own Hermes conversation, created in the app or with `hermex channel create`. The app starts at the channels; Hermes profiles have their own Agents section.
+- Channels have the composer and message actions of the agent chat: record a voice message, long-press any message to copy or reply, and keep an unsent draft per channel until the app closes. Upload and recording notices no longer leave a narrow screen on the left, in both chats.
 
 ## [0.1.4]
 

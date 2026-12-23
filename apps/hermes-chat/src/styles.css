@@ -1694,8 +1694,8 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  /* Anchors the WhatsApp-style attach menu that pops above the composer. */
-  position: relative;
+  /* Not positioned: the attach menu and the notices span the composer field.
+     From the button they would leave a 360px screen on the left. */
 }
 
 .file-button:disabled {
