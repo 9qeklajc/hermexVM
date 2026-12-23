@@ -7,9 +7,11 @@ import mimetypes
 import os
 import random
 import re
+import shlex
 import shutil
 import tempfile
 import time
+from collections import defaultdict
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,7 +35,7 @@ except ImportError:  # Older Hermes versions do not track returned-but-uncommitt
 
 logger = logging.getLogger(__name__)
 
-_CHAT_ID = "phone"
+_MAIN_CHANNEL = "phone"  # Hermes chat id = channel id, so each channel is its own conversation.
 _CLI_TIMEOUT = 30.0
 _LISTENER_LIMIT = 4 * 1024 * 1024  # JSON escaping can expand a 300 KiB text payload.
 _RECORD_SEQ_PREFIX = re.compile(rb'^\s*\{\s*"seq"\s*:\s*([0-9]{1,16})\s*[,}]')
@@ -107,9 +109,11 @@ async def _discard_overlong_line(reader: asyncio.StreamReader, consumed: int) ->
             return int(match[1]) if match else None
 
 
-async def _send_cli(text: str, paths: list[str], *, sender: str = "hermes") -> dict:
+async def _send_cli(channel: str, text: str, paths: list[str], *, sender: str = "hermes") -> dict:
     command = _cli_command()
     args = ["send", "-"]
+    if channel != _MAIN_CHANNEL:  # The default, which a CLI from before channels also understands.
+        args.append(f"--channel={channel}")
     for path in paths:
         args.extend(("--file", os.path.abspath(path)))
     if sender:
@@ -152,10 +156,14 @@ class HermexAdapter(BasePlatformAdapter):
     def __init__(self, config: PlatformConfig):
         super().__init__(config=config, platform=Platform("hermex"))
         self._cursor_path = get_hermes_home() / "plugin-data" / "hermes-channel" / "cursor.json"
-        self._chat_id = config.home_channel.chat_id if config.home_channel else _CHAT_ID
+        self._channel_names = {_MAIN_CHANNEL: "Main"}
         self._listener: asyncio.Task | None = None
-        self._failed_record: tuple[str, int] | None = None
-        self._dispatch_failures = 0
+        # One reader and one cursor serve every channel. Messages are handed over in order within a channel and
+        # independently between channels, so the position is the last seq before which nothing is outstanding.
+        self._read: tuple[str, int] | None = None
+        self._outstanding: set[int] = set()
+        self._handovers: set[asyncio.Task] = set()
+        self._channel_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)  # Waiters are served in order.
         self._position: tuple[str, int] | None = None  # Handed to Hermes; the saved cursor may lag behind.
         self._unsaved_cursor: tuple[str, int] | None = None
         self._cursor_retry: asyncio.Task | None = None
@@ -176,10 +184,12 @@ class HermexAdapter(BasePlatformAdapter):
         return True
 
     async def _stop_listener(self) -> None:
-        for task in (self._listener, self._cursor_retry):
-            if task is not None:
-                task.cancel()
-                await asyncio.wait({task})  # Never raises the task's own failure into Hermes's teardown.
+        # The listener first, as it starts the others.
+        for tasks in ({self._listener}, self._handovers, {self._cursor_retry}):
+            if tasks := {task for task in tasks if task is not None}:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.wait(tasks)  # Never raises a task's own failure into Hermes's teardown.
         self._listener = self._cursor_retry = None
 
     async def cancel_background_tasks(self) -> None:
@@ -192,7 +202,7 @@ class HermexAdapter(BasePlatformAdapter):
         await self._stop_listener()
         if self._unsaved_cursor is not None:
             self._write_cursor()
-        self._position = self._unsaved_cursor = None  # A reconnect resumes from the saved cursor.
+        self._read = self._position = self._unsaved_cursor = None  # A reconnect resumes from the saved cursor.
 
     def _write_cursor(self) -> bool:
         store_id, seq = self._unsaved_cursor
@@ -237,8 +247,8 @@ class HermexAdapter(BasePlatformAdapter):
         store_id, latest = status.get("storeId"), status.get("latestSeq")
         if not isinstance(store_id, str) or not store_id or not _is_seq(latest):
             raise HermexCLIError("hermex status returned an invalid storeId or latestSeq")
-        if self._position is not None and self._position[0] == store_id:
-            return self._position
+        if self._read is not None and self._read[0] == store_id:
+            return self._read
         try:
             cursor = json.loads(self._cursor_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -253,7 +263,8 @@ class HermexAdapter(BasePlatformAdapter):
             first_run = cursor is None and self._position is None
             self._position = (store_id, latest if first_run else 0)
             self._save_cursor(*self._position)
-        return self._position
+        self._read, self._outstanding = self._position, set()
+        return self._read
 
     async def _supervise_listener(self, command: str) -> None:
         delay = _BACKOFF_INITIAL
@@ -284,6 +295,8 @@ class HermexAdapter(BasePlatformAdapter):
                                    next_seq if next_seq is not None else "unknown")
                     if next_seq is None or next_seq <= seq:
                         continue
+                    self._read = (store_id, next_seq)
+                    await self._advance(store_id, self._outstanding)
                 else:
                     record = json.loads(line)
                     next_seq = record["seq"]
@@ -291,8 +304,8 @@ class HermexAdapter(BasePlatformAdapter):
                         raise HermexCLIError("hermex listen returned an invalid seq")
                     if next_seq <= seq:
                         continue
-                    await self._dispatch_or_retry(record, store_id, next_seq)
-                await self._checkpoint(store_id, next_seq)
+                    self._read = (store_id, next_seq)
+                    self._hand_over(record, next_seq)
                 seq = next_seq
         except asyncio.IncompleteReadError as exc:
             if exc.partial:
@@ -310,27 +323,52 @@ class HermexAdapter(BasePlatformAdapter):
                         process.kill()
                     await drain
 
-    async def _dispatch_or_retry(self, record: dict, store_id: str, seq: int) -> None:
-        key = (store_id, seq)
-        try:
-            await self._dispatch(record)
-        except Exception as exc:
-            if key != self._failed_record:
-                self._failed_record = key
-                self._dispatch_failures = 0
-            self._dispatch_failures += 1
-            if self._dispatch_failures < 3:
-                raise HermexCLIError(f"dispatch failed for seq {seq} ({type(exc).__name__}); retrying") from None
-            logger.error("[hermex] Skipping seq %d after three dispatch failures (%s)", seq, type(exc).__name__)
-        self._failed_record = None
-        self._dispatch_failures = 0
+    def _hand_over(self, record: dict, seq: int) -> None:
+        """Give Hermes the message without waiting: a channel that is slow to take one must not hold up the others."""
+        self._outstanding.add(seq)
+        task = asyncio.create_task(self._dispatch_in_order(record, seq, self._read[0], self._outstanding))
+        self._handovers.add(task)
+        task.add_done_callback(self._handovers.discard)
+
+    async def _dispatch_in_order(self, record: dict, seq: int, store_id: str, outstanding: set[int]) -> None:
+        async with self._channel_locks[record.get("channel") or _MAIN_CHANNEL]:
+            await self._dispatch_or_skip(record, seq)
+        outstanding.discard(seq)
+        await self._advance(store_id, outstanding)
+
+    async def _dispatch_or_skip(self, record: dict, seq: int) -> None:
+        delay = _BACKOFF_INITIAL
+        for attempt in range(3):
+            try:
+                return await self._dispatch(record)
+            except Exception as exc:
+                if attempt == 2:
+                    logger.error("[hermex] Skipping seq %d after three dispatch failures (%s)", seq, type(exc).__name__)
+                    return
+                logger.warning("[hermex] Dispatch failed for seq %d (%s); retrying", seq, type(exc).__name__)
+            await asyncio.sleep(delay + random.uniform(0, delay / 4))
+            delay *= 2
+
+    async def _advance(self, store_id: str, outstanding: set[int]) -> None:
+        if outstanding is not self._outstanding or self._position is None:
+            return  # The store changed or the adapter disconnected.
+        seq = min(outstanding) - 1 if outstanding else self._read[1]
+        if seq > self._position[1]:
+            await self._checkpoint(store_id, seq)
 
     async def _dispatch(self, record: dict) -> None:
         message_id, text = record["id"], record["text"]
         timestamp = datetime.fromtimestamp(record["at"] / 1000, tz=timezone.utc)
+        channel = record.get("channel") or _MAIN_CHANNEL
+        name, prompt = record.get("channelName"), None
+        if name:
+            self._channel_names[channel] = name
+            prompt = f'This conversation is the Hermex channel "{name}" (id: {channel}).'
+            if purpose := record.get("channelPurpose"):
+                prompt += f" Its purpose: {purpose}"
         source = self.build_source(
-            chat_id=self._chat_id, chat_name="Hermex Phone", chat_type="dm",
-            user_id=_CHAT_ID, user_name="Phone", message_id=message_id,
+            chat_id=channel, chat_name=self._channel_names.get(channel, channel), chat_type="dm",
+            user_id=_MAIN_CHANNEL, user_name="Phone", message_id=message_id,
         )
         media = []
         if record["files"]:
@@ -346,32 +384,32 @@ class HermexAdapter(BasePlatformAdapter):
         await self.handle_message(MessageEvent(
             text=text, message_type=message_type, source=source, message_id=message_id,
             raw_message=record, timestamp=timestamp, media_urls=media_urls, media_types=media_types,
-            media_filenames=media_filenames, media_text_inlined=[False] * len(media),
+            channel_prompt=prompt, media_filenames=media_filenames, media_text_inlined=[False] * len(media),
         ))
 
-    async def _send(self, text: str, paths: list[str]) -> SendResult:
+    async def _send(self, chat_id: str, text: str, paths: list[str]) -> SendResult:
         try:
-            receipt = await _send_cli(text, paths)
+            receipt = await _send_cli(chat_id, text, paths)
         except HermexCLIError as exc:
             return SendResult(success=False, error=str(exc))
         return SendResult(success=True, message_id=receipt["id"], raw_response=receipt)
 
     async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
-        return await self._send(content, [])
+        return await self._send(chat_id, content, [])
 
     async def send_document(self, chat_id, file_path, caption=None, file_name=None, reply_to=None, metadata=None,
                             **kwargs) -> SendResult:
-        return await self._send(caption or "", [file_path])
+        return await self._send(chat_id, caption or "", [file_path])
 
     async def send_image_file(self, chat_id, image_path, caption=None, reply_to=None, metadata=None,
                               **kwargs) -> SendResult:
-        return await self._send(caption or "", [image_path])
+        return await self._send(chat_id, caption or "", [image_path])
 
     async def send_video(self, chat_id, video_path, caption=None, reply_to=None, metadata=None, **kwargs) -> SendResult:
-        return await self._send(caption or "", [video_path])
+        return await self._send(chat_id, caption or "", [video_path])
 
     async def send_voice(self, chat_id, audio_path, caption=None, reply_to=None, metadata=None, **kwargs) -> SendResult:
-        return await self._send(caption or "", [audio_path])
+        return await self._send(chat_id, caption or "", [audio_path])
 
     async def send_image(self, chat_id, image_url, caption=None, reply_to=None, metadata=None) -> SendResult:
         try:
@@ -381,19 +419,19 @@ class HermexAdapter(BasePlatformAdapter):
             path = await cache_image_from_url(image_url, ext=ext)
         except Exception as exc:
             return SendResult(success=False, error=f"Could not download image for hermex: {exc}")
-        return await self._send(caption or "", [path])
+        return await self._send(chat_id, caption or "", [path])
 
     async def send_animation(self, chat_id, animation_url, caption=None, reply_to=None, metadata=None) -> SendResult:
         return await self.send_image(chat_id, animation_url, caption=caption, reply_to=reply_to, metadata=metadata)
 
     async def get_chat_info(self, chat_id: str) -> dict:
-        return {"name": "Hermex Phone", "type": "dm", "chat_id": chat_id}
+        return {"name": self._channel_names.get(chat_id, chat_id), "type": "dm", "chat_id": chat_id}
 
 
 async def _standalone_send(pconfig, chat_id, message, *, thread_id=None,
                            media_files: list[tuple[str, bool]] | None = None, force_document=False) -> dict:
     try:
-        receipt = await _send_cli(message, [path for path, _ in media_files or []])
+        receipt = await _send_cli(chat_id, message, [path for path, _ in media_files or []])
     except HermexCLIError as exc:
         return {"error": str(exc)}
     return {"success": True, "platform": "hermex", "chat_id": chat_id, "message_id": receipt["id"],
@@ -401,7 +439,19 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None,
 
 
 def _home_channel() -> dict:
-    return seed_extra_from_env((), home_env="HERMEX_HOME_CHANNEL", home_default=_CHAT_ID)
+    return seed_extra_from_env((), home_env="HERMEX_HOME_CHANNEL", home_default=_MAIN_CHANNEL)
+
+
+_PLATFORM_HINT = """\
+You can send Markdown and attach any file up to 256 MiB per file. The user talks to you in channels: topics that each \
+have their own conversation. Your answer goes to the channel of the message you answer.
+You are the orchestrator in every channel. Answer simple requests yourself. Hire helpers for work that takes minutes \
+or splits into parallel parts: delegate_task for short work, kanban tasks for long work or work for another profile. \
+Tell the user at once what you started, then end your turn; results come back to this channel, so report them here.
+Create a channel only when the user asks, or for a separate purpose that lasts: \
+`{hermex} channel create "NAME" --purpose "ONE OR TWO SENTENCES"` prints its id, and `{hermex} channel list` shows \
+the existing ones. Write to another channel with send_message(target="hermex:ID"). Channels are topics, not agents \
+or profiles."""
 
 
 def register(ctx) -> None:
@@ -411,5 +461,5 @@ def register(ctx) -> None:
         env_enablement_fn=_home_channel, cron_deliver_env_var="HERMEX_HOME_CHANNEL",
         standalone_sender_fn=_standalone_send, standalone_send=StandaloneSendPolicy(media=True),
         target_ref_syntax_fn=parse_nonempty,
-        platform_hint="You can send Markdown and attach any file up to 256 MiB per file.",
+        platform_hint=_PLATFORM_HINT.format(hermex=shlex.quote(_cli_command())),
     )

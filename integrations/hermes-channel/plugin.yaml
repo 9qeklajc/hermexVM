@@ -8,5 +8,5 @@ optional_env:
     description: Path to the hermex executable (defaults to hermex on PATH)
     password: false
   - name: HERMEX_HOME_CHANNEL
-    description: Home chat label for the single phone channel (defaults to phone)
+    description: Channel id for messages without an explicit target (defaults to phone, the main channel)
     password: false
