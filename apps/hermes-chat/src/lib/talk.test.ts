@@ -5,12 +5,13 @@ import {
   idleTalk,
   OFFLINE_GRACE_MS,
   reduceTalk,
-  SPOKEN_MARK,
+  SLOW_MS,
   TalkError,
   talkLanguage,
   TalkSession,
   WORKING_NOTE_MS,
   type TalkEvent,
+  type TalkJob,
   type TalkPhase,
   type TalkState,
   type TalkTurn,
@@ -22,11 +23,14 @@ const PHASES: TalkPhase[] = [
   "listening",
   "transcribing",
   "sending",
+  "holding",
   "waiting",
   "speaking",
   "paused",
   "error",
 ];
+
+const LIVE = PHASES.slice(1, 7);
 
 describe("reduceTalk", () => {
   const turn = 3;
@@ -39,14 +43,18 @@ describe("reduceTalk", () => {
     [{ type: "speechEnded", turn }, { listening: "transcribing" }],
     [{ type: "transcribed", turn, text: "hi" }, { transcribing: "sending" }],
     [{ type: "transcribed", turn, text: "" }, { transcribing: "error" }],
-    [{ type: "accepted", turn }, { sending: "waiting" }],
+    [{ type: "held", turn }, { sending: "holding" }],
+    [
+      { type: "accepted", turn },
+      { sending: "waiting", holding: "waiting" },
+    ],
     [
       { type: "answered", turn, text: "yes" },
-      { sending: "speaking", waiting: "speaking" },
+      { sending: "speaking", holding: "speaking", waiting: "speaking" },
     ],
     [
       { type: "answered", turn, text: " " },
-      { sending: "error", waiting: "error" },
+      { sending: "error", holding: "error", waiting: "error" },
     ],
     [{ type: "spoken", turn }, { speaking: "listening" }],
     [{ type: "interrupted", turn }, { speaking: "listening" }],
@@ -62,7 +70,7 @@ describe("reduceTalk", () => {
     });
 
   it("ends, pauses and fails from every live phase", () => {
-    for (const phase of PHASES.slice(1, 6)) {
+    for (const phase of LIVE) {
       expect(reduceTalk(at(phase), { type: "stop" }).phase).toBe("idle");
       expect(reduceTalk(at(phase), { type: "pause" }).phase).toBe("paused");
       expect(
@@ -91,12 +99,13 @@ function later<T>() {
 }
 const settle = () => vi.advanceTimersByTimeAsync(0);
 
-function setup() {
+function setup({ once = false, job = null as TalkJob | null } = {}) {
   const records: ReturnType<typeof later<string>>[] = [];
   const texts: ReturnType<typeof later<string>>[] = [];
   const answers: (ReturnType<typeof later<string>> & { turn: TalkTurn })[] = [];
   const spoken: { text: string; end: (result: SpeakResult) => void }[] = [];
   const phases: TalkPhase[] = [];
+  let upload!: (percent: number) => void;
   let microphone = false;
   let speaker = false;
   const speech = {
@@ -117,6 +126,8 @@ function setup() {
   };
   const io = {
     speech,
+    once,
+    keep: vi.fn<(job: TalkJob | null) => void>(),
     language: "en" as const,
     record: vi.fn((signal: AbortSignal, opened: () => void) => {
       expect(speaker).toBe(false);
@@ -127,16 +138,21 @@ function setup() {
       records.push(record);
       return record.promise.finally(() => (microphone = false));
     }),
-    transcribe: vi.fn(() => {
+    transcribe: vi.fn((_clip: string, _signal: AbortSignal, uploaded) => {
+      upload = uploaded;
       texts.push(later<string>());
       return texts.at(-1)!.promise;
     }),
-    ask: vi.fn((_text: string, turn: TalkTurn) => {
+    ask: vi.fn((_job: TalkJob, turn: TalkTurn) => {
       answers.push({ ...later<string>(), turn });
       return answers.at(-1)!.promise;
     }),
   };
-  const talk = new TalkSession<string>(io, ({ phase }) => phases.push(phase));
+  const talk = new TalkSession<string>(
+    io,
+    ({ phase }) => phases.push(phase),
+    job,
+  );
   /** Drive the first turn until `phase`. */
   const until = async (phase: TalkPhase) => {
     talk.start();
@@ -167,6 +183,7 @@ function setup() {
     phases,
     until,
     live,
+    upload: (percent: number) => upload(percent),
   };
 }
 
@@ -174,10 +191,13 @@ beforeEach(() => void vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 describe("TalkSession", () => {
-  it("repeats the loop, sends each turn once and marks it as spoken", async () => {
+  it("repeats the loop and sends each turn once", async () => {
     const t = setup();
     await t.until("speaking");
-    expect(t.io.ask.mock.calls[0]![0]).toBe(`${SPOKEN_MARK}hello`);
+    expect(t.io.ask.mock.calls[0]![0]).toEqual({
+      transcript: "hello",
+      sent: false,
+    });
     expect(t.spoken.map(({ text }) => text)).toEqual(["Hi there."]);
     expect(t.live()).toBe(false);
     expect(t.io.record).toHaveBeenCalledTimes(1);
@@ -198,7 +218,7 @@ describe("TalkSession", () => {
     expect(t.live()).toBe(false);
   });
 
-  it.each(PHASES.slice(1, 6))(
+  it.each(LIVE.filter((phase) => phase !== "holding"))(
     "going to the background while %s releases everything for good",
     async (phase) => {
       const t = setup();
@@ -291,6 +311,103 @@ describe("TalkSession", () => {
       expect(t.live()).toBe(false);
     },
   );
+
+  it("keeps the recording when recognising fails, and never sends twice", async () => {
+    const t = setup();
+    await t.until("transcribing");
+    t.upload(40);
+    expect(t.talk.state).toMatchObject({ percent: 40, slow: false });
+    await vi.advanceTimersByTimeAsync(SLOW_MS);
+    expect(t.talk.state.slow).toBe(true);
+    // Slow is not stuck: only a time without progress ends it.
+    for (let percent = 41; percent < 50; percent++) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      t.upload(percent);
+    }
+    expect(t.talk.state.phase).toBe("transcribing");
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(t.talk.state).toMatchObject({ problem: "timeout", retry: true });
+    expect(t.io.transcribe.mock.calls[0]![1].aborted).toBe(true);
+
+    t.talk.retry();
+    t.talk.retry();
+    await settle();
+    expect(t.io.record).toHaveBeenCalledTimes(1);
+    expect(t.io.transcribe.mock.calls.map(([clip]) => clip)).toEqual([
+      "clip",
+      "clip",
+    ]);
+    t.texts[0]!.resolve("late");
+    t.texts[1]!.resolve("hello");
+    await settle();
+    expect(t.io.ask).toHaveBeenCalledTimes(1);
+    expect(t.talk.state).toMatchObject({ transcript: "hello", retry: false });
+    t.talk.stop();
+  });
+
+  it("offers nothing to send again after silence", async () => {
+    const t = setup();
+    await t.until("transcribing");
+    t.texts[0]!.resolve("");
+    await settle();
+    t.talk.retry();
+    expect(t.talk.state).toMatchObject({ phase: "error", retry: false });
+  });
+
+  it("keeps a message until it is answered, and resumes it", async () => {
+    const t = setup();
+    await t.until("sending");
+    t.answers[0]!.turn.held();
+    expect(t.talk.state.phase).toBe("holding");
+    await vi.advanceTimersByTimeAsync(WORKING_NOTE_MS);
+    expect(t.spoken[0]!.text).toMatch(/still working/);
+    t.talk.stop();
+    const job = t.io.keep.mock.calls.at(-1)![0]!;
+    expect(job.transcript).toBe("hello");
+
+    const next = setup({ job });
+    next.talk.resume();
+    await settle();
+    expect(next.io.record).not.toHaveBeenCalled();
+    expect(next.io.ask.mock.calls[0]![0]).toBe(job);
+    expect(next.talk.state.transcript).toBe("hello");
+    next.answers[0]!.resolve("Hi.");
+    await settle();
+    expect(next.talk.state.phase).toBe("speaking");
+    expect(next.io.keep).toHaveBeenLastCalledWith(null);
+    next.talk.stop();
+  });
+
+  it.each([
+    [false, "earlier\nhello"],
+    [true, "hello"],
+  ])(
+    "adds new words to an earlier message only if it is unsent (%s)",
+    async (sent, transcript) => {
+      const t = setup({ job: { transcript: "earlier", sent } });
+      await t.until("sending");
+      expect(t.io.ask.mock.calls[0]![0].transcript).toBe(transcript);
+      t.talk.stop();
+    },
+  );
+
+  it("only says that a tap is needed when it opens on a request", async () => {
+    const t = setup();
+    t.talk.startPaused();
+    await settle();
+    expect(t.talk.state.phase).toBe("paused");
+    expect(t.spoken[0]!.text).toMatch(/on the screen/);
+    expect(t.io.record).not.toHaveBeenCalled();
+  });
+
+  it("stops after one answer when the name started it", async () => {
+    const t = setup({ once: true });
+    await t.until("speaking");
+    t.spoken[0]!.end("done");
+    await settle();
+    expect(t.talk.state.phase).toBe("idle");
+    expect(t.io.record).toHaveBeenCalledTimes(1);
+  });
 
   it("does not listen without a voice for the answers", async () => {
     const t = setup();

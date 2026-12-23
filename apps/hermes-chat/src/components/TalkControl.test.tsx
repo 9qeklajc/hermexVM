@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { applyEvent, emptyChat, type ChatViewState } from "../lib/chat";
 import { recordUtterance } from "../lib/talk-record";
-import { ChatTalk } from "./TalkControl";
+import { chatJobs, ChatTalk } from "./TalkControl";
 
 const speech = vi.hoisted(() => ({
   isAvailable: async () => true,
@@ -103,6 +103,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  chatJobs.clear();
   vi.unstubAllGlobals();
 });
 const speak = async () => {
@@ -161,6 +162,70 @@ it("pauses for an approval and cannot start while it is open", async () => {
   expect(phase()).toBe("paused");
   expect(speech.speak.mock.calls.at(-1)![0]).toMatch(/on the screen/);
   await click("Show the request");
-  expect(button("Talk hands-free")!.disabled).toBe(true);
+  await click("Talk hands-free");
+  expect(phase()).toBe("paused");
+  expect(recordUtterance).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("opens while Hermes works, holds the message and sends it once later", async () => {
+  await render({ busy: true });
+  await click("Talk hands-free");
+  expect(phase()).toBe("listening");
+  expect(node.textContent).toContain("Hermes is working.");
+  await speak();
+  expect(phase()).toBe("holding");
+  await click("Stop Talk");
+  await click("Talk hands-free");
+  expect(phase()).toBe("holding");
+  expect(recordUtterance).toHaveBeenCalledTimes(1);
+  expect(send).not.toHaveBeenCalled();
+  await render({ busy: false });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
+  expect(phase()).toBe("waiting");
+  await click("Stop Talk");
+  await render({ busy: true });
+  await click("Talk hands-free");
+  expect(phase()).toBe("waiting");
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("drops an unsent message on request, and keeps conversations apart", async () => {
+  await render({ busy: true });
+  await click("Talk hands-free");
+  await speak();
+  await render({ busy: false, conversation: "a/2" });
+  await click("Talk hands-free");
+  expect(phase()).toBe("listening");
+  await click("Stop Talk");
+  await render({ busy: true, conversation: "a/1" });
+  await click("Talk hands-free");
+  expect(phase()).toBe("holding");
+  await click("Do not send");
+  await click("Talk hands-free");
+  expect(phase()).toBe("listening");
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("shows the upload and offers the same recording again", async () => {
+  let fail!: (cause: Error) => void;
+  client.transcribeAudio.mockImplementationOnce(((
+    _input: unknown,
+    options: { onProgress: (progress: object) => void },
+  ) => {
+    options.onProgress({ phase: "uploading", percent: 41.7 });
+    return new Promise((_, reject) => (fail = reject));
+  }) as never);
+  await click("Talk hands-free");
+  await speak();
+  expect(node.querySelector("h2")!.textContent).toBe(
+    "Sending the recording… 41%",
+  );
+  await act(async () => fail(new Error("connection")));
+  expect(node.textContent).toContain("Your recording is kept.");
+  await click("Send again");
+  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(phase()).toBe("waiting");
+  expect(recordUtterance).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledTimes(1);
 });

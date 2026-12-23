@@ -1,7 +1,11 @@
 import { channelView, type ChannelSnapshot, type ChannelSync } from "./channel";
-import { openRequests, isOpen } from "./channel-request";
+import { isBareAnswer, isOpen, openRequests } from "./channel-request";
 import type { ChatItem } from "./chat";
-import { talkDelay, TalkError, type TalkAsk } from "./talk";
+import type {
+  HermesChannelMessage,
+  HermesChannelRequest,
+} from "@contexcgi/protocol";
+import { SPOKEN_MARK, talkDelay, TalkError, type TalkAsk } from "./talk";
 
 /** How a message from the agent chat ended; "lost" may still be running. */
 export type SendOutcome =
@@ -15,8 +19,6 @@ export type TalkChat = {
 };
 
 const LOST_MS = 45_000;
-/** The end of the previous turn may arrive a little late. */
-const SETTLE_MS = 5_000;
 
 const countOf = (items: ChatItem[], text: string) =>
   items.filter((item) => item.kind === "user" && item.text === text).length;
@@ -37,23 +39,61 @@ function savedAnswer(items: ChatItem[], text: string, earlier: number) {
     : null;
 }
 
-/** Ask in an agent chat, whose stream ends with the final answer. */
+type ChatDelivery = {
+  /** The screen that sent it; its stream ends with that screen. */
+  via: object;
+  outcome: Promise<SendOutcome>;
+  /** The same words were said this often before. */
+  earlier: number;
+  accepted: boolean;
+  notify: () => void;
+};
+
+/**
+ * Ask in an agent chat, whose stream ends with the final answer. Like a typed
+ * message, a spoken one waits until the running turn and the queue are done.
+ */
 export function askChat(
   chat: () => TalkChat,
   send: (text: string, accepted: () => void) => Promise<SendOutcome>,
 ): TalkAsk {
-  return async (text, { signal, accepted }) => {
-    for (let busy = 0; !chat().online || chat().busy; busy += 500) {
-      if (!chat().online) busy = 0;
-      if (busy >= SETTLE_MS) throw new TalkError("busy");
-      await talkDelay(500, signal);
+  const via = {};
+  return async (job, { signal, held, accepted }) => {
+    const text = SPOKEN_MARK + job.transcript;
+    let outcome: SendOutcome = { kind: "refused" };
+    while (outcome.kind === "refused") {
+      while (!job.sent && (!chat().online || chat().busy)) {
+        if (chat().busy) held();
+        await talkDelay(500, signal);
+      }
+      if (signal.aborted) throw new Error("Stopped");
+      if (!job.sent) {
+        job.sent = true;
+        const started: Omit<ChatDelivery, "outcome"> = {
+          ...{ via, earlier: countOf(chat().items, text) },
+          ...{ accepted: false, notify: accepted },
+        };
+        const outcome = send(text, () => {
+          started.accepted = true;
+          started.notify();
+        });
+        job.delivery = Object.assign(started, { outcome });
+      }
+      const delivery = job.delivery as ChatDelivery;
+      delivery.notify = accepted;
+      if (delivery.accepted) accepted();
+      // Another screen may never learn the outcome, but the transcript has it.
+      outcome =
+        delivery.via === via ? await delivery.outcome : { kind: "lost" };
+      if (signal.aborted) throw new Error("Stopped");
+      if (outcome.kind === "refused") {
+        job.sent = false; // Not sent: another turn was a moment faster.
+        await talkDelay(500, signal);
+      }
     }
-    if (signal.aborted) throw new Error("Stopped");
-    const earlier = countOf(chat().items, text);
-    const outcome = await send(text, accepted);
     if (outcome.kind === "answer") return outcome.text;
-    if (outcome.kind === "refused") throw new TalkError("busy");
     if (outcome.kind === "failed") throw new TalkError("failed");
+    const { earlier } = job.delivery as ChatDelivery;
     // The connection broke. The screen reloads the transcript by itself, so
     // only watch it; sending again could run the turn twice.
     for (let idle = 0; idle < LOST_MS; idle += 1_000) {
@@ -79,29 +119,78 @@ export const asksForTap = (text: string) =>
   /^\s*[❓☤]/u.test(text) ||
   /(^|[^\w/])[/!](approve|deny|always|cancel)\b/i.test(text);
 
-/** Whether this message still waits for a tap; an old plugin only sends text. */
-function awaitsTap(
-  { requests }: Pick<ChannelSnapshot, "requests">,
-  { id, text }: { id: string; text: string },
-): boolean {
-  const request = requests.find(({ messageId }) => messageId === id);
-  if (!request) return asksForTap(text);
-  return request.state === "answering" || isOpen(request);
+/** The messages since the user last wrote. */
+function unanswered(messages: readonly HermesChannelMessage[]) {
+  const written = messages.map(({ from }) => from).lastIndexOf("client");
+  return messages.slice(written + 1);
 }
 
-/** Whether Hermes waits for an approval, a confirmation or an answer here. */
+const requestOf = (
+  { requests }: Pick<ChannelSnapshot, "requests">,
+  message: HermesChannelMessage,
+) => requests.find(({ messageId }) => messageId === message.id);
+
+/**
+ * Whether Hermes waits for an approval, a confirmation or an answer here. The
+ * state of the requests decides; a message is read only if it has none, as with
+ * an old bridge or plugin.
+ */
 export function hasOpenRequest(
   state: ChannelSnapshot,
   channel: string,
 ): boolean {
-  const { messages } = channelView(state, channel);
-  const written = messages.filter(({ from }) => from === "client").at(-1);
-  const recent = messages.filter(
-    ({ from, seq }) => from === "agent" && seq > (written?.seq ?? 0),
-  );
   return (
     openRequests(state, channel).length > 0 ||
-    recent.some((message) => awaitsTap(state, message))
+    unanswered(channelView(state, channel).messages).some(
+      (message) => !requestOf(state, message) && asksForTap(message.text),
+    )
+  );
+}
+
+/** An answer or the end of the time that the gateway has not confirmed yet. */
+const isSettling = ({ requests }: ChannelSnapshot, channel: string) =>
+  requests.some(
+    (request) =>
+      request.channel === channel &&
+      (request.state === "answering" ||
+        (request.state === "open" && !isOpen(request))),
+  );
+
+/** Whether a typed message is the answer this request got. */
+function answeredBy(
+  { state, choices, answer }: HermesChannelRequest,
+  text: string,
+): boolean {
+  const said = text.trim().toLowerCase();
+  if (state !== "answered") return false;
+  return (
+    isBareAnswer(text) ||
+    answer?.text?.trim().toLowerCase() === said ||
+    choices.some(
+      ({ id, label }, index) =>
+        answer?.choices?.includes(id) &&
+        [String(index + 1), label.trim().toLowerCase()].includes(said),
+    )
+  );
+}
+
+/**
+ * Whether the user wrote something else after the question. Hermes then folds
+ * it into the running turn or answers it separately; the messages do not tell,
+ * so no answer can be matched. Replies to a request of Hermes do not count.
+ */
+function mixedUp(
+  state: ChannelSnapshot,
+  messages: readonly HermesChannelMessage[],
+) {
+  return messages.some(
+    ({ from, text }, index) =>
+      from === "client" &&
+      !/^\/(approve|deny|always|cancel)\b/i.test(text) &&
+      !unanswered(messages.slice(0, index)).some((message) => {
+        const request = requestOf(state, message);
+        return request ? answeredBy(request, text) : asksForTap(message.text);
+      }),
   );
 }
 
@@ -114,10 +203,20 @@ const BUSY_POLL_MS = 3_000;
  */
 const SETTLED = { answered: 1, silent: 4 };
 
+type ChannelDelivery = {
+  id: Promise<string>;
+  /** Known once the bridge has the message. */
+  seq?: number;
+};
+
 /**
  * Ask in a channel. Its messages do not say which one is the final answer, but
- * the bridge reports whether a turn runs. Hermes waits for approvals and
- * choices only during a turn, so nothing is sent unless the turn has ended.
+ * the bridge reports whether a turn runs.
+ *
+ * A message that arrives during a turn would interrupt or change the running
+ * task, and Hermes takes any text as the answer to an open question. It waits
+ * for approvals and answers only during a turn, so the message stays here until
+ * the turn has ended and its answer has arrived.
  */
 export function askChannel(
   engine: Pick<ChannelSync, "snapshot" | "trigger" | "enqueue">,
@@ -136,37 +235,70 @@ export function askChannel(
     }
   };
 
-  return async (text, { signal, accepted }) => {
-    const before = await sync(signal);
-    const { agent, replies } = channelView(before, channel);
-    if (!agent) throw new TalkError("unknownState");
-    if (agent.busy || replies.length) throw new TalkError("busy");
-    if (hasOpenRequest(before, channel)) throw new TalkError("needsTap");
+  /** Returns right after a sync that allows to send. */
+  const untilIdle = async (signal: AbortSignal, held: () => void) => {
+    let worked = engine.snapshot().agents[channel]?.busy === true;
+    let quiet = 0;
+    let news = false;
+    let known: number | undefined;
+    while (true) {
+      const state = await sync(signal);
+      const { agent, messages, replies } = channelView(state, channel);
+      if (!agent) throw new TalkError("unknownState");
+      if (hasOpenRequest(state, channel)) throw new TalkError("needsTap");
+      const last = messages.at(-1)?.seq ?? 0;
+      const sending = replies.some(({ id }) => state.sending.has(id));
+      if (agent.busy || sending || isSettling(state, channel)) {
+        worked = true;
+        news = false;
+        quiet = 0;
+      } else {
+        if (replies.length) throw new TalkError("outbox");
+        if (!worked) return;
+        const fresh = known !== undefined && last !== known;
+        news ||= fresh;
+        quiet = fresh ? 0 : quiet + 1;
+        if (quiet >= (news ? SETTLED.answered : SETTLED.silent)) return;
+      }
+      known = last;
+      held();
+      await talkDelay(agent.busy ? BUSY_POLL_MS : POLL_MS, signal);
+    }
+  };
 
-    const id = await engine.enqueue(channel, text, []);
+  return async (job, { signal, held, accepted }) => {
+    if (!job.sent) {
+      await untilIdle(signal, held);
+      job.sent = true;
+      const text = SPOKEN_MARK + job.transcript;
+      job.delivery = { id: engine.enqueue(channel, text, []) };
+    }
+    const delivery = job.delivery as ChannelDelivery;
+    const id = await delivery.id;
     let quiet = 0;
     let during = 0;
     let known = 0;
-    let sent = false;
     for (let lost = 0; lost < LOST_MS; lost += POLL_MS) {
       const state = await sync(signal);
-      const seq = state.messages.find((message) => message.id === id)?.seq;
+      delivery.seq ??= state.messages.find((message) => message.id === id)?.seq;
+      const { seq } = delivery;
       if (seq === undefined) {
         await talkDelay(POLL_MS, signal);
         continue;
       }
       lost = 0;
-      if (!sent) accepted();
-      sent = true;
-      const answers = state.messages.filter(
+      accepted();
+      const later = state.messages.filter((message) => message.seq > seq);
+      if (hasOpenRequest(state, channel)) throw new TalkError("needsTap");
+      if (mixedUp(state, later)) throw new TalkError("ambiguous");
+      const answers = later.filter(
         (message) =>
-          message.seq > seq &&
           message.from === "agent" &&
-          (message.sender ?? "hermes") === "hermes",
+          (message.sender ?? "hermes") === "hermes" &&
+          !requestOf(state, message),
       );
-      if (answers.some((message) => awaitsTap(state, message)))
-        throw new TalkError("needsTap");
-      const idle = state.agents[channel]?.busy === false;
+      const idle =
+        state.agents[channel]?.busy === false && !isSettling(state, channel);
       quiet = idle && answers.length === known ? quiet + 1 : 0;
       if (!idle) during = answers.length;
       known = answers.length;
