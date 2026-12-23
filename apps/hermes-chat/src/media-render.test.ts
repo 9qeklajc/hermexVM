@@ -39,4 +39,10 @@ describe("media url classification and formatting", () => {
   it("renders a heading that contains a lone carriage return", () => {
     expect(Markdown({ text: "# Build\rdone" })).toBeTruthy();
   });
+
+  it("shows a malformed media reference as text", () => {
+    const text = "![x](hermex-file://%zz.png)";
+    expect(classifyMediaUrl("hermex-file://%zz.png")).toBeNull();
+    expect(() => Markdown({ text })).not.toThrow();
+  });
 });
