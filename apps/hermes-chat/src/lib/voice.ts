@@ -98,7 +98,11 @@ export type VoiceRecorderHandle = {
  */
 export async function startVoiceRecording(
   callbacks: VoiceRecorderCallbacks,
-  opts: { maxDurationMs?: number } = {},
+  opts: {
+    maxDurationMs?: number;
+    onStream?: (stream: MediaStream) => void;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<VoiceRecorderHandle> {
   if (
     typeof navigator === "undefined" ||
@@ -127,6 +131,8 @@ export async function startVoiceRecording(
   // must not leak the now-live microphone track.
   let recorder: MediaRecorder;
   try {
+    opts.signal?.throwIfAborted();
+    opts.onStream?.(stream);
     recorder = new MediaRecorder(stream, { mimeType });
   } catch (cause) {
     stopTracks();
@@ -146,6 +152,7 @@ export async function startVoiceRecording(
   const finalize = (emit: () => void) => {
     if (settled) return;
     settled = true;
+    opts.signal?.removeEventListener("abort", cancel);
     if (timer) clearTimeout(timer);
     stopTracks();
     emit();
@@ -207,6 +214,11 @@ export async function startVoiceRecording(
     recorder.stop();
   };
 
+  const cancel = () => {
+    cancelled = true;
+    requestStop();
+    stopTracks();
+  };
   try {
     recorder.start();
   } catch (cause) {
@@ -216,11 +228,9 @@ export async function startVoiceRecording(
 
   timer = setTimeout(requestStop, opts.maxDurationMs ?? MAX_RECORDING_MS);
 
+  opts.signal?.addEventListener("abort", cancel, { once: true });
   return {
-    stop: () => requestStop(),
-    cancel: () => {
-      cancelled = true;
-      requestStop();
-    },
+    stop: requestStop,
+    cancel,
   };
 }

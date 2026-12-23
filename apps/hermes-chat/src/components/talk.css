@@ -1,0 +1,66 @@
+.talk-launch {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 12px 0;
+}
+
+.talk-launch .button {
+  min-height: 40px;
+}
+
+.talk-panel {
+  width: min(100vw - 24px, 32rem);
+  max-height: calc(100dvh - 48px);
+  box-sizing: border-box;
+  margin: auto;
+  padding: 20px;
+  border: none;
+  border-radius: 16px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--foreground);
+  background: var(--surface);
+}
+
+.talk-panel[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.talk-panel::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.talk-panel h2 {
+  margin: 0;
+  font-size: 1.75rem;
+  line-height: 1.2;
+}
+
+.talk-panel h2[data-phase="listening"] {
+  color: var(--gold);
+}
+
+.talk-panel p,
+.talk-panel dl,
+.talk-panel dd {
+  margin: 0;
+}
+
+.talk-panel dt,
+.talk-panel small {
+  color: var(--muted-foreground);
+  font-size: 0.85rem;
+}
+
+.talk-panel dd {
+  max-height: 24dvh;
+  margin-bottom: 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.talk-panel .button {
+  min-height: 48px;
+}

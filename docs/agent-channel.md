@@ -154,6 +154,22 @@ bridge and its text is added to the draft of the channel it was recorded in. A
 reply carries its quote as plain text, exactly as in the agent chat:
 `Replying to <author>:`, the quoted lines behind `> `, an empty line, the answer.
 
+### Talk
+
+Talk is a hands-free loop in the app: listen, transcribe on the bridge, send,
+wait, read the answer aloud with the phone's voice, listen again. It works only
+while the conversation is on the screen. Every spoken message starts with `🎙️`, so
+the agent and other devices can see that it was spoken.
+
+A channel message does not say whether it is a final answer, a remark in the
+middle of a turn or a request for approval. Talk therefore relies on `busy`: it
+sends only after a fresh sync that reports no running turn, because Hermes waits
+for approvals and choices only during one, and it reads the last message after the
+turn ended. A message that names `/approve`, `/deny`, `/always` or `/cancel`, or
+starts with `❓`, ends Talk until the user taps. The mark also keeps a spoken "yes"
+from matching the bare words Hermes accepts as approval. Without `busy` (before the
+first message, or with an older bridge) Talk is off.
+
 ## Doorbell
 
 When agent messages arrive, the bridge publishes one event per channel, for its

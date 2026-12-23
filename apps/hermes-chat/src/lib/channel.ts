@@ -587,11 +587,13 @@ export class ChannelSync {
     await this.trigger();
   }
 
+  /** Returns the id, which the message keeps once it is delivered. */
   async enqueue(channel: string, text: string, fileIds: string[]) {
     if (new TextEncoder().encode(text).length > CHANNEL_TEXT_BYTES) {
       throw new RangeError("This reply is over the 256 KB limit. Shorten it.");
     }
-    await this.save([{ channel, text, fileIds }]);
+    const [id] = await this.save([{ channel, text, fileIds }]);
+    return id!;
   }
 
   /** Save all at once; each is sent only after the previous one arrived. */
@@ -615,6 +617,7 @@ export class ChannelSync {
     void (async () => {
       for (const { id } of replies) if (!(await this.retry(id))) return;
     })();
+    return replies.map(({ id }) => id);
   }
 
   /** Whether the bridge has stored the reply. */

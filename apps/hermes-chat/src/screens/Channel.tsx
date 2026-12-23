@@ -39,6 +39,7 @@ import {
   useNewReplies,
   useReader,
 } from "../components/SpeechControls";
+import { ChannelTalk } from "../components/TalkControl";
 import { EmptyState, Spinner, TopBar } from "../components/ui";
 import { VoiceRecorder } from "../components/VoiceRecorder";
 import { useChannel } from "../lib/channel-context";
@@ -358,6 +359,7 @@ export function ChannelScreen({ id }: { id: string }) {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [recording, setRecording] = useState(false);
   const [switchGlobal, setSwitchGlobal] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -761,6 +763,17 @@ export function ChannelScreen({ id }: { id: string }) {
           {saveError}
         </div>
       ) : null}
+      {connected && engine && channel && !archived ? (
+        <ChannelTalk
+          client={connected}
+          engine={engine}
+          channel={id}
+          online={online}
+          busy={
+            !agent || agent.busy || replies.length > 0 || recording || saving
+          }
+        />
+      ) : null}
       {archived ? (
         <div className="channel-archived" role="status">
           <span>This channel is archived.</span>
@@ -813,6 +826,7 @@ export function ChannelScreen({ id }: { id: string }) {
                   client={connected}
                   disabled={!canSend}
                   draftKey={draftKey}
+                  onBusyChange={setRecording}
                   onTranscript={onTranscript}
                 />
               </>
