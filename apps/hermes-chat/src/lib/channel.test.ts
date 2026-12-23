@@ -182,6 +182,46 @@ describe("ChannelSync", () => {
     (await db).close();
   });
 
+  it("sends an ordered batch one by one and holds the rest after a failure", async () => {
+    const db = database();
+    const client = fake();
+    client.syncChannel.mockResolvedValue({
+      ...page("order", 0),
+      agent: { model: "glm", provider: "custom", busy: true },
+    });
+    let arrive!: () => void;
+    client.sendChannelMessage
+      .mockImplementationOnce(
+        ({ id }) =>
+          new Promise((resolve) => {
+            arrive = () => resolve({ message: message(1, id, "client") });
+          }),
+      )
+      .mockRejectedValue(new Error("offline"));
+    const channel = new ChannelSync(db);
+    channel.setClient(client);
+    await channel.trigger();
+    expect(channel.snapshot().agent?.model).toBe("glm");
+
+    const texts = () =>
+      client.sendChannelMessage.mock.calls.map(([input]) => input.text);
+    await channel.enqueueInOrder(["/stop", "/model a", "later"]);
+    await vi.waitFor(() => expect(texts()).toEqual(["/stop"]));
+    arrive();
+    await vi.waitFor(() => expect(channel.snapshot().errors.size).toBe(1));
+    expect(texts()).toEqual(["/stop", "/model a"]);
+
+    const restored = new ChannelSync(db);
+    await vi.waitFor(() =>
+      expect(restored.snapshot().replies.map((reply) => reply.text)).toEqual([
+        "/stop",
+        "/model a",
+        "later",
+      ]),
+    );
+    (await db).close();
+  });
+
   it("keeps a bounded window, pages older messages and counts unread by index", async () => {
     const db = database();
     const client = fake();

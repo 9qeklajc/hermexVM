@@ -4,13 +4,17 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 
 @pytest.fixture(scope="session")
@@ -448,6 +452,7 @@ class BusyGateway:
 
         async def turn(event, source, quick_key, run_generation):
             self.executed.append((event.text, len(event.media_urls)))
+            await self.runner._mark_durable_active_turn(event, quick_key)  # As every real turn does.
             if event.text == "long turn":
                 self.running.set()
                 await self.finish.wait()
@@ -549,6 +554,86 @@ def test_held_busy_burst_merges_and_checkpoints_once_committed(hermex, monkeypat
 
     asyncio.run(scenario())
     assert gateway.executed == [("long turn", 0), ("", 2), ("different kind", 0)]
+
+
+# The app's model picker sends `/model` as a channel message; Hermes' own command code answers it below.
+# Hermes derives these slugs from the names; the app sends them back unchanged.
+SLUGS = {"claude-bridge": "custom:claude-bridge", "Claude Code (localhost:8009)": "custom:claude-code-(localhost:8009)"}
+
+
+@pytest.fixture
+def providers(plugin_home):
+    class Models(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "model-a"}, {"id": "@model-b"}]}).encode()
+            self.send_response(200 if self.path.startswith("/v1/models") else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Models)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    path = plugin_home / "config.yaml"
+    before = path.read_text()
+    url = f"http://127.0.0.1:{server.server_port}/v1"
+    path.write_text(yaml.safe_dump({
+        **yaml.safe_load(before), "model": {"default": "model-a", "provider": "custom:claude-bridge"},
+        "custom_providers": [{"name": name, "base_url": url, "api_key": "test", "model": "model-a"} for name in SLUGS],
+    }))
+    yield path
+    path.write_text(before)
+    server.shutdown()
+
+
+def recorded(home):
+    """The columns the bridge reads (apps/hermes-bridge/src/channel-agent.ts)."""
+    with sqlite3.connect(f"file:{home}/state.db?mode=ro", uri=True) as db:
+        return db.execute(
+            "SELECT json_extract(entry_json, '$.model_override.model'),"
+            " json_extract(entry_json, '$.model_override.provider'),"
+            " json_extract(entry_json, '$.active_turn_token') IS NOT NULL"
+            " FROM gateway_routing WHERE scope = ? AND session_key = 'agent:main:hermex:dm:phone'",
+            (str(home / "sessions"),)).fetchone()
+
+
+def test_model_command_switches_refuses_while_busy_and_follows_stop(hermex, providers, plugin_home, monkeypatch):
+    gateway = BusyGateway(hermex, monkeypatch)
+    replies = lambda: [call["text"] for call in hermex.fake.calls("send")]  # noqa: E731
+    code = SLUGS["Claude Code (localhost:8009)"]
+
+    async def scenario():
+        async def say(*texts):
+            for text in texts:
+                gateway.inbox.append(gateway.record(len(gateway.inbox) + 1, text))
+            hermex.fake.set_inbox(*gateway.inbox)
+
+        try:
+            await gateway.start()
+            count = len(replies())
+            await say(f"/model @model-b --provider {code} --session")
+            await eventually(lambda: len(replies()) > count)
+            assert "/stop" in replies()[-1]
+            assert recorded(plugin_home) == (None, None, 1)
+
+            await say("/stop", f"/model @model-b --provider {code} --session")
+            await eventually(lambda: recorded(plugin_home)[:2] == ("@model-b", code))
+            await eventually(lambda: "@model-b" in replies()[-1])
+            assert yaml.safe_load(providers.read_text())["model"]["default"] == "model-a"
+            gateway.finish.set()  # The stand-in turn does not notice /stop itself.
+            await eventually(lambda: recorded(plugin_home)[2] == 0)
+
+            await say(f"/model @model-b --provider {SLUGS['claude-bridge']} --global")
+            await eventually(lambda: yaml.safe_load(providers.read_text())["model"]["default"] == "@model-b")
+            await eventually(lambda: recorded(plugin_home)[:2] == (None, None))
+            assert yaml.safe_load(providers.read_text())["model"]["provider"] == SLUGS["claude-bridge"]
+        finally:
+            await gateway.stop(hermex.adapter)
+            await asyncio.to_thread(gateway.authority.db.close)
+
+    asyncio.run(scenario())
 
 
 _CLI = Path(__file__).resolve().parents[3] / "apps" / "hermes-bridge" / "dist" / "cli.js"
