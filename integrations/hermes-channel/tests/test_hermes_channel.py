@@ -2,6 +2,9 @@ import asyncio
 import importlib
 import json
 import os
+import shutil
+import signal
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -236,7 +239,8 @@ def test_listener_tails_first_run_resumes_large_messages_in_order_and_handles_st
             await eventually(lambda: cursor_is(hermex.cursor, "store-2", 1))
         finally:
             await fresh_adapter.disconnect()
-        assert [call["after"] for call in hermex.fake.calls("listen")] == [3, 6, 0]
+        assert [(call["store"], call["after"]) for call in hermex.fake.calls("listen")] == [
+            ("store-1", 3), ("store-1", 6), ("store-2", 0)]
         assert len(hermex.fake.calls("status")) == 3
 
     asyncio.run(listen())
@@ -304,3 +308,320 @@ def test_listener_retries_dispatch_failure_before_skipping(hermex, monkeypatch, 
     assert seen == ["msg-1", "msg-1", "msg-1", "msg-2"]
     assert "Skipping seq 1 after three dispatch failures" in caplog.text
     assert "private content" not in caplog.text
+
+
+def test_listener_rechecks_status_when_store_changes_before_listen_opens_it(hermex, monkeypatch):
+    hermex.cursor.unlink(missing_ok=True)
+    monkeypatch.setattr(hermex.module, "_BACKOFF_INITIAL", 0.02)
+    hermex.fake.set_inbox(record(1, "first in new store"), store_id="store-1", latest_seq=100)
+    (hermex.fake.state / "replacement-status.json").write_text(
+        json.dumps({"storeId": "store-2", "latestSeq": 1, "clients": []}))
+    events = []
+
+    async def collect(event):
+        events.append(event.text)
+
+    async def listen():
+        hermex.adapter.handle_message = collect
+        assert await hermex.adapter.connect()
+        try:
+            await eventually(lambda: cursor_is(hermex.cursor, "store-2", 1))
+        finally:
+            await hermex.adapter.disconnect()
+
+    asyncio.run(listen())
+    assert [(call["store"], call["after"]) for call in hermex.fake.calls("listen")] == [
+        ("store-1", 100), ("store-2", 0)]
+    assert events == ["first in new store"]
+
+
+def test_oversized_records_are_logged_and_skipped(hermex, monkeypatch, caplog):
+    hermex.cursor.unlink(missing_ok=True)
+    monkeypatch.setattr(hermex.module, "_LISTENER_LIMIT", 16 * 1024)
+    hermex.fake.set_inbox()
+    known = record(1, "private content " * 20_000)
+    unknown = dict(reversed(record(2, "private content " * 20_000).items()))  # seq is not first.
+    events = []
+
+    async def collect(event):
+        events.append(event.message_id)
+
+    async def listen():
+        hermex.adapter.handle_message = collect
+        assert await hermex.adapter.connect()
+        try:
+            await eventually(lambda: hermex.fake.calls("listen"))
+            hermex.fake.set_inbox(known)
+            await eventually(lambda: cursor_is(hermex.cursor, "store-1", 1))
+            hermex.fake.set_inbox(known, unknown, record(3, "fits"))
+            await eventually(lambda: cursor_is(hermex.cursor, "store-1", 3))
+        finally:
+            await hermex.adapter.disconnect()
+
+    asyncio.run(listen())
+    assert events == ["msg-3"] and len(hermex.fake.calls("listen")) == 1
+    assert "Skipping oversized listen record (seq 1)" in caplog.text
+    assert "Skipping oversized listen record (seq unknown)" in caplog.text
+    assert "private content" not in caplog.text
+
+
+def test_failed_cursor_write_is_retried_without_dispatching_again(hermex, monkeypatch):
+    hermex.cursor.unlink(missing_ok=True)
+    hermex.fake.set_inbox()
+    monkeypatch.setattr(hermex.module, "_BACKOFF_INITIAL", 0.02)
+    real_write, failures, disk_full = hermex.module.atomic_json_write, [], False
+    events = []
+
+    def write(path, data, **kwargs):
+        if disk_full:
+            failures.append(data["seq"])
+            raise OSError("disk full")
+        real_write(path, data, **kwargs)
+
+    async def collect(event):
+        events.append(event.message_id)
+
+    async def listen():
+        nonlocal disk_full
+        hermex.adapter.handle_message = collect
+        assert await hermex.adapter.connect()
+        try:
+            await eventually(lambda: hermex.fake.calls("listen"))
+            disk_full = True
+            hermex.fake.set_inbox(record(1, "accepted once"))
+            await eventually(lambda: failures.count(1) >= 3)
+            os.kill(hermex.fake.calls("listen")[0]["pid"], signal.SIGKILL)  # Restart before the write succeeds.
+            await eventually(lambda: len(hermex.fake.calls("listen")) == 2)
+            assert cursor_is(hermex.cursor, "store-1", 0)
+            disk_full = False
+            await eventually(lambda: cursor_is(hermex.cursor, "store-1", 1))
+        finally:
+            await hermex.adapter.disconnect()
+
+    monkeypatch.setattr(hermex.module, "atomic_json_write", write)
+    asyncio.run(listen())
+    assert events == ["msg-1"]
+    assert [call["after"] for call in hermex.fake.calls("listen")] == [0, 1]
+
+
+def test_older_hermes_without_durable_hook_checkpoints_after_return(hermex, monkeypatch):
+    hermex.cursor.unlink(missing_ok=True)
+    hermex.fake.set_inbox()
+    monkeypatch.setattr(hermex.module, "when_returned_inputs_durable", None)
+
+    async def collect(_event):
+        assert cursor_is(hermex.cursor, "store-1", 0)
+
+    async def listen():
+        hermex.adapter.handle_message = collect
+        assert await hermex.adapter.connect()
+        try:
+            await eventually(lambda: hermex.fake.calls("listen"))
+            hermex.fake.set_inbox(record(1, "hello"))
+            await eventually(lambda: cursor_is(hermex.cursor, "store-1", 1))
+        finally:
+            await hermex.adapter.disconnect()
+
+    asyncio.run(listen())
+
+
+class BusyGateway:
+    """Real runner, session authority and base handler; only the agent turn is a stand-in."""
+
+    def __init__(self, hermex, monkeypatch):
+        self.hermex, self.monkeypatch, self.executed = hermex, monkeypatch, []
+        self.prefix = hermex.fake.state.name  # Hermes refuses to run an id twice, and the tests share its database.
+
+    def record(self, *args):
+        message = record(*args)
+        return {**message, "id": f"{self.prefix}-{message['seq']}"}
+
+    async def start(self):
+        """Hold the turn for msg-1 open, then hold photos msg-2 and msg-3 as one busy burst."""
+        from gateway.config import GatewayConfig
+        from gateway.run import GatewayRunner
+        from gateway.session_authority import initialize_session_authority
+        from gateway.session_results import execution_result
+
+        self.hermex.cursor.unlink(missing_ok=True)
+        self.running, self.finish = asyncio.Event(), asyncio.Event()
+
+        async def turn(event, source, quick_key, run_generation):
+            self.executed.append((event.text, len(event.media_urls)))
+            if event.text == "long turn":
+                self.running.set()
+                await self.finish.wait()
+            execution_result.get()["result"] = {"final_response": "ok", "messages": []}
+            return "ok"
+
+        self.runner = GatewayRunner(GatewayConfig())
+        self.monkeypatch.setattr(self.runner, "_handle_message_with_agent", turn)
+        self.authority = await initialize_session_authority(self.runner, profile_id="default", instance_id="test")
+        self.hermex.fake.set_inbox()
+        await self.connect(self.hermex.adapter)
+        await eventually(lambda: self.hermex.fake.calls("listen"))
+        self.inbox = [self.record(1, "long turn")]
+        self.hermex.fake.set_inbox(*self.inbox)
+        await eventually(self.running.is_set)
+        await eventually(lambda: cursor_is(self.hermex.cursor, "store-1", 1))
+        for seq in (2, 3):
+            path = self.hermex.fake.state / f"photo-{seq}"
+            path.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(24) + bytes([seq]))
+            self.inbox.append(self.record(seq, "", [{"name": f"{seq}.png", "mimeType": "image/png", "path": str(path)}]))
+        self.hermex.fake.set_inbox(*self.inbox)
+        # The reader must go on while msg-2 is held, or msg-3 could never join its burst.
+        await eventually(lambda: [len(burst.absorbed) for burst in getattr(
+            self.hermex.adapter, "_shared_bursts", {}).values()] == [1])
+        await eventually(lambda: self.hermex.adapter._position == ("store-1", 3))
+        assert cursor_is(self.hermex.cursor, "store-1", 1) and self.admitted() == [1]
+
+    async def connect(self, adapter):
+        self.runner.adapters = {adapter.platform: adapter}
+        adapter.gateway_runner = self.runner
+        self.runner._wire_adapter_handlers(adapter)
+        adapter._busy_text_debounce_seconds = adapter._busy_text_hard_cap_seconds = 60
+        assert await adapter.connect()
+
+    def rows(self):
+        from hermes_state_runtime import list_session_admissions
+        return [row for session in list(self.authority.sessions) for row in list_session_admissions(
+            self.authority.db, session_id=session, pending_only=False) if row["request_id"].startswith(self.prefix)]
+
+    def admitted(self):
+        return sorted(int(row["request_id"].rsplit("-", 1)[1]) for row in self.rows())
+
+    async def settle(self):
+        self.finish.set()
+        await eventually(lambda: all(row["status"] == "terminal" for row in self.rows()))
+
+    async def stop(self, adapter):
+        self.finish.set()
+        await self.runner._bounded_adapter_teardown(adapter, adapter.platform)
+
+
+def test_normal_disconnect_replays_held_busy_burst_after_restart(hermex, monkeypatch):
+    gateway = BusyGateway(hermex, monkeypatch)
+
+    async def scenario():
+        adapter = hermex.adapter
+        try:
+            await gateway.start()
+            # Hermes drops the held burst here, before disconnect(): nothing may move the cursor past it meanwhile.
+            await adapter.cancel_background_tasks()
+            hermex.fake.set_inbox(*gateway.inbox, gateway.record(4, "after restart"))
+            await asyncio.sleep(0.3)
+            await gateway.runner._bounded_adapter_teardown(adapter, adapter.platform)
+            assert cursor_is(hermex.cursor, "store-1", 1) and gateway.admitted() == [1]
+
+            adapter = hermex.entry.adapter_factory(hermex.config.platforms[hermex.platform])
+            await gateway.connect(adapter)
+            await eventually(lambda: hermex.fake.calls("listen")[-1]["after"] == 1)
+            await eventually(lambda: len(hermex.fake.calls("listen")) == 2)
+            await eventually(lambda: cursor_is(hermex.cursor, "store-1", 4))
+            await gateway.settle()
+        finally:
+            await gateway.stop(adapter)
+            await asyncio.to_thread(gateway.authority.db.close)
+
+    asyncio.run(scenario())
+    assert sum(files for _, files in gateway.executed) == 2
+    assert [text for text, _ in gateway.executed if text] == ["long turn", "after restart"]
+
+
+def test_held_busy_burst_merges_and_checkpoints_once_committed(hermex, monkeypatch):
+    monkeypatch.setattr(hermex.module, "_BACKOFF_INITIAL", 0.02)
+    gateway = BusyGateway(hermex, monkeypatch)
+
+    async def scenario():
+        try:
+            await gateway.start()
+            os.kill(hermex.fake.calls("listen")[0]["pid"], signal.SIGKILL)
+            await eventually(lambda: len(hermex.fake.calls("listen")) == 2)
+            assert hermex.fake.calls("listen")[-1]["after"] == 3  # Not dispatched again.
+            assert cursor_is(hermex.cursor, "store-1", 1)
+            hermex.fake.set_inbox(*gateway.inbox, gateway.record(4, "different kind"))  # Commits the held burst.
+            await eventually(lambda: cursor_is(hermex.cursor, "store-1", 4))
+            assert len(gateway.admitted()) == 3
+            await gateway.settle()
+        finally:
+            await gateway.stop(hermex.adapter)
+            await asyncio.to_thread(gateway.authority.db.close)
+
+    asyncio.run(scenario())
+    assert gateway.executed == [("long turn", 0), ("", 2), ("different kind", 0)]
+
+
+_CLI = Path(__file__).resolve().parents[3] / "apps" / "hermes-bridge" / "dist" / "cli.js"
+
+
+@pytest.fixture
+def real_cli(hermex, monkeypatch, tmp_path):
+    if not _CLI.is_file() or shutil.which("node") is None:
+        pytest.skip("Real hermex CLI is not built (run pnpm bridge:build)")
+    monkeypatch.setenv("HERMEX_CLI", str(_CLI))
+    monkeypatch.setenv("HERMES_BRIDGE_DATA_ROOT", str(tmp_path / "bridge"))
+    return lambda *args: subprocess.run([str(_CLI), *args], capture_output=True, text=True, timeout=20)
+
+
+def test_real_cli_outbound_text_and_file(hermex, real_cli, tmp_path):
+    source = tmp_path / "report.txt"
+    source.write_text("file body")
+    result = asyncio.run(hermex.adapter.send_document("phone", str(source), caption="**Done** $(not-a-shell)"))
+    assert result.success, result.error
+    assert json.loads(real_cli("status").stdout)["latestSeq"] == result.raw_response["seq"] == 1
+    script = """
+        const { ChannelStore } = await import(process.argv[1]);
+        const store = new ChannelStore(process.argv[2]);
+        console.log(JSON.stringify(store.get(process.argv[3])));
+        store.close();
+    """
+    message = json.loads(run_node(script, tmp_path / "bridge", result.message_id))
+    assert (message["from"], message["sender"], message["text"]) == ("agent", "hermes", "**Done** $(not-a-shell)")
+    assert [(file["name"], file["sizeBytes"]) for file in message["files"]] == [("report.txt", 9)]
+    stored, = (tmp_path / "bridge" / "channel" / "files").glob("*/0")
+    assert stored.read_text() == "file body"
+
+
+def run_node(script, *args):
+    return subprocess.run(
+        ["node", "--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script,
+         _CLI.with_name("channel-store.js").as_uri(), *map(str, args)],
+        capture_output=True, text=True, timeout=20, check=True,
+    ).stdout
+
+
+def test_real_cli_inbound_message_with_attachment(hermex, real_cli, tmp_path):
+    mismatch = real_cli("listen", "--store", "another-store", "--after", "0")
+    if mismatch.returncode == 2:
+        pytest.skip("Built hermex CLI does not support listen --store yet (exit 2)")
+    assert (mismatch.returncode, mismatch.stdout, len(mismatch.stderr.splitlines())) == (1, "", 1)
+
+    hermex.cursor.unlink(missing_ok=True)
+    source = tmp_path / "upload"
+    source.write_bytes(b"photo bytes")
+    script = """
+        const { ChannelStore } = await import(process.argv[1]);
+        const store = new ChannelStore(process.argv[2]);
+        await store.send({ id: "from-phone", from: "client", text: "see photo" },
+            () => [{ path: process.argv[3], name: "photo.png", mimeType: "image/png" }]);
+        store.close();
+    """
+    events = []
+
+    async def collect(event):
+        events.append((event, Path(event.media_urls[0]).read_bytes()))
+
+    async def listen():
+        hermex.adapter.handle_message = collect
+        assert await hermex.adapter.connect()
+        try:
+            await eventually(hermex.cursor.exists)
+            await asyncio.to_thread(run_node, script, tmp_path / "bridge", source)
+            await eventually(lambda: json.loads(hermex.cursor.read_text())["seq"] == 1)
+        finally:
+            await hermex.adapter.disconnect()
+
+    asyncio.run(listen())
+    (event, content), = events
+    assert (event.message_id, event.text, content) == ("from-phone", "see photo", b"photo bytes")
+    assert event.media_filenames == ["photo.png"] and event.media_types == ["image/png"]

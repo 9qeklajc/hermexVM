@@ -18,6 +18,7 @@ send.add_argument("--file", action="append", default=[])
 send.add_argument("--from", dest="sender")
 send.add_argument("--id", required=True)
 listen = commands.add_parser("listen")
+listen.add_argument("--store", required=True)
 listen.add_argument("--after", type=int, required=True)
 commands.add_parser("status")
 args = parser.parse_args()
@@ -38,6 +39,13 @@ if args.command == "send":
 elif args.command == "status":
     print((root / "status.json").read_text())
 else:
+    # Model replacement after status returns but before listen opens the database.
+    replacement = root / "replacement-status.json"
+    if replacement.exists():
+        replacement.replace(root / "status.json")
+    if json.loads((root / "status.json").read_text())["storeId"] != args.store:
+        print("Channel store changed", file=sys.stderr)
+        sys.exit(1)
     crashes = root / "crashes-left"
     if crashes.exists() and (remaining := int(crashes.read_text())):
         crashes.write_text(str(remaining - 1))
