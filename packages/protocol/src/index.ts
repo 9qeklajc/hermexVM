@@ -1294,6 +1294,8 @@ export type HermesActivityEvent =
       preview?: string;
       failureReason?: string;
     }
+  /** The agent channel has new messages; call `hermes.channel.sync`. */
+  | { type: "channel.updated"; seq: number }
   | { type: "keepalive"; ts: number };
 
 export function encodeHermesActivityEvent(event: HermesActivityEvent): string {
@@ -1307,6 +1309,76 @@ export function parseHermesActivityChunk(chunk: string): HermesActivityEvent[] {
     .filter(Boolean)
     .map((line) => JSON.parse(line) as HermesActivityEvent);
 }
+
+// ---------------------------------------------------------------------------
+// Agent channel — a durable, ordered inbox shared by local agents and the app.
+// Sync is cursor-based, so nothing depends on the phone being online. See
+// docs/agent-channel.md.
+// ---------------------------------------------------------------------------
+
+export const HERMES_CHANNEL_SYNC_TOOL_NAME = "hermes.channel.sync";
+export const HERMES_CHANNEL_SEND_TOOL_NAME = "hermes.channel.send";
+export const HERMES_CHANNEL_FILE_TOOL_NAME = "hermes.channel.file";
+
+export type HermesChannelFile = {
+  /** Original filename, for display and saving. */
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+};
+
+export type HermesChannelMessage = {
+  /** Strictly increasing within one `storeId`. */
+  seq: number;
+  /** Sender-chosen idempotency key. */
+  id: string;
+  from: "agent" | "client";
+  /** Display name of the sending agent, when it gave one. */
+  sender?: string;
+  /** Markdown; may be empty when files are attached. */
+  text: string;
+  /** Position in this array is the `index` for `hermes.channel.file`. */
+  files: HermesChannelFile[];
+  /** Epoch ms. */
+  at: number;
+};
+
+export type HermesChannelSyncResult = {
+  /** Changes when the store is recreated; the app must then sync from 0. */
+  storeId: string;
+  /** Messages with seq > after, ascending. */
+  messages: HermesChannelMessage[];
+  /** Highest seq in the store; keep syncing until the cursor reaches it. */
+  latestSeq: number;
+};
+
+export type HermesChannelSendInput = {
+  id: string;
+  text: string;
+  /** Ids of files already uploaded with contexcgi.fileTransfer.upload.*. */
+  fileIds?: string[];
+};
+
+export type HermesChannelSendResult = { message: HermesChannelMessage };
+
+export type HermesChannelFileRangeResult = {
+  offsetBytes: number;
+  sizeBytes: number;
+  contentBase64: string;
+};
+
+/**
+ * Decrypted body of the doorbell: a kind-1059 event signed by the bridge,
+ * p-tagged to the client, whose content is NIP-44 between those two keys.
+ */
+export type HermesChannelDoorbell = {
+  type: "hermex.channel";
+  storeId: string;
+  seq: number;
+  title: string;
+  body: string;
+};
 
 // ---------------------------------------------------------------------------
 // Hermes projects — ContextVM tools that list every project the agent has ever

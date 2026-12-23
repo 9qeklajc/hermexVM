@@ -15,6 +15,9 @@ import {
   HERMES_CHAT_HISTORY_TOOL_NAME,
   HERMES_CHAT_INTERRUPT_TOOL_NAME,
   HERMES_CHAT_SEND_TOOL_NAME,
+  HERMES_CHANNEL_FILE_TOOL_NAME,
+  HERMES_CHANNEL_SEND_TOOL_NAME,
+  HERMES_CHANNEL_SYNC_TOOL_NAME,
   HERMES_CHAT_SET_TITLE_TOOL_NAME,
   HERMES_CHAT_WATCH_TOOL_NAME,
   HERMES_CHATS_DELETE_TOOL_NAME,
@@ -54,6 +57,10 @@ import {
   parseHermesActivityChunk,
   type HermesActivityEvent,
   type HermesAgentProfile,
+  type HermesChannelFileRangeResult,
+  type HermesChannelSendInput,
+  type HermesChannelSendResult,
+  type HermesChannelSyncResult,
   type HermesChatEvent,
   type HermesChatHistoryResult,
   type HermesClarifyAnswerResult,
@@ -997,6 +1004,30 @@ export class HermesChatClient {
       }).catch(() => undefined);
       throw cause;
     }
+  }
+
+  // -- agent channel ---------------------------------------------------------
+
+  /** One page of channel messages after `after`; repeat until `latestSeq`. */
+  syncChannel(after: number, limit = 50): Promise<HermesChannelSyncResult> {
+    return this.callWithRetry(HERMES_CHANNEL_SYNC_TOOL_NAME, { after, limit });
+  }
+
+  /** Safe to retry: the bridge stores each `id` once. */
+  sendChannelMessage(
+    input: HermesChannelSendInput,
+  ): Promise<HermesChannelSendResult> {
+    return this.callWithRetry(HERMES_CHANNEL_SEND_TOOL_NAME, { ...input });
+  }
+
+  /** Reads one slice, so callers can stream to disk and resume by offset. */
+  readChannelFile(input: {
+    messageId: string;
+    index: number;
+    offsetBytes: number;
+    lengthBytes: number;
+  }): Promise<HermesChannelFileRangeResult> {
+    return this.callWithRetry(HERMES_CHANNEL_FILE_TOOL_NAME, input);
   }
 
   // -- file transfer (upload arbitrary files through the bridge) --------------
