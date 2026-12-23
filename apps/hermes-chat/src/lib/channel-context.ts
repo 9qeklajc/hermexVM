@@ -17,6 +17,7 @@ import {
   type ChannelSnapshot,
 } from "./channel";
 import { deleteChannelFiles } from "./channel-file";
+import { clearChannelDrafts } from "./channel-draft";
 import { clearChannelVoiceDrafts } from "./voice-draft";
 import {
   channelConversationKey,
@@ -65,6 +66,7 @@ export async function deleteChannelData(config?: HermesConfig) {
   const identity = config ? channelIdentity(config) : null;
   if (config && !identity) return;
   const namespace = identity ? channelNamespace(identity) : undefined;
+  clearChannelDrafts(namespace);
   await Promise.all([
     runChannelNative(() => channelNative.forget(identity ?? {})),
     deleteChannelDatabase(namespace),

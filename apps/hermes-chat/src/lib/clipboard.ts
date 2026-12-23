@@ -14,8 +14,10 @@ export async function copyText(text: string): Promise<void> {
   fallback.style.position = "fixed";
   fallback.style.opacity = "0";
   document.body.appendChild(fallback);
-  fallback.select();
-  const copied = document.execCommand("copy");
-  fallback.remove();
-  if (!copied) throw new Error("Copy was refused");
+  try {
+    fallback.select();
+    if (!document.execCommand("copy")) throw new Error("Copy was refused");
+  } finally {
+    fallback.remove();
+  }
 }

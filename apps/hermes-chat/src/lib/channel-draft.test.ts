@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { FileTransferDescriptor } from "./api";
-import { channelDraft, updateChannelDraft, withoutSent } from "./channel-draft";
+import {
+  clearChannelDrafts,
+  channelDraft,
+  updateChannelDraft,
+  withoutSent,
+} from "./channel-draft";
 import { appendTranscript } from "./voice";
 import { channelVoiceKey } from "./voice-draft";
 
@@ -27,6 +32,23 @@ describe("channel draft", () => {
     expect(channelDraft(channelVoiceKey("two", "phone")).text).toBe("");
   });
 
+  it("keeps replacement text typed after reopening during a pending send", () => {
+    const sent = { text: "previous draft", files: [], reply: null };
+    expect(withoutSent({ ...sent, text: "new draft" }, sent).text).toBe(
+      "new draft",
+    );
+  });
+  it("forgets drafts for the removed bridge only", () => {
+    const one = channelVoiceKey("one", "c"),
+      another = channelVoiceKey("one-more", "c");
+    speak(one, "private");
+    speak(another, "other");
+    clearChannelDrafts("one");
+    expect(channelDraft(one).text).toBe("");
+    expect(channelDraft(another).text).toBe("other");
+    clearChannelDrafts();
+    expect(channelDraft(another).text).toBe("");
+  });
   it("is empty after sending", () => {
     const sent = {
       text: " hello \n",

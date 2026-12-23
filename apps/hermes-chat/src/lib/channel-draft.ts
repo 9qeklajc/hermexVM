@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { FileTransferDescriptor } from "./api";
+import { channelVoiceKey } from "./voice-draft";
 import type { ReplyTarget } from "./chat";
 
 export type ChannelDraft = {
@@ -20,6 +21,13 @@ export function updateChannelDraft(
 ) {
   const draft = channelDraft(key);
   drafts.set(key, { ...draft, ...change(draft) });
+  for (const listener of listeners) listener();
+}
+
+export function clearChannelDrafts(namespace?: string) {
+  const prefix = namespace ? channelVoiceKey(namespace, "") : "channel:";
+  for (const key of drafts.keys())
+    if (key.startsWith(prefix)) drafts.delete(key);
   for (const listener of listeners) listener();
 }
 
@@ -44,7 +52,13 @@ export function withoutSent(
   sent: ChannelDraft,
 ): ChannelDraft {
   return {
-    text: now.text.slice(sent.text.trimEnd().length).trimStart(),
+    text:
+      now.text === sent.text
+        ? ""
+        : sent.text.trimEnd() &&
+            now.text.startsWith(`${sent.text.trimEnd()}\n\n`)
+          ? now.text.slice(sent.text.trimEnd().length + 2)
+          : now.text,
     files: now.files.filter((file) => !sent.files.includes(file)),
     reply: now.reply === sent.reply ? null : now.reply,
   };
