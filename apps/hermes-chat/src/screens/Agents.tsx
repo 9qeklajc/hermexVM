@@ -4,7 +4,6 @@ import { useActivity, useConnectionState, useNav } from "../lib/store";
 import { queryKeys, visibleQueryError } from "../lib/query";
 import { canUseRetainedTransport } from "../lib/mobile-state";
 import { useChannel } from "../lib/channel-context";
-import { unreadChannelMessages } from "../lib/channel";
 import {
   Avatar,
   EmptyState,
@@ -19,7 +18,7 @@ export function AgentsScreen() {
     useConnectionState();
   const nav = useNav();
   const { state: channel } = useChannel();
-  const unread = unreadChannelMessages(channel);
+  const unread = channel.unread;
   const activity = useActivity();
   const queryClient = useQueryClient();
   const agentsQuery = useQuery({

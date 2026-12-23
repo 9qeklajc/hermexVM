@@ -4,36 +4,45 @@ import type {
   HermesChannelSendInput,
 } from "@contexcgi/protocol";
 
+export const CHANNEL_WINDOW = 100;
+const CHANNEL_TEXT_BYTES = 256 * 1024; // the bridge's limit
+
 export type ChannelClient = Pick<
   HermesChatClient,
-  "syncChannel" | "sendChannelMessage"
+  "syncChannel" | "sendChannelMessage" | "readChannelFile"
 >;
+/** The signal aborts as soon as this client is replaced. */
+export type ChannelConnection = { client: ChannelClient; signal: AbortSignal };
 
 export type ChannelReply = HermesChannelSendInput & { at: number };
 type Cursor = { storeId: string; seq: number };
 export type ChannelSnapshot = {
   availability: "checking" | "available" | "unavailable";
+  connection: ChannelConnection | null;
   cursor: Cursor | null;
   seen: Cursor | null;
+  /** The most recent messages only; loadOlder() extends the window. */
   messages: HermesChannelMessage[];
+  hasOlder: boolean;
+  unread: number;
   replies: ChannelReply[];
   sending: ReadonlySet<string>;
+  /** Why the last attempt to send a reply failed, by reply id. */
+  errors: ReadonlyMap<string, string>;
 };
 
 export const EMPTY_CHANNEL: ChannelSnapshot = {
   availability: "checking",
+  connection: null,
   cursor: null,
   seen: null,
   messages: [],
+  hasOlder: false,
+  unread: 0,
   replies: [],
   sending: new Set(),
+  errors: new Map(),
 };
-
-const STORE = "channel";
-const messageKeys = (bridge: string) =>
-  IDBKeyRange.bound(["message", bridge], ["message", bridge, []]);
-const replyKeys = (bridge: string) =>
-  IDBKeyRange.bound(["reply", bridge], ["reply", bridge, []]);
 
 function request<T>(value: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -42,24 +51,51 @@ function request<T>(value: IDBRequest<T>): Promise<T> {
   });
 }
 
-export function openChannelDatabase(name = "hermex-agent-channel-v1") {
-  const operation = indexedDB.open(name, 1);
-  operation.onupgradeneeded = () => operation.result.createObjectStore(STORE);
-  return request(operation);
+const DATABASE_PREFIX = "hermex-agent-channel-";
+const STORES = ["messages", "replies", "state"];
+
+/** One database per bridge and client identity. */
+export async function openChannelDatabase(namespace: string) {
+  const operation = indexedDB.open(`${DATABASE_PREFIX}${namespace}`, 1);
+  operation.onupgradeneeded = () => {
+    const db = operation.result;
+    db.createObjectStore("messages", { keyPath: "seq" }).createIndex("from", [
+      "from",
+      "seq",
+    ]);
+    db.createObjectStore("replies", { keyPath: "id" });
+    db.createObjectStore("state");
+  };
+  const db = await request(operation);
+  // Let deleteChannelDatabase() proceed; later writes through this handle fail.
+  db.onversionchange = () => db.close();
+  return db;
+}
+
+/** Delete one namespace, or every channel database when none is given. */
+export async function deleteChannelDatabase(namespace?: string) {
+  const names = namespace
+    ? [`${DATABASE_PREFIX}${namespace}`]
+    : (await indexedDB.databases()).flatMap(({ name }) =>
+        name?.startsWith(DATABASE_PREFIX) ? [name] : [],
+      );
+  await Promise.all(
+    names.map((name) => request(indexedDB.deleteDatabase(name))),
+  );
 }
 
 function write(
   db: IDBDatabase,
-  update: (store: IDBObjectStore) => void,
+  update: (transaction: IDBTransaction) => void,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE, "readwrite", {
+    const transaction = db.transaction(STORES, "readwrite", {
       durability: "strict",
     });
     transaction.oncomplete = () => resolve();
     transaction.onabort = () => reject(transaction.error);
     try {
-      update(transaction.objectStore(STORE));
+      update(transaction);
     } catch (error) {
       transaction.abort();
       reject(error);
@@ -67,27 +103,68 @@ function write(
   });
 }
 
+function latestMessages(
+  db: IDBDatabase,
+  before?: number,
+): Promise<{ messages: HermesChannelMessage[]; hasOlder: boolean }> {
+  return new Promise((resolve, reject) => {
+    const messages: HermesChannelMessage[] = [];
+    const cursors = db
+      .transaction("messages")
+      .objectStore("messages")
+      .openCursor(
+        before === undefined ? null : IDBKeyRange.upperBound(before, true),
+        "prev",
+      );
+    cursors.onerror = () => reject(cursors.error);
+    cursors.onsuccess = () => {
+      const cursor = cursors.result;
+      if (!cursor || messages.length === CHANNEL_WINDOW) {
+        resolve({ messages: messages.reverse(), hasOlder: Boolean(cursor) });
+        return;
+      }
+      messages.push(cursor.value as HermesChannelMessage);
+      cursor.continue();
+    };
+  });
+}
+
+/** Settle with `work`, or reject at once when its client is replaced. */
+export function untilReplaced<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new Error("The bridge connection was replaced"));
+    if (signal.aborted) abort();
+    signal.addEventListener("abort", abort, { once: true });
+    work
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 function missingTool(error: unknown): boolean {
   return (
     error instanceof Error &&
-    /unknown tool|method not found|tool not found/i.test(error.message)
+    /unknown tool|method not found|tool (hermes\.channel\.sync )?not found/i.test(
+      error.message,
+    )
   );
 }
 
-/** A channel has one sync runner and one durable outbox per bridge. */
+/** A channel has one sync runner and one durable outbox per namespace. */
 export class ChannelSync {
   private state = EMPTY_CHANNEL;
   private listeners = new Set<() => void>();
-  private client: ChannelClient | null = null;
+  private replaced = new AbortController();
   private unsupportedClient: ChannelClient | null = null;
+  private window = CHANNEL_WINDOW;
   private requested = false;
   private running: Promise<void> | null = null;
   private loaded: Promise<void>;
 
-  constructor(
-    private readonly bridge: string,
-    private readonly database: Promise<IDBDatabase>,
-  ) {
+  constructor(private readonly database: Promise<IDBDatabase>) {
     this.loaded = this.load();
     void this.loaded.catch(() => {});
   }
@@ -106,43 +183,71 @@ export class ChannelSync {
 
   private async load() {
     const db = await this.database;
-    const store = db.transaction(STORE).objectStore(STORE);
-    const [cursor, messages, replies] = await Promise.all([
-      request<Cursor | undefined>(store.get(["cursor", this.bridge])),
-      request<HermesChannelMessage[]>(store.getAll(messageKeys(this.bridge))),
-      request<ChannelReply[]>(store.getAll(replyKeys(this.bridge))),
+    const stored = db.transaction(["state", "replies"]);
+    const [cursor, seen, replies, recent] = await Promise.all([
+      request<Cursor | undefined>(stored.objectStore("state").get("cursor")),
+      request<Cursor | undefined>(stored.objectStore("state").get("seen")),
+      request<ChannelReply[]>(stored.objectStore("replies").getAll()),
+      latestMessages(db),
     ]);
-    const seen = cursor
-      ? await request<Cursor | undefined>(
-          db
-            .transaction(STORE)
-            .objectStore(STORE)
-            .get(["seen", this.bridge, cursor.storeId]),
-        )
-      : null;
     this.publish({
       cursor: cursor ?? null,
       seen: seen ?? null,
-      messages,
+      ...recent,
       replies: replies.sort((a, b) => a.at - b.at),
+    });
+    await this.countUnread(db);
+  }
+
+  private async countUnread(db: IDBDatabase) {
+    let seen: Cursor | null;
+    let unread: number;
+    do {
+      seen = this.state.seen;
+      unread = await request(
+        db
+          .transaction("messages")
+          .objectStore("messages")
+          .index("from")
+          .count(
+            IDBKeyRange.bound(["agent", seen?.seq ?? 0], ["agent", []], true),
+          ),
+      );
+    } while (seen !== this.state.seen);
+    this.publish({ unread });
+  }
+
+  async loadOlder() {
+    const first = this.state.messages[0];
+    if (!first || !this.state.hasOlder) return;
+    const older = await latestMessages(await this.database, first.seq);
+    // A sync or a second tap moved the window while this page was read.
+    if (this.state.messages[0] !== first) return;
+    this.window += older.messages.length;
+    this.publish({
+      messages: [...older.messages, ...this.state.messages],
+      hasOlder: older.hasOlder,
     });
   }
 
   setClient(client: ChannelClient | null) {
-    if (client === this.client) return;
-    this.client = client;
-    if (
-      client &&
+    if (client === (this.state.connection?.client ?? null)) return;
+    this.replaced.abort();
+    this.replaced = new AbortController();
+    this.publish({
+      connection: client && { client, signal: this.replaced.signal },
+      ...(client &&
       this.state.availability === "unavailable" &&
       client !== this.unsupportedClient
-    ) {
-      this.publish({ availability: "checking" });
-    }
+        ? { availability: "checking" }
+        : {}),
+    });
     void this.trigger();
   }
 
   trigger = (): Promise<void> => {
-    if (!this.client || this.client === this.unsupportedClient) {
+    const client = this.state.connection?.client;
+    if (!client || client === this.unsupportedClient) {
       return this.running ?? Promise.resolve();
     }
     this.requested = true;
@@ -152,15 +257,15 @@ export class ChannelSync {
   private async drain() {
     try {
       await this.loaded;
-      while (this.requested && this.client) {
+      while (this.requested && this.state.connection) {
         this.requested = false;
-        const client = this.client;
-        if (client === this.unsupportedClient) break;
+        const connection = this.state.connection;
+        if (connection.client === this.unsupportedClient) break;
         try {
-          await this.sync(client);
+          await this.sync(connection);
         } catch (error) {
-          if (client === this.client && missingTool(error)) {
-            this.unsupportedClient = client;
+          if (!connection.signal.aborted && missingTool(error)) {
+            this.unsupportedClient = connection.client;
             this.publish({ availability: "unavailable" });
           }
           // Transient failures are retried by the next ordinary sync trigger.
@@ -173,13 +278,12 @@ export class ChannelSync {
     }
   }
 
-  private async sync(client: ChannelClient) {
+  private async sync({ client, signal }: ChannelConnection) {
     const db = await this.database;
-    while (this.client === client) {
+    while (!signal.aborted) {
       const previous = this.state.cursor;
       const after = previous?.seq ?? 0;
-      const page = await client.syncChannel(after);
-      if (this.client !== client) return;
+      const page = await untilReplaced(client.syncChannel(after), signal);
       if (
         !page.storeId ||
         !Number.isSafeInteger(page.latestSeq) ||
@@ -187,14 +291,21 @@ export class ChannelSync {
       ) {
         throw new Error("Invalid channel cursor");
       }
-      const reset = previous?.storeId !== page.storeId;
-      if (reset && after > 0) {
+      if (previous && previous.storeId !== page.storeId) {
         const cursor = { storeId: page.storeId, seq: 0 };
-        await write(db, (store) => {
-          store.delete(messageKeys(this.bridge));
-          store.put(cursor, ["cursor", this.bridge]);
+        await write(db, (transaction) => {
+          transaction.objectStore("messages").clear();
+          transaction.objectStore("state").delete("seen");
+          transaction.objectStore("state").put(cursor, "cursor");
         });
-        this.publish({ cursor, seen: null, messages: [] });
+        this.window = CHANNEL_WINDOW;
+        this.publish({
+          cursor,
+          seen: null,
+          messages: [],
+          hasOlder: false,
+          unread: 0,
+        });
         continue;
       }
       let seq = after;
@@ -217,28 +328,30 @@ export class ChannelSync {
           .filter((message) => message.from === "client")
           .map((message) => message.id),
       );
-      if (reset || seq > after) {
+      if (!previous || seq > after) {
         // One transaction: a committed cursor can never get ahead of its messages.
-        await write(db, (store) => {
-          if (reset) store.delete(messageKeys(this.bridge));
-          for (const message of page.messages) {
-            store.put(message, ["message", this.bridge, message.seq]);
-          }
-          for (const id of delivered) store.delete(["reply", this.bridge, id]);
-          store.put(cursor, ["cursor", this.bridge]);
+        await write(db, (transaction) => {
+          const messages = transaction.objectStore("messages");
+          for (const message of page.messages) messages.put(message);
+          for (const id of delivered)
+            transaction.objectStore("replies").delete(id);
+          transaction.objectStore("state").put(cursor, "cursor");
         });
       }
+      const messages = page.messages.length
+        ? [...this.state.messages, ...page.messages]
+        : this.state.messages;
       this.publish({
         availability: "available",
         cursor,
-        ...(reset ? { seen: null } : {}),
-        messages: reset
-          ? page.messages
-          : page.messages.length
-            ? [...this.state.messages, ...page.messages]
-            : this.state.messages,
+        messages:
+          messages.length > this.window
+            ? messages.slice(-this.window)
+            : messages,
+        hasOlder: this.state.hasOlder || messages.length > this.window,
         replies: this.state.replies.filter((reply) => !delivered.has(reply.id)),
       });
+      if (page.messages.length) await this.countUnread(db);
       if (seq >= page.latestSeq) return;
     }
   }
@@ -252,23 +365,23 @@ export class ChannelSync {
     )
       return;
     const db = await this.database;
-    if (
-      cursor !== this.state.cursor &&
-      cursor.storeId !== this.state.cursor?.storeId
-    )
-      return;
-    await write(db, (store) =>
-      store.put(cursor, ["seen", this.bridge, cursor.storeId]),
+    if (cursor.storeId !== this.state.cursor?.storeId) return;
+    await write(db, (transaction) =>
+      transaction.objectStore("state").put(cursor, "seen"),
     );
     if (
       this.state.cursor?.storeId === cursor.storeId &&
       (this.state.seen?.seq ?? -1) < cursor.seq
     ) {
       this.publish({ seen: cursor });
+      await this.countUnread(db);
     }
   }
 
   async enqueue(text: string, fileIds: string[]) {
+    if (new TextEncoder().encode(text).length > CHANNEL_TEXT_BYTES) {
+      throw new RangeError("This reply is over the 256 KB limit. Shorten it.");
+    }
     await this.loaded;
     const reply: ChannelReply = {
       id: crypto.randomUUID(),
@@ -276,37 +389,48 @@ export class ChannelSync {
       fileIds,
       at: Date.now(),
     };
-    await write(await this.database, (store) =>
-      store.put(reply, ["reply", this.bridge, reply.id]),
+    await write(await this.database, (transaction) =>
+      transaction.objectStore("replies").put(reply),
     );
     this.publish({ replies: [...this.state.replies, reply] });
     void this.retry(reply.id);
   }
 
   async retry(id: string) {
-    const client = this.client;
+    const connection = this.state.connection;
     const reply = this.state.replies.find((item) => item.id === id);
-    if (!client || !reply || this.state.sending.has(id)) return;
+    if (!connection || !reply || this.state.sending.has(id)) return;
     const { text, fileIds } = reply;
     this.publish({ sending: new Set([...this.state.sending, id]) });
+    let error: string | null = null;
     try {
-      await client.sendChannelMessage({ id, text, fileIds });
+      await untilReplaced(
+        connection.client.sendChannelMessage({ id, text, fileIds }),
+        connection.signal,
+      );
       // Keep the durable reply until sync commits the corresponding message.
       await this.trigger();
-    } catch {
+    } catch (cause) {
       // A restart or failed send leaves the same id available to retry.
+      error = cause instanceof Error ? cause.message : String(cause);
     } finally {
+      const errors = new Map(this.state.errors);
+      if (error) errors.set(id, error);
+      else errors.delete(id);
       this.publish({
+        errors,
         sending: new Set([...this.state.sending].filter((item) => item !== id)),
       });
     }
   }
-}
 
-export function unreadChannelMessages(state: ChannelSnapshot) {
-  const seq =
-    state.seen?.storeId === state.cursor?.storeId ? (state.seen?.seq ?? 0) : 0;
-  return state.messages.filter(
-    (message) => message.from === "agent" && message.seq > seq,
-  ).length;
+  async discard(id: string) {
+    if (this.state.sending.has(id)) return;
+    await write(await this.database, (transaction) =>
+      transaction.objectStore("replies").delete(id),
+    );
+    this.publish({
+      replies: this.state.replies.filter((reply) => reply.id !== id),
+    });
+  }
 }

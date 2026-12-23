@@ -29,6 +29,7 @@ export function SettingsScreen() {
   const {
     state: channel,
     background,
+    notificationsAllowed,
     setBackgroundNotifications,
     unrestricted,
   } = useChannel();
@@ -57,7 +58,7 @@ export function SettingsScreen() {
   const parsedNewRelays = parseRelays(newRelays);
   const newBridgeValid =
     newName.trim().length > 0 &&
-    newServerPubkey.trim().length > 0 &&
+    npubFromPublicKey(newServerPubkey) !== null &&
     parsedNewRelays.length > 0 &&
     parsedNewRelays.every(isValidRelayUrl);
 
@@ -75,7 +76,7 @@ export function SettingsScreen() {
   const saveBridge = async () => {
     if (
       !name.trim() ||
-      !serverPubkey.trim() ||
+      !bridgeNpub ||
       !canonicalNsec ||
       !relaysValid ||
       saving ||
@@ -136,7 +137,14 @@ export function SettingsScreen() {
                 }
               />
             </label>
-            {background && !unrestricted ? (
+            {background && !notificationsAllowed ? (
+              <p className="form-error" role="status">
+                Blocked: Android is not letting hermexVM show channel
+                notifications, so the background connection is off. Allow them
+                in Android&apos;s app notification settings.
+              </p>
+            ) : null}
+            {background && notificationsAllowed && !unrestricted ? (
               <button
                 type="button"
                 className="button secondary compact"
@@ -251,6 +259,11 @@ export function SettingsScreen() {
                   onChange={(event) => setNewRelays(event.target.value)}
                 />
               </label>
+              {newServerPubkey.trim() && !npubFromPublicKey(newServerPubkey) ? (
+                <div className="form-error">
+                  Enter a valid bridge public key.
+                </div>
+              ) : null}
               <button
                 type="button"
                 className="button primary"
@@ -360,6 +373,9 @@ export function SettingsScreen() {
               </button>
             ) : null}
           </label>
+          {!bridgeNpub ? (
+            <div className="form-error">Enter a valid bridge public key.</div>
+          ) : null}
           {!canonicalNsec ? (
             <div className="form-error">Enter a valid nsec secret key.</div>
           ) : null}
@@ -370,7 +386,7 @@ export function SettingsScreen() {
               saving ||
               transportReplacing ||
               !name.trim() ||
-              !serverPubkey.trim() ||
+              !bridgeNpub ||
               !canonicalNsec ||
               !relaysValid
             }

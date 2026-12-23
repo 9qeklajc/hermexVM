@@ -49,8 +49,12 @@ import {
 } from "./query";
 import { isCurrentTransport, shouldRunActivityStream } from "./mobile-state";
 import { useConnectionResume } from "./use-connection-resume";
-import { ChannelContext, useChannelController } from "./channel-context";
-import { stopChannelNotifications } from "./channel-native";
+import {
+  ChannelContext,
+  deleteChannelData,
+  useChannelController,
+} from "./channel-context";
+import { channelIdentity, channelNamespace } from "./channel-native";
 
 // ---------------------------------------------------------------------------
 // Navigation — a simple mobile screen stack with Android back support.
@@ -293,7 +297,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ? client
         : null,
     ready,
-    viewing: stack.at(-1)?.kind === "channel",
     openChannel,
   });
   const channelEngine = channel.engine;
@@ -444,8 +447,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     void (async () => {
       let lastError: unknown = null;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS && !cancelled; attempt++) {
-        const candidate = makeClient(config);
+        let candidate: HermesChatClient | null = null;
         try {
+          candidate = makeClient(config);
           await Promise.race([
             candidate.connect(),
             new Promise<never>((_, reject) =>
@@ -477,7 +481,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           // Fully tear down (await!) before retrying: the next attempt reuses
           // the same pubkey, so a lingering relay subscription from this
           // attempt would collide and swallow the next response.
-          await candidate.close().catch(() => undefined);
+          await candidate?.close().catch(() => undefined);
           if (cancelled) return;
           if (attempt < MAX_ATTEMPTS) await sleep(1500);
         }
@@ -823,7 +827,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       persistConnections(updated);
       setStack([{ kind: updated ? "agents" : "connect" }]);
-      if (!updated) await stopChannelNotifications();
+      if (!updated) {
+        await deleteChannelData();
+        return;
+      }
+      const removed = connections.profiles.find((profile) => profile.id === id);
+      const identity = removed && channelIdentity(removed.config);
+      if (!identity) return;
+      const namespace = channelNamespace(identity);
+      const shared = updated.profiles.some((profile) => {
+        const other = channelIdentity(profile.config);
+        return other && channelNamespace(other) === namespace;
+      });
+      if (!shared) await deleteChannelData(removed.config);
     },
     [activateRouteCache, connections, persistConnections, queryClient],
   );
@@ -839,7 +855,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setConnections(null);
     setConfig(null);
     setStack([{ kind: "connect" }]);
-    await stopChannelNotifications();
+    await deleteChannelData();
   }, [queryClient]);
 
   useEffect(() => {

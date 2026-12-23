@@ -4,6 +4,7 @@ import {
   DEFAULT_SERVER_PUBKEY,
   clientNpubFromPrivateKey,
   isValidRelayUrl,
+  npubFromPublicKey,
   parseRelays,
   type HermesConfig,
 } from "../lib/api";
@@ -42,6 +43,7 @@ export function ConnectScreen() {
   }, [config]);
 
   const busy = status === "connecting";
+  const bridgeKeyValid = npubFromPublicKey(serverPubkey) !== null;
   const clientNpub = clientNpubFromPrivateKey(privateKey);
   const parsedRelays = parseRelays(relays);
   const relaysValid =
@@ -85,8 +87,12 @@ export function ConnectScreen() {
             placeholder="npub… / nprofile… / hex"
             value={serverPubkey}
             onChange={(event) => setServerPubkey(event.target.value)}
+            aria-invalid={Boolean(serverPubkey.trim()) && !bridgeKeyValid}
           />
         </label>
+        {serverPubkey.trim() && !bridgeKeyValid ? (
+          <div className="form-error">Enter a valid bridge public key.</div>
+        ) : null}
         <RelayEditor
           value={relays}
           valid={relaysValid}
@@ -137,7 +143,7 @@ export function ConnectScreen() {
             busy ||
             !bridgeName.trim() ||
             !clientNpub ||
-            !serverPubkey.trim() ||
+            !bridgeKeyValid ||
             !relaysValid
           }
           onClick={submit}

@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import { Buffer } from "buffer";
 import { describe, expect, it, vi } from "vitest";
+import type { ChannelClient } from "./channel";
 import {
   CHANNEL_RANGE_BYTES,
+  downloadChannelFile,
   sanitizeChannelFilename,
   streamChannelFile,
 } from "./channel-file";
 
-type Disk = NonNullable<Parameters<typeof streamChannelFile>[5]>;
+type Disk = NonNullable<Parameters<typeof streamChannelFile>[6]>;
 
 function memoryDisk() {
   const files = new Map<string, Buffer>();
@@ -68,6 +70,11 @@ function relayFile(contents: Buffer) {
   };
 }
 
+const connect = (
+  client: Pick<ChannelClient, "readChannelFile">,
+  signal = new AbortController().signal,
+) => ({ client: client as ChannelClient, signal });
+
 describe("channel file streaming", () => {
   it("resumes from existing partial size, verifies SHA and renames only after completion", async () => {
     const contents = Buffer.alloc(CHANNEL_RANGE_BYTES * 2 + 5, 65);
@@ -80,13 +87,14 @@ describe("channel file streaming", () => {
       .mockRejectedValueOnce(new Error("socket drop"));
     const progress = vi.fn();
     await expect(
-      streamChannelFile(client, "id", 0, file, progress, disk),
+      streamChannelFile(connect(client), "ns", "id", 0, file, progress, disk),
     ).rejects.toThrow("socket drop");
     expect([...files.keys()][0]).toMatch(/\.part$/);
     expect(progress).toHaveBeenLastCalledWith(CHANNEL_RANGE_BYTES);
     client.readChannelFile.mockClear();
     const local = await streamChannelFile(
-      client,
+      connect(client),
+      "ns",
       "id",
       0,
       file,
@@ -125,11 +133,11 @@ describe("channel file streaming", () => {
       });
     for (let i = 0; i < 2; i++) {
       await expect(
-        streamChannelFile(client, "id", 0, file, vi.fn(), disk),
+        streamChannelFile(connect(client), "ns", "id", 0, file, vi.fn(), disk),
       ).rejects.toThrow("Invalid attachment range");
     }
     await expect(
-      streamChannelFile(client, "id", 0, file, vi.fn(), disk),
+      streamChannelFile(connect(client), "ns", "id", 0, file, vi.fn(), disk),
     ).rejects.toThrow("checksum");
     expect(files.size).toBe(0);
   });
@@ -139,12 +147,63 @@ describe("channel file streaming", () => {
     const file = attachment(contents);
     const client = relayFile(contents);
     const { disk, files } = memoryDisk();
-    const local = await streamChannelFile(client, "id", 0, file, vi.fn(), disk);
+    const local = await streamChannelFile(
+      connect(client),
+      "ns",
+      "id",
+      0,
+      file,
+      vi.fn(),
+      disk,
+    );
     expect(client.readChannelFile).not.toHaveBeenCalled();
     expect(files.get(local.path)?.length).toBe(0);
     expect(sanitizeChannelFilename("..\\../.secret\u0000.zip")).toBe(
       "secret_.zip",
     );
     expect(sanitizeChannelFilename("../..")).toBe("attachment");
+  });
+
+  it("stops on a replaced client and resumes the partial file on the current one", async () => {
+    const contents = Buffer.alloc(CHANNEL_RANGE_BYTES * 2, 66);
+    const file = attachment(contents);
+    const { disk, files } = memoryDisk();
+    const old = relayFile(contents);
+    const next = old.readChannelFile.getMockImplementation()!;
+    old.readChannelFile
+      .mockImplementationOnce(next)
+      .mockReturnValue(new Promise<never>(() => {}));
+    const replaced = new AbortController();
+    const first = downloadChannelFile(
+      connect(old, replaced.signal),
+      "ns",
+      "id",
+      0,
+      file,
+      vi.fn(),
+      disk,
+    );
+    await vi.waitFor(() =>
+      expect(old.readChannelFile).toHaveBeenCalledTimes(2),
+    );
+    const current = relayFile(contents);
+    const second = downloadChannelFile(
+      connect(current),
+      "ns",
+      "id",
+      0,
+      file,
+      vi.fn(),
+      disk,
+    );
+    replaced.abort();
+    await expect(first).rejects.toThrow("replaced");
+    const local = await second;
+    expect(
+      current.readChannelFile.mock.calls.map(([range]) => range.offsetBytes),
+    ).toEqual([CHANNEL_RANGE_BYTES]);
+    expect(old.readChannelFile).toHaveBeenCalledTimes(2);
+    expect(local.path).toMatch(/^channel\/ns\//);
+    expect(files.get(local.path)).toEqual(contents);
   });
 });

@@ -10,21 +10,23 @@ import {
 } from "react";
 import {
   ChannelSync,
+  deleteChannelDatabase,
   EMPTY_CHANNEL,
   openChannelDatabase,
   type ChannelClient,
 } from "./channel";
+import { deleteChannelFiles } from "./channel-file";
 import {
-  channelBridgePubkey,
+  channelConversationKey,
+  channelIdentity,
+  channelNamespace,
   channelNative,
-  channelNativeIdentity,
   hasNativeChannel,
   runChannelNative,
 } from "./channel-native";
 import type { HermesConfig } from "./api";
 
 const PREFERENCE_KEY = "hermex.channel.backgroundNotifications";
-let database: ReturnType<typeof openChannelDatabase> | undefined;
 const emptySnapshot = () => EMPTY_CHANNEL;
 const noSubscription = () => () => {};
 
@@ -38,26 +40,38 @@ export function useChannel() {
   return value;
 }
 
+/**
+ * Erase channel history, downloads and notification state of one connection,
+ * or of every connection when none is given.
+ */
+export async function deleteChannelData(config?: HermesConfig) {
+  const identity = config ? channelIdentity(config) : null;
+  if (config && !identity) return;
+  const namespace = identity ? channelNamespace(identity) : undefined;
+  await Promise.all([
+    runChannelNative(() => channelNative.forget(identity ?? {})),
+    deleteChannelDatabase(namespace),
+    hasNativeChannel ? deleteChannelFiles(namespace) : null,
+  ]);
+}
+
 export function useChannelController({
   config,
   client,
   ready,
-  viewing,
   openChannel,
 }: {
   config: HermesConfig | null;
   client: ChannelClient | null;
   ready: boolean;
-  viewing: boolean;
   openChannel: () => void;
 }) {
-  const bridgePubkey = channelBridgePubkey(config);
+  const identity = useMemo(() => config && channelIdentity(config), [config]);
+  // A string, so relay-only edits keep the engine and its history.
+  const namespace = identity && channelNamespace(identity);
   const engine = useMemo(
-    () =>
-      bridgePubkey
-        ? new ChannelSync(bridgePubkey, (database ??= openChannelDatabase()))
-        : null,
-    [bridgePubkey],
+    () => (namespace ? new ChannelSync(openChannelDatabase(namespace)) : null),
+    [namespace],
   );
   const state = useSyncExternalStore(
     engine?.subscribe ?? noSubscription,
@@ -66,14 +80,8 @@ export function useChannelController({
   const [active, setActive] = useState(!document.hidden);
   const [background, setBackground] = useState<boolean | null>(null);
   const [unrestricted, setUnrestricted] = useState(false);
+  const [notificationsAllowed, setNotificationsAllowed] = useState(true);
   const [nativeSeenReady, setNativeSeenReady] = useState(false);
-  const identity = useMemo(
-    () =>
-      hasNativeChannel && config && bridgePubkey
-        ? channelNativeIdentity(config, bridgePubkey)
-        : null,
-    [config, bridgePubkey],
-  );
 
   useEffect(() => {
     if (!engine) return;
@@ -94,17 +102,16 @@ export function useChannelController({
         if (hasNativeChannel) {
           void channelNative
             .status()
-            .then((status) => setUnrestricted(status.unrestricted))
+            .then((status) => {
+              setUnrestricted(status.unrestricted);
+              setNotificationsAllowed(status.notificationsAllowed);
+            })
             .catch(() => {});
         }
       }
     });
     return () => void listener.then((handle) => handle.remove());
   }, [engine]);
-
-  useEffect(() => {
-    if (viewing && active) void engine?.markSeen().catch(() => {});
-  }, [active, engine, state.cursor, viewing]);
 
   useEffect(() => {
     if (!hasNativeChannel) return;
@@ -139,6 +146,12 @@ export function useChannelController({
       const status = await channelNative.status();
       if (cancelled) return;
       setUnrestricted(status.unrestricted);
+      setNotificationsAllowed(status.notificationsAllowed);
+      if (!status.notificationsAllowed) {
+        // A listener that cannot alert only costs battery.
+        await channelNative.stop();
+        return;
+      }
       const matches =
         status.bridgePubkey === identity.bridgePubkey &&
         status.clientPubkey === identity.clientPubkey;
@@ -150,6 +163,7 @@ export function useChannelController({
       const latest = engine?.snapshot();
       await channelNative.start({
         ...identity,
+        conversationKey: channelConversationKey(config, identity.bridgePubkey),
         relays: config.relays,
         seen:
           latest?.seen ??
@@ -158,16 +172,33 @@ export function useChannelController({
             : undefined),
       });
       if (!cancelled) setNativeSeenReady(true);
+      // A rejected start is tried again when `active` next turns true.
     }).catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [active, ready, background, engine, identity, config, state.availability]);
+  }, [
+    active,
+    ready,
+    background,
+    notificationsAllowed,
+    engine,
+    identity,
+    config,
+    state.availability,
+  ]);
 
   const storeId = state.cursor?.storeId;
   const seenSeq = state.seen?.seq ?? 0;
   useEffect(() => {
-    if (!identity || !storeId || !background || !nativeSeenReady) return;
+    if (
+      !hasNativeChannel ||
+      !identity ||
+      !storeId ||
+      !background ||
+      !nativeSeenReady
+    )
+      return;
     let cancelled = false;
     void runChannelNative(async () => {
       if (cancelled) return;
@@ -186,7 +217,7 @@ export function useChannelController({
   }, [background, identity, nativeSeenReady, seenSeq, storeId]);
 
   useEffect(() => {
-    if (!identity) return;
+    if (!hasNativeChannel || !identity) return;
     const listener = channelNative.addListener(
       "channelTap",
       ({ bridgePubkey, clientPubkey }) => {
@@ -204,11 +235,13 @@ export function useChannelController({
   }, [engine, identity, openChannel]);
 
   return {
-    bridgePubkey,
+    namespace,
     engine,
     state,
+    active,
     background,
     setBackgroundNotifications,
+    notificationsAllowed,
     unrestricted,
   };
 }
