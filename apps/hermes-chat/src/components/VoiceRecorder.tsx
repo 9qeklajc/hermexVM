@@ -43,7 +43,7 @@ const BUSY_PHASES: ReadonlySet<Phase> = new Set([
 // clips (especially German) are sometimes misdetected and come out in the
 // wrong language — pinning EN/DE transcribes verbatim, never translating.
 const LANGUAGE_CYCLE: HermesTranscriptionLanguage[] = ["auto", "en", "de"];
-const LANGUAGE_STORAGE_KEY = "hermes.chat.voice.language";
+export const LANGUAGE_STORAGE_KEY = "hermes.chat.voice.language";
 
 const MicIcon = () => (
   <svg
