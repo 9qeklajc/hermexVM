@@ -46,6 +46,16 @@ describe("copyText", () => {
     expect(area.remove).toHaveBeenCalled();
   });
 
+  it("removes the temporary text even if the fallback throws", async () => {
+    vi.stubGlobal("navigator", {});
+    const { area, execCommand } = fakeDocument();
+    execCommand.mockImplementation(() => {
+      throw new Error("denied");
+    });
+    await expect(copyText("private")).rejects.toThrow("denied");
+    expect(area.remove).toHaveBeenCalledOnce();
+  });
+
   it("reports a refused copy instead of confirming it", async () => {
     vi.stubGlobal("navigator", {});
     const { area } = fakeDocument(false);

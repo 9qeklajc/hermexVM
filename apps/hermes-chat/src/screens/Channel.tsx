@@ -730,6 +730,7 @@ export function ChannelScreen({ id }: { id: string }) {
                   disabled={!canSend || saving}
                 />
                 <VoiceRecorder
+                  key={draftKey}
                   client={connected}
                   disabled={!canSend}
                   draftKey={draftKey}
