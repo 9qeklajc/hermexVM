@@ -1,104 +1,141 @@
+import { TalkError } from "./talk";
 import {
   startVoiceRecording,
-  type VoiceRecorderResult,
+  VoiceUnsupportedError,
   type VoiceRecorderHandle,
+  type VoiceRecorderResult,
 } from "./voice";
-// 40 ms frames: reject isolated clicks and require a sustained quiet tail.
-export class Endpoint {
-  private floor = 0.005;
-  private frames = 0;
-  private voice = 0;
+
+const FRAME_MS = 40;
+/** The quietest moment of this time is the background noise. */
+const NOISE_WINDOW_MS = 3_000;
+/** Shorter sounds are clicks. */
+const MIN_SOUND_MS = 80;
+const MIN_SPEECH_MS = 250;
+/** Longer than a pause for thought between two words. */
+const END_SILENCE_MS = 1_300;
+const NO_SPEECH_MS = 15_000;
+
+/** Decides from the loudness alone when someone has spoken and stopped. */
+export class EndOfSpeech {
+  private now = 0;
+  private recent: { at: number; rms: number }[] = [];
+  private spoken = 0;
   private quiet = 0;
-  heard = false;
-  sample(rms: number) {
-    this.frames++;
-    if (this.frames <= 5) {
-      this.floor = Math.min(
-        0.06,
-        Math.max(0.003, this.floor * 0.6 + rms * 0.4),
-      );
+  private sound = { ms: 0, sum: 0 };
+
+  /** Speech was heard. Steady noise counts only until the window absorbs it. */
+  get heard() {
+    const { ms } = this.sound;
+    return this.spoken + (ms >= MIN_SOUND_MS ? ms : 0) >= MIN_SPEECH_MS;
+  }
+
+  get sounding() {
+    return this.sound.ms > 0;
+  }
+
+  /** Whether the utterance is complete. */
+  sample(rms: number, ms: number): boolean {
+    this.now += ms;
+    this.recent.push({ at: this.now, rms });
+    while (this.recent[0]!.at < this.now - NOISE_WINDOW_MS) this.recent.shift();
+    const noise = Math.min(...this.recent.map((frame) => frame.rms));
+    if (rms > Math.max(0.01, noise * 3)) {
+      this.sound = { ms: this.sound.ms + ms, sum: this.sound.sum + rms * ms };
+      this.quiet = this.sound.ms >= MIN_SOUND_MS ? 0 : this.quiet + ms;
       return false;
     }
-    if (rms > Math.max(0.012, this.floor * 2.7)) {
-      this.quiet = 0;
-      if (++this.voice >= 5) this.heard = true;
-    } else {
-      this.voice = 0;
-      this.quiet++;
-      this.floor = this.floor * 0.96 + Math.min(rms, 0.09) * 0.04;
-    }
-    return this.heard && this.quiet >= 18;
+    const { ms: length, sum } = this.sound;
+    // Speech ends by getting quieter. If instead the background caught up with
+    // the sound, it was a fan or an engine.
+    if (length >= MIN_SOUND_MS && rms < (sum / length) * 0.6)
+      this.spoken += length;
+    this.sound = { ms: 0, sum: 0 };
+    this.quiet += ms;
+    return this.heard && this.quiet >= END_SILENCE_MS;
   }
 }
+
+/** Record one utterance; rejects without speech, and on every abort. */
 export function recordUtterance(
   signal: AbortSignal,
+  maxDurationMs: number,
+  opened: () => void,
 ): Promise<VoiceRecorderResult> {
   return new Promise((resolve, reject) => {
-    const detector = new Endpoint();
-    let ctx: AudioContext | undefined,
-      handle: VoiceRecorderHandle | undefined,
-      interval: ReturnType<typeof setInterval> | undefined;
-    const local = new AbortController();
-    const clean = () => {
-      clearInterval(interval);
-      signal.removeEventListener("abort", abort);
-      if (ctx) {
-        void ctx.close().catch(() => {});
-        ctx = undefined;
-      }
-      local.abort();
+    const speech = new EndOfSpeech();
+    const recording = new AbortController();
+    let context: AudioContext | undefined;
+    let handle: VoiceRecorderHandle | undefined;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const release = () => {
+      clearInterval(timer);
+      signal.removeEventListener("abort", stopped);
+      void context?.close().catch(() => {});
+      context = undefined;
+      recording.abort(); // releases the microphone, also while it still opens
     };
-    const fail = (e: unknown) => {
-      clean();
-      reject(e);
+    const fail = (cause: unknown) => {
+      release();
+      reject(
+        cause instanceof VoiceUnsupportedError
+          ? new TalkError("noTranscription")
+          : cause,
+      );
     };
-    const abort = () => fail(new Error("Stopped"));
-    if (signal.aborted) {
-      abort();
-      return;
-    }
-    signal.addEventListener("abort", abort, { once: true });
-    void startVoiceRecording(
+    const stopped = () => fail(new Error("Stopped"));
+    if (signal.aborted) return stopped();
+    signal.addEventListener("abort", stopped, { once: true });
+
+    const watch = (stream: MediaStream) => {
+      for (const track of stream.getAudioTracks())
+        for (const event of ["mute", "ended"])
+          track.addEventListener(
+            event,
+            () => fail(new TalkError("microphone")),
+            { once: true, signal: recording.signal },
+          );
+      context = new AudioContext();
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 2048;
+      context.createMediaStreamSource(stream).connect(analyser);
+      void context.resume().catch(fail);
+      const samples = new Float32Array(analyser.fftSize);
+      const start = performance.now();
+      let last = start;
+      timer = setInterval(() => {
+        analyser.getFloatTimeDomainData(samples);
+        const rms = Math.sqrt(
+          samples.reduce((sum, value) => sum + value * value, 0) /
+            samples.length,
+        );
+        const now = performance.now();
+        const ended = speech.sample(rms, now - last);
+        last = now;
+        if (ended) handle?.stop();
+        else if (
+          !speech.heard &&
+          !speech.sounding &&
+          now - start > NO_SPEECH_MS
+        )
+          fail(new TalkError("silence"));
+      }, FRAME_MS);
+    };
+
+    startVoiceRecording(
       {
         onError: fail,
         onStop: (clip) => {
-          clean();
-          if (detector.heard && clip.blob.size) resolve(clip);
-          else reject(new Error("No speech detected"));
+          if (!speech.heard || !clip.blob.size)
+            return fail(new TalkError("silence"));
+          release();
+          resolve(clip);
         },
       },
-      {
-        signal: local.signal,
-        onStream(stream) {
-          ctx = new AudioContext();
-          const source = ctx.createMediaStreamSource(stream),
-            analyser = ctx.createAnalyser();
-          source.connect(analyser);
-          analyser.fftSize = 1024;
-          const samples = new Float32Array(analyser.fftSize);
-          const start = performance.now();
-          for (const track of stream.getAudioTracks())
-            for (const event of ["mute", "ended"])
-              track.addEventListener(
-                event,
-                () => fail(new Error("Microphone interrupted")),
-                { once: true, signal: local.signal },
-              );
-          void ctx.resume().catch(fail);
-          interval = setInterval(() => {
-            analyser.getFloatTimeDomainData(samples);
-            let sum = 0;
-            for (const x of samples) sum += x * x;
-            if (detector.sample(Math.sqrt(sum / samples.length)))
-              handle?.stop();
-            else if (!detector.heard && performance.now() - start > 12000)
-              fail(new Error("No speech detected"));
-          }, 40);
-        },
-      },
-    ).then((h) => {
-      handle = h;
-      if (local.signal.aborted) h.cancel();
+      { signal: recording.signal, onStream: watch, maxDurationMs },
+    ).then((started) => {
+      handle = started;
+      if (!recording.signal.aborted) opened();
     }, fail);
   });
 }

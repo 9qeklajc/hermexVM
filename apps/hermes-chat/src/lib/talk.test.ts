@@ -1,60 +1,189 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { TalkSession, type TalkIO, type TalkState } from "./talk";
-import { Endpoint } from "./talk-record";
-function deferred<T>() {
-  let resolve!: (t: T) => void;
-  const promise = new Promise<T>((r) => (resolve = r));
-  return { resolve, promise };
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SpeakResult } from "./speech";
+import {
+  heardText,
+  idleTalk,
+  OFFLINE_GRACE_MS,
+  reduceTalk,
+  SPOKEN_MARK,
+  TalkError,
+  talkLanguage,
+  TalkSession,
+  WORKING_NOTE_MS,
+  type TalkEvent,
+  type TalkPhase,
+  type TalkState,
+  type TalkTurn,
+} from "./talk";
+
+const at = (phase: TalkPhase): TalkState => ({ ...idleTalk, phase, turn: 3 });
+const PHASES: TalkPhase[] = [
+  "idle",
+  "listening",
+  "transcribing",
+  "sending",
+  "waiting",
+  "speaking",
+  "paused",
+  "error",
+];
+
+describe("reduceTalk", () => {
+  const turn = 3;
+  const table: [TalkEvent, Partial<Record<TalkPhase, TalkPhase>>][] = [
+    [
+      { type: "start" },
+      { idle: "listening", paused: "listening", error: "listening" },
+    ],
+    [{ type: "opened", turn }, { listening: "listening" }],
+    [{ type: "speechEnded", turn }, { listening: "transcribing" }],
+    [{ type: "transcribed", turn, text: "hi" }, { transcribing: "sending" }],
+    [{ type: "transcribed", turn, text: "" }, { transcribing: "error" }],
+    [{ type: "accepted", turn }, { sending: "waiting" }],
+    [
+      { type: "answered", turn, text: "yes" },
+      { sending: "speaking", waiting: "speaking" },
+    ],
+    [
+      { type: "answered", turn, text: " " },
+      { sending: "error", waiting: "error" },
+    ],
+    [{ type: "spoken", turn }, { speaking: "listening" }],
+    [{ type: "interrupted", turn }, { speaking: "listening" }],
+  ];
+  for (const [event, changes] of table)
+    it(`${JSON.stringify(event)} only fits its own phases`, () => {
+      for (const phase of PHASES) {
+        const state = at(phase);
+        const next = reduceTalk(state, event);
+        if (changes[phase]) expect(next.phase).toBe(changes[phase]);
+        else expect(next).toBe(state);
+      }
+    });
+
+  it("ends, pauses and fails from every live phase", () => {
+    for (const phase of PHASES.slice(1, 6)) {
+      expect(reduceTalk(at(phase), { type: "stop" }).phase).toBe("idle");
+      expect(reduceTalk(at(phase), { type: "pause" }).phase).toBe("paused");
+      expect(
+        reduceTalk(at(phase), { type: "fail", turn, problem: "timeout" }),
+      ).toMatchObject({ phase: "error", problem: "timeout" });
+    }
+  });
+
+  it("ignores every result of an earlier turn", () => {
+    for (const phase of PHASES)
+      for (const [event] of table) {
+        if (event.type === "start") continue;
+        const state = at(phase);
+        expect(reduceTalk(state, { ...event, turn: 2 } as TalkEvent)).toBe(
+          state,
+        );
+      }
+  });
+});
+
+function later<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (cause: unknown) => void;
+  const promise = new Promise<T>((yes, no) => ([resolve, reject] = [yes, no]));
+  return { promise, resolve, reject };
 }
-const tick = async () => {
-  for (let i = 0; i < 12; i++) await Promise.resolve();
-};
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
 function setup() {
-  const clip = deferred<string>(),
-    text = deferred<string>(),
-    answer = deferred<string>(),
-    end = deferred<"done" | "error">();
-  const states: TalkState[] = [];
-  let pause = () => {};
-  const io = {
-    lang: "en",
-    record: vi
-      .fn<TalkIO<string>["record"]>()
-      .mockImplementationOnce(() => clip.promise)
-      .mockImplementation(() => new Promise(() => {})),
-    transcribe: vi.fn(() => text.promise),
-    send: vi.fn((_s: string, w: () => void, p: () => void) => {
-      pause = p;
-      w();
-      return answer.promise;
+  const records: ReturnType<typeof later<string>>[] = [];
+  const texts: ReturnType<typeof later<string>>[] = [];
+  const answers: (ReturnType<typeof later<string>> & { turn: TalkTurn })[] = [];
+  const spoken: { text: string; end: (result: SpeakResult) => void }[] = [];
+  const phases: TalkPhase[] = [];
+  let microphone = false;
+  let speaker = false;
+  const speech = {
+    isAvailable: vi.fn(async () => true),
+    listVoices: async () => [],
+    speak: vi.fn((text: string) => {
+      expect(microphone).toBe(false);
+      speaker = true;
+      const { promise, resolve } = later<SpeakResult>();
+      const end = (result: SpeakResult) => {
+        speaker = false;
+        resolve(result);
+      };
+      spoken.push({ text, end });
+      return promise;
     }),
-    speech: {
-      isAvailable: async () => true,
-      listVoices: async () => [],
-      speak: vi.fn(() => end.promise),
-      stop: vi.fn(async () => {}),
-    },
+    stop: vi.fn(async () => spoken.at(-1)?.end("stopped")),
   };
-  const s = new TalkSession(io, (state) => states.push(state));
-  void s.start();
-  return { s, states, io, clip, text, answer, end, pause: () => pause() };
+  const io = {
+    speech,
+    language: "en" as const,
+    record: vi.fn((signal: AbortSignal, opened: () => void) => {
+      expect(speaker).toBe(false);
+      microphone = true;
+      opened();
+      const record = later<string>();
+      signal.addEventListener("abort", () => (microphone = false));
+      records.push(record);
+      return record.promise.finally(() => (microphone = false));
+    }),
+    transcribe: vi.fn(() => {
+      texts.push(later<string>());
+      return texts.at(-1)!.promise;
+    }),
+    ask: vi.fn((_text: string, turn: TalkTurn) => {
+      answers.push({ ...later<string>(), turn });
+      return answers.at(-1)!.promise;
+    }),
+  };
+  const talk = new TalkSession<string>(io, ({ phase }) => phases.push(phase));
+  /** Drive the first turn until `phase`. */
+  const until = async (phase: TalkPhase) => {
+    talk.start();
+    await settle();
+    const steps: [TalkPhase, () => void][] = [
+      ["listening", () => records[0]!.resolve("clip")],
+      ["transcribing", () => texts[0]!.resolve("hello")],
+      ["sending", () => answers[0]!.turn.accepted()],
+      ["waiting", () => answers[0]!.resolve("Hi there.")],
+    ];
+    for (const [now, step] of steps) {
+      if (talk.state.phase === phase) return;
+      expect(talk.state.phase).toBe(now);
+      step();
+      await settle();
+    }
+    expect(talk.state.phase).toBe(phase);
+  };
+  const live = () => microphone;
+  return {
+    talk,
+    io,
+    speech,
+    records,
+    texts,
+    answers,
+    spoken,
+    phases,
+    until,
+    live,
+  };
 }
+
+beforeEach(() => void vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
-describe("Talk ownership", () => {
-  it("sends once and waits for playback before listening again", async () => {
-    const f = setup();
-    await tick();
-    f.clip.resolve("a");
-    f.clip.resolve("duplicate");
-    await tick();
-    f.text.resolve("hello");
-    await tick();
-    f.answer.resolve("final");
-    await tick();
-    expect(f.io.record).toHaveBeenCalledTimes(1);
-    f.end.resolve("done");
-    await tick();
-    expect(f.states.map((s) => s.phase)).toEqual([
+
+describe("TalkSession", () => {
+  it("repeats the loop, sends each turn once and marks it as spoken", async () => {
+    const t = setup();
+    await t.until("speaking");
+    expect(t.io.ask.mock.calls[0]![0]).toBe(`${SPOKEN_MARK}hello`);
+    expect(t.spoken.map(({ text }) => text)).toEqual(["Hi there."]);
+    expect(t.live()).toBe(false);
+    expect(t.io.record).toHaveBeenCalledTimes(1);
+    t.spoken[0]!.end("done");
+    await settle();
+    expect(t.phases.filter((phase, i, all) => phase !== all[i - 1])).toEqual([
       "listening",
       "transcribing",
       "sending",
@@ -62,103 +191,170 @@ describe("Talk ownership", () => {
       "speaking",
       "listening",
     ]);
-    expect(f.s.state.turn).toBe(2);
-    expect(f.io.send).toHaveBeenCalledTimes(1);
-    f.s.stop();
+    expect(t.talk.state.turn).toBe(2);
+    expect(t.live()).toBe(true);
+    expect(t.io.ask).toHaveBeenCalledTimes(1);
+    t.talk.stop();
+    expect(t.live()).toBe(false);
   });
-  it.each(["listening", "transcribing", "waiting", "speaking"])(
-    "drops late completions after stopping in %s",
+
+  it.each(PHASES.slice(1, 6))(
+    "going to the background while %s releases everything for good",
     async (phase) => {
-      const f = setup();
-      await tick();
-      if (phase !== "listening") {
-        f.clip.resolve("a");
-        await tick();
-      }
-      if (["waiting", "speaking"].includes(phase)) {
-        f.text.resolve("hello");
-        await tick();
-      }
-      if (phase === "speaking") {
-        f.answer.resolve("reply");
-        await tick();
-      }
-      const count = f.io.send.mock.calls.length;
-      f.s.stop();
-      expect(f.io.record.mock.calls[0]?.[0].aborted).toBe(true);
-      f.clip.resolve("late");
-      f.text.resolve("late");
-      f.answer.resolve("late");
-      f.end.resolve("done");
-      await tick();
-      expect(f.s.state.phase).toBe("idle");
-      expect(f.io.send).toHaveBeenCalledTimes(count);
-      expect(f.io.record).toHaveBeenCalledTimes(1);
+      const t = setup();
+      await t.until(phase);
+      const asked = t.io.ask.mock.calls.length;
+      t.talk.stop();
+      expect(t.live()).toBe(false);
+      expect(t.speech.stop).toHaveBeenCalled();
+      t.records[0]?.resolve("late");
+      t.texts[0]?.resolve("late");
+      t.answers[0]?.resolve("late");
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(t.talk.state.phase).toBe("idle");
+      expect(t.io.ask).toHaveBeenCalledTimes(asked);
+      expect(t.io.record).toHaveBeenCalledTimes(1);
+      expect(t.answers[0]?.turn.signal.aborted ?? true).toBe(true);
     },
   );
-  it("does not read an unrelated reply during transcription or across conversations", async () => {
-    const a = setup(),
-      b = setup();
-    await tick();
-    a.clip.resolve("a");
-    await tick();
-    a.answer.resolve("old");
-    a.s.stop();
-    a.text.resolve("late");
-    await tick();
-    expect(a.io.send).not.toHaveBeenCalled();
-    expect(b.io.speech.speak).not.toHaveBeenCalled();
-    b.s.stop();
+
+  it("drops a transcript of an earlier turn after a restart", async () => {
+    const t = setup();
+    await t.until("transcribing");
+    t.talk.stop();
+    t.talk.start();
+    await settle();
+    t.texts[0]!.resolve("old words");
+    await settle();
+    expect(t.talk.state).toMatchObject({ phase: "listening", transcript: "" });
+    expect(t.io.ask).not.toHaveBeenCalled();
+    t.talk.stop();
   });
-  it("pauses on a prompt and ignores the later result", async () => {
-    const f = setup();
-    await tick();
-    f.clip.resolve("a");
-    f.text.resolve("hello");
-    await tick();
-    f.pause();
-    f.answer.resolve("late");
-    await tick();
-    expect(f.s.state.phase).toBe("paused");
-    expect(f.io.record).toHaveBeenCalledTimes(1);
+
+  it("never sends noise or sound descriptions", async () => {
+    const t = setup();
+    await t.until("transcribing");
+    t.texts[0]!.resolve(" [BLANK_AUDIO] (music) ");
+    await settle();
+    expect(t.talk.state).toMatchObject({ phase: "error", problem: "silence" });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(t.io.record).toHaveBeenCalledTimes(1);
+    expect(t.io.ask).not.toHaveBeenCalled();
   });
-  it("does not send silence or replay a failed turn", async () => {
-    const f = setup();
-    f.clip.resolve("a");
-    f.text.resolve(" ");
-    await tick();
-    expect(f.s.state.phase).toBe("error");
-    void f.s.start();
-    await tick();
-    expect(f.io.send).not.toHaveBeenCalled();
-    f.s.stop();
+
+  it("does not send again after an unconfirmed turn; retry needs new speech", async () => {
+    const t = setup();
+    await t.until("waiting");
+    t.answers[0]!.reject(new TalkError("unconfirmed"));
+    await settle();
+    expect(t.talk.state.problem).toBe("unconfirmed");
+    t.talk.start();
+    await settle();
+    expect(t.talk.state.phase).toBe("listening");
+    expect(t.io.ask).toHaveBeenCalledTimes(1);
+    t.talk.stop();
   });
-  it("stops on playback error", async () => {
-    const f = setup();
-    f.clip.resolve("a");
-    f.text.resolve("hi");
-    f.answer.resolve("reply");
-    f.end.resolve("error");
-    await tick();
-    expect(f.s.state.phase).toBe("error");
+
+  it("survives a short connection loss mid-turn and ends after a long one", async () => {
+    const t = setup();
+    await t.until("waiting");
+    t.talk.setOnline(false);
+    await vi.advanceTimersByTimeAsync(OFFLINE_GRACE_MS - 1);
+    t.talk.setOnline(true);
+    await vi.advanceTimersByTimeAsync(OFFLINE_GRACE_MS);
+    expect(t.talk.state.phase).toBe("waiting");
+    t.talk.setOnline(false);
+    await vi.advanceTimersByTimeAsync(OFFLINE_GRACE_MS);
+    expect(t.talk.state.problem).toBe("offline");
+    expect(t.io.ask).toHaveBeenCalledTimes(1);
   });
-  it("announces long work only once", async () => {
-    vi.useFakeTimers();
-    const f = setup();
-    f.clip.resolve("a");
-    f.text.resolve("hi");
-    await tick();
-    await vi.advanceTimersByTimeAsync(30000);
-    expect(f.io.speech.speak).toHaveBeenCalledTimes(1);
-    f.s.stop();
+
+  it("interrupts the answer and only then opens the microphone", async () => {
+    const t = setup();
+    await t.until("speaking");
+    t.talk.interrupt();
+    t.talk.interrupt();
+    await settle();
+    expect(t.talk.state).toMatchObject({ phase: "listening", turn: 2 });
+    expect(t.io.record).toHaveBeenCalledTimes(2);
+    t.talk.stop();
+  });
+
+  it.each(["error", "stopped"] as const)(
+    "stops with a message when playback ends as %s",
+    async (result) => {
+      const t = setup();
+      await t.until("speaking");
+      t.spoken[0]!.end(result);
+      await settle();
+      expect(t.talk.state.problem).toBe("speech");
+      expect(t.live()).toBe(false);
+    },
+  );
+
+  it("does not listen without a voice for the answers", async () => {
+    const t = setup();
+    t.speech.isAvailable.mockResolvedValue(false);
+    t.talk.start();
+    await settle();
+    expect(t.talk.state.problem).toBe("noVoice");
+    expect(t.io.record).not.toHaveBeenCalled();
+  });
+
+  it("says once that it is working, and reads the answer after that", async () => {
+    const t = setup();
+    await t.until("waiting");
+    await vi.advanceTimersByTimeAsync(WORKING_NOTE_MS * 5);
+    expect(t.spoken.map(({ text }) => text)).toEqual(["I'm working on it."]);
+    t.answers[0]!.resolve("Finished.");
+    await settle();
+    expect(t.spoken).toHaveLength(1);
+    t.spoken[0]!.end("done");
+    await settle();
+    expect(t.spoken[1]!.text).toBe("Finished.");
+    t.talk.stop();
+  });
+
+  it.each(["prompt", "ask"])(
+    "hands an approval over to a tap (%s)",
+    async (source) => {
+      const t = setup();
+      await t.until("waiting");
+      if (source === "prompt") t.talk.pause();
+      else t.answers[0]!.reject(new TalkError("needsTap"));
+      await settle();
+      expect(t.talk.state.phase).toBe("paused");
+      expect(t.spoken.at(-1)!.text).toMatch(/on the screen/);
+      t.answers[0]!.resolve("late");
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(t.talk.state.phase).toBe("paused");
+      expect(t.io.record).toHaveBeenCalledTimes(1);
+      expect(t.io.ask).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps two conversations apart", async () => {
+    const [a, b] = [setup(), setup()];
+    await a.until("waiting");
+    a.talk.stop();
+    await b.until("listening");
+    a.answers[0]!.resolve("answer for a");
+    await settle();
+    expect(b.talk.state.phase).toBe("listening");
+    expect(a.spoken).toEqual([]);
+    expect(b.spoken).toEqual([]);
+    b.talk.stop();
   });
 });
-it("endpoints only sustained activity followed by a quiet tail", () => {
-  const e = new Endpoint();
-  for (let i = 0; i < 100; i++) expect(e.sample(0.02)).toBe(false);
-  for (let i = 0; i < 2; i++) e.sample(0.3);
-  for (let i = 0; i < 25; i++) expect(e.sample(0.02)).toBe(false);
-  for (let i = 0; i < 8; i++) e.sample(0.3);
-  for (let i = 0; i < 17; i++) expect(e.sample(0.02)).toBe(false);
-  expect(e.sample(0.02)).toBe(true);
+
+it("tells speech from descriptions of sounds", () => {
+  expect(heardText(" Hallo (kurz) ")).toBe("Hallo (kurz)");
+  for (const noise of ["", " ... ", "[Musik]", "*sighs* ♪"])
+    expect(heardText(noise)).toBe("");
+});
+
+it("recognises German and English, else keeps the app's language", () => {
+  expect(talkLanguage("Kannst du mir bitte helfen", "en")).toBe("de");
+  expect(talkLanguage("can you please help me", "de")).toBe("en");
+  expect(talkLanguage("Docker", "de")).toBe("de");
 });
