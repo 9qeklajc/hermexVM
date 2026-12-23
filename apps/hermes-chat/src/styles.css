@@ -951,6 +951,10 @@ body {
 
 .composer-field textarea::placeholder {
   color: var(--chat-muted);
+  /* One line beside the buttons on a narrow phone. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .composer-field .icon-button {

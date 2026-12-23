@@ -1588,20 +1588,6 @@ export function ChatScreen({
         </div>
       ) : null}
       <SpeechStatus reader={reader} />
-      {chat ? (
-        <ChatTalk
-          client={client}
-          conversation={
-            chatIdRef.current ? `${agentId}/${chatIdRef.current}` : null
-          }
-          chat={chat}
-          online={canMutate}
-          busy={running || workingExternally || sendQueue.length > 0}
-          recording={recording}
-          send={sendText}
-          onStopTask={stop}
-        />
-      ) : null}
       <div className="composer">
         <div className="composer-field">
           <textarea
@@ -1627,6 +1613,20 @@ export function ChatScreen({
             }
           />
         </div>
+        {chat ? (
+          <ChatTalk
+            client={client}
+            conversation={
+              chatIdRef.current ? `${agentId}/${chatIdRef.current}` : null
+            }
+            chat={chat}
+            online={canMutate}
+            busy={running || workingExternally || sendQueue.length > 0}
+            recording={recording}
+            send={sendText}
+            onStopTask={stop}
+          />
+        ) : null}
         {running && !input.trim() && attachments.length === 0 ? (
           <button
             type="button"

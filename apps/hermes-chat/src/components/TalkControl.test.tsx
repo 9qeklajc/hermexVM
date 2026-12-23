@@ -68,7 +68,7 @@ const render = (
   );
 const button = (label: string) =>
   [...node.querySelectorAll("button")].find(
-    (item) => item.textContent === label,
+    (item) => (item.getAttribute("aria-label") ?? item.textContent) === label,
   );
 const click = (label: string) => act(async () => button(label)!.click());
 const phase = () => node.querySelector("h2")!.dataset["phase"];
@@ -113,7 +113,7 @@ const speak = async () => {
 };
 
 it("starts with one tap, shows the recognised text and offers both stops", async () => {
-  await click("Talk");
+  await click("Talk hands-free");
   expect(phase()).toBe("listening");
   await speak();
   expect(phase()).toBe("waiting");
@@ -131,7 +131,7 @@ it.each<[string, () => Promise<void>]>([
   ["screen is unmounted", () => act(async () => root.render(null))],
   ["conversation changes", () => render({ conversation: "a/2" })],
 ])("releases the microphone when the %s", async (_name, leave) => {
-  await click("Talk");
+  await click("Talk hands-free");
   expect(recording.signal.aborted).toBe(false);
   await leave();
   expect(recording.signal.aborted).toBe(true);
@@ -142,7 +142,7 @@ it.each<[string, () => Promise<void>]>([
 
 it("goes on when a new conversation gets its id or the client is replaced", async () => {
   await render({ conversation: null });
-  await click("Talk");
+  await click("Talk hands-free");
   await render({ conversation: "a/9" });
   await render({ conversation: "a/9", client: { ...client } as never });
   await render({ conversation: "a/9", online: false });
@@ -151,7 +151,7 @@ it("goes on when a new conversation gets its id or the client is replaced", asyn
 });
 
 it("pauses for an approval and cannot start while it is open", async () => {
-  await click("Talk");
+  await click("Talk hands-free");
   await speak();
   const asking = applyEvent(emptyChat(), {
     type: "approval.request",
@@ -161,6 +161,6 @@ it("pauses for an approval and cannot start while it is open", async () => {
   expect(phase()).toBe("paused");
   expect(speech.speak.mock.calls.at(-1)![0]).toMatch(/on the screen/);
   await click("Show the request");
-  expect(button("Talk")!.disabled).toBe(true);
+  expect(button("Talk hands-free")!.disabled).toBe(true);
   expect(send).toHaveBeenCalledTimes(1);
 });

@@ -763,17 +763,6 @@ export function ChannelScreen({ id }: { id: string }) {
           {saveError}
         </div>
       ) : null}
-      {connected && engine && channel && !archived ? (
-        <ChannelTalk
-          client={connected}
-          engine={engine}
-          channel={id}
-          online={online}
-          busy={
-            !agent || agent.busy || replies.length > 0 || recording || saving
-          }
-        />
-      ) : null}
       {archived ? (
         <div className="channel-archived" role="status">
           <span>This channel is archived.</span>
@@ -832,6 +821,21 @@ export function ChannelScreen({ id }: { id: string }) {
               </>
             ) : null}
           </div>
+          {connected && engine && channel ? (
+            <ChannelTalk
+              client={connected}
+              engine={engine}
+              channel={id}
+              online={online}
+              busy={
+                !agent ||
+                agent.busy ||
+                replies.length > 0 ||
+                recording ||
+                saving
+              }
+            />
+          ) : null}
           <button
             type="submit"
             className="send-button"

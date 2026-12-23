@@ -1,11 +1,32 @@
+/* Beside the send button, same size. */
 .talk-launch {
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
   display: flex;
-  justify-content: flex-end;
-  padding: 4px 12px 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  color: var(--gold);
+  background: var(--chat-field);
+  cursor: pointer;
 }
 
-.talk-launch .button {
-  min-height: 40px;
+.talk-launch:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.talk-launch:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+
+/* A typed draft gets the full width. */
+.composer:has(textarea:not(:placeholder-shown)) .talk-launch {
+  display: none;
 }
 
 .talk-panel {

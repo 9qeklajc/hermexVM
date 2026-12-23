@@ -22,7 +22,6 @@ import { LANGUAGE_STORAGE_KEY } from "./VoiceRecorder";
 import "./talk.css";
 
 const en = {
-  talk: "Talk",
   open: "Talk hands-free",
   busy: "Talk is available when Hermes is not working",
   close: "Stop Talk",
@@ -64,7 +63,6 @@ const en = {
   } satisfies Record<TalkProblem, string>,
 };
 const de: typeof en = {
-  talk: "Sprechen",
   open: "Freihändig sprechen",
   busy: "Sprechen geht, wenn Hermes gerade nicht arbeitet",
   close: "Gespräch beenden",
@@ -230,18 +228,27 @@ function TalkControl({
   const unavailable = busy || blocked || !online;
   return (
     <>
-      <div className="talk-launch">
-        <button
-          type="button"
-          className="button secondary compact"
-          aria-label={t.open}
-          title={unavailable ? t.busy : t.open}
-          disabled={unavailable}
-          onClick={() => void start()}
+      <button
+        type="button"
+        className="talk-launch"
+        aria-label={t.open}
+        title={unavailable ? t.busy : t.open}
+        disabled={unavailable}
+        onClick={() => void start()}
+      >
+        <svg
+          width="22"
+          height="22"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          aria-hidden="true"
         >
-          {t.talk}
-        </button>
-      </div>
+          <path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" />
+        </svg>
+      </button>
       <dialog
         ref={dialog}
         className="talk-panel"
