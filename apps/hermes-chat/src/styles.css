@@ -3020,3 +3020,80 @@ body {
   justify-content: flex-end;
   padding-top: 4px;
 }
+
+/* Agent channel: chat bubbles with local attachment cards. */
+.channel-entry {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.channel-entry .row {
+  width: 100%;
+}
+
+.channel-unread {
+  background: var(--gold);
+  color: var(--background);
+}
+
+.channel-items {
+  gap: 8px;
+}
+
+.channel-sender {
+  color: var(--gold);
+  font-weight: 650;
+}
+
+.channel-items time {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  text-align: right;
+}
+
+.channel-attachment {
+  width: min(60vw, 320px);
+  margin: 6px 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.channel-attachment audio,
+.channel-attachment progress {
+  width: 100%;
+}
+
+.channel-attachment progress,
+.channel-notification-switch {
+  accent-color: var(--gold);
+}
+
+.channel-notification-switch {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.channel-file-meta,
+.channel-file-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.channel-file-meta span {
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.channel-file-error,
+.channel-composer-error {
+  padding: 4px;
+  font-size: 12px;
+}

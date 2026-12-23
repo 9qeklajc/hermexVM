@@ -6,6 +6,7 @@ import {
 } from "./lib/store";
 import { ConnectScreen } from "./screens/Connect";
 import { AgentsScreen } from "./screens/Agents";
+import { ChannelScreen } from "./screens/Channel";
 import { ChatsScreen } from "./screens/Chats";
 import { CachedChatScreen, ChatScreen } from "./screens/Chat";
 import { SettingsScreen } from "./screens/Settings";
@@ -19,6 +20,8 @@ function renderScreen(screen: Screen, hasClient: boolean) {
       return <ConnectScreen />;
     case "agents":
       return <AgentsScreen />;
+    case "channel":
+      return <ChannelScreen />;
     case "settings":
       return <SettingsScreen />;
     case "profile-settings":
@@ -74,14 +77,16 @@ function Shell() {
     hasClient: Boolean(client),
     status,
   });
-  if (gate === "loading") {
+  const top = nav.stack[nav.stack.length - 1] ?? { kind: "connect" as const };
+  const viewingChannel = ready && Boolean(config) && top.kind === "channel";
+  if (gate === "loading" && !viewingChannel) {
     return (
       <div className="app app--loading">
         <Spinner />
       </div>
     );
   }
-  if (gate === "recovery") {
+  if (gate === "recovery" && !viewingChannel) {
     return (
       <div className="app">
         <div className="connect-screen">
@@ -121,7 +126,6 @@ function Shell() {
       </div>
     );
   }
-  const top = nav.stack[nav.stack.length - 1] ?? { kind: "connect" as const };
   if (client && config && top.kind === "connect") {
     return (
       <div className="app app--loading">
@@ -133,7 +137,9 @@ function Shell() {
     config || top.kind === "connect" ? top : { kind: "connect" as const };
   return (
     <div className="app" key={`${screen.kind}:${nav.stack.length}`}>
-      {(gate === "reconnecting" || transportReplacing) &&
+      {(gate === "reconnecting" ||
+        transportReplacing ||
+        (viewingChannel && !client)) &&
       screen.kind !== "chat" ? (
         <div className="connection-banner">Reconnecting in the background…</div>
       ) : null}
