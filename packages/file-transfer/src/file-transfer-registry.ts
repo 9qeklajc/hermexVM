@@ -94,16 +94,23 @@ const FILE_EXTENSIONS = new Set([
   ".mobi",
   ".azw3",
   ".mp4",
+  ".m4v",
+  ".3gp",
   ".mkv",
   ".avi",
   ".mov",
   ".webm",
   ".mp3",
+  ".m4a",
+  ".aac",
+  ".amr",
   ".flac",
   ".wav",
   ".ogg",
   ".opus",
   ".jpg",
+  ".heic",
+  ".heif",
   ".jpeg",
   ".png",
   ".gif",
@@ -962,6 +969,8 @@ function inferCategory(filename: string): FileTransferCategory {
   }
   if (
     lower.endsWith(".mp4") ||
+    lower.endsWith(".m4v") ||
+    lower.endsWith(".3gp") ||
     lower.endsWith(".mkv") ||
     lower.endsWith(".avi") ||
     lower.endsWith(".mov") ||
@@ -971,6 +980,9 @@ function inferCategory(filename: string): FileTransferCategory {
   }
   if (
     lower.endsWith(".mp3") ||
+    lower.endsWith(".m4a") ||
+    lower.endsWith(".aac") ||
+    lower.endsWith(".amr") ||
     lower.endsWith(".flac") ||
     lower.endsWith(".wav") ||
     lower.endsWith(".ogg") ||
@@ -980,6 +992,8 @@ function inferCategory(filename: string): FileTransferCategory {
   }
   if (
     lower.endsWith(".jpg") ||
+    lower.endsWith(".heic") ||
+    lower.endsWith(".heif") ||
     lower.endsWith(".jpeg") ||
     lower.endsWith(".png") ||
     lower.endsWith(".gif") ||
@@ -1005,7 +1019,13 @@ function inferMimeType(filename: string): string {
     return "application/vnd.microsoft.portable-executable";
   if (lower.endsWith(".pdf")) return "application/pdf";
   if (lower.endsWith(".md")) return "text/markdown";
-  if (lower.endsWith(".mp4")) return "video/mp4";
+  if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
+  if (lower.endsWith(".3gp")) return "video/3gpp";
+  if (lower.endsWith(".m4a")) return "audio/mp4";
+  if (lower.endsWith(".aac")) return "audio/aac";
+  if (lower.endsWith(".amr")) return "audio/amr";
+  if (lower.endsWith(".heic")) return "image/heic";
+  if (lower.endsWith(".heif")) return "image/heif";
   if (lower.endsWith(".mp3")) return "audio/mpeg";
   if (lower.endsWith(".png")) return "image/png";
   if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";

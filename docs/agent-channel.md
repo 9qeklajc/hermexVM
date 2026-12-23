@@ -19,12 +19,17 @@ The store is the source of truth. The live event and the doorbell only say
 hermex send "Build finished" --file app.apk --file demo.mp4 [--from builder] [--id KEY]
 echo "long text" | hermex send -          # text from stdin
 hermex listen [--after SEQ]               # JSON line per message from the phone
-hermex status                             # latest message and what each phone has synced
+hermex status                             # JSON store and per-phone cursors
 ```
 
 `send` prints `{"id","seq"}` as JSON. It writes straight to the store, so it
 works while the bridge is down. Re-using `--id` returns the original message.
-Without `--after`, `listen` starts at the end of the store.
+Without `--after`, `listen` starts at the end of the store. Each reply is one
+JSON line with `seq`, `id`, `from`, `text`, `files` and `at` (epoch ms). File
+entries contain `name`, `mimeType`, `sizeBytes`, `sha256` and an absolute `path`.
+`status` prints one JSON object with `storeId`, `latestSeq` (0 when empty),
+and `clients`, an array of `{pubkey,syncedSeq,rungSeq}`. It also works while
+the bridge is down, creating the store if necessary.
 Failures print one line to stderr and exit 1; usage errors exit 2.
 
 ## Store
@@ -44,6 +49,9 @@ Any file type is accepted, up to 256 MiB each.
 
 Sync pages are capped by count and by bytes, so a reply stays within the
 transport limits. If `storeId` changes, the app starts again from 0.
+File reads echo `offsetBytes` and report the total attachment `sizeBytes`;
+advance by the decoded length of `contentBase64`. Lengths over 36 KiB are
+clamped. A read at the end returns an empty slice; an offset past it is an error.
 
 ## Doorbell
 

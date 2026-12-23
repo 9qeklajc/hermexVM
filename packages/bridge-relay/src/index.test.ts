@@ -110,3 +110,95 @@ describe("ResilientRelayPool watchdog", () => {
     expect(rebuild).not.toHaveBeenCalled();
   });
 });
+
+describe("ResilientRelayPool subscription self-check", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("requires delivery, resets on success, and rebuilds after three connected misses with cooldown", async () => {
+    const { pool, rebuild } = makePool();
+    const relay = pool as unknown as ResilientRelayPool;
+    type PublishEvent = Parameters<ResilientRelayPool["publish"]>[0];
+    let deliver = false;
+    let onEvent: Parameters<ResilientRelayPool["subscribe"]>[1];
+    const unsubscribe = vi.fn();
+    const subscribe = vi
+      .spyOn(relay, "subscribe")
+      .mockImplementation(async (_filters, listener) => {
+        onEvent = listener;
+        return unsubscribe;
+      });
+    const pubkey = "b".repeat(64);
+    const signer = {
+      signEvent: vi.fn(async (event: Omit<PublishEvent, "id" | "sig">) => ({
+        ...event,
+        id: event.content,
+        sig: "signature",
+      })),
+    };
+    const publish = vi
+      .spyOn(relay, "publish")
+      .mockImplementation(async (event) => {
+        if (deliver) onEvent(event);
+      });
+    const tick = async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+    };
+    // Avoid SDK teardown against fake internals, while exercising our teardown.
+    const disconnect = vi
+      .spyOn(
+        Object.getPrototypeOf(
+          ResilientRelayPool.prototype,
+        ) as ResilientRelayPool,
+        "disconnect",
+      )
+      .mockResolvedValue();
+    await relay.watchDelivery(signer, pubkey);
+    try {
+      await tick();
+      await tick();
+      expect(rebuild).not.toHaveBeenCalled();
+      deliver = true;
+      await tick();
+      expect(rebuild).not.toHaveBeenCalled();
+      deliver = false;
+      pool.relays.forEach((item) => {
+        item.connected = false;
+      });
+      await tick();
+      expect(publish).toHaveBeenCalledTimes(3);
+      pool.relays.forEach((item) => {
+        item.connected = true;
+      });
+      await tick();
+      await tick();
+      expect(rebuild).not.toHaveBeenCalled();
+      await tick();
+      expect(rebuild).toHaveBeenCalledExactlyOnceWith("watchdog-deaf");
+      await tick();
+      expect(rebuild).toHaveBeenCalledTimes(1);
+      expect(subscribe).toHaveBeenCalledExactlyOnceWith(
+        [{ kinds: [21059], authors: [pubkey], "#p": [pubkey] }],
+        expect.any(Function),
+      );
+      expect(signer.signEvent.mock.calls[0]![0]).toMatchObject({
+        kind: 21059,
+        pubkey,
+        tags: [["p", pubkey]],
+      });
+    } finally {
+      await relay.disconnect();
+    }
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+});

@@ -21,6 +21,46 @@ function sha256(buffer: Buffer): string {
 }
 
 describe("FileTransferRegistry", () => {
+  it("accepts and identifies phone attachment formats", async () => {
+    const root = await mkdtemp(join(tmpdir(), "contexcgi-ft-phone-"));
+    try {
+      const formats = [
+        ["heic", "image", "image/heic"],
+        ["heif", "image", "image/heif"],
+        ["m4a", "audio", "audio/mp4"],
+        ["aac", "audio", "audio/aac"],
+        ["m4v", "video", "video/mp4"],
+        ["3gp", "video", "video/3gpp"],
+        ["amr", "audio", "audio/amr"],
+      ];
+      await Promise.all(
+        formats.map(([extension]) =>
+          writeFile(join(root, `phone.${extension}`), "phone data"),
+        ),
+      );
+      const descriptors = await new FileTransferRegistry({ root }).list();
+      expect(
+        descriptors
+          .map(({ filename, category, mimeType }) => [
+            filename,
+            category,
+            mimeType,
+          ])
+          .sort(),
+      ).toEqual(
+        formats
+          .map(([extension, category, mimeType]) => [
+            `phone.${extension}`,
+            category,
+            mimeType,
+          ])
+          .sort(),
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("lists files with manifest metadata, category, and sha256 digest", async () => {
     const root = await mkdtemp(join(tmpdir(), "contexcgi-ft-"));
     try {

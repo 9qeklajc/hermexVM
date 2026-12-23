@@ -50,6 +50,9 @@ importers:
       dotenv:
         specifier: ^16.6.1
         version: 16.6.1
+      nostr-tools:
+        specifier: ^2.23.3
+        version: 2.25.0(typescript@5.9.3)
       ws:
         specifier: ^8.21.0
         version: 8.21.3

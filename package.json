@@ -21,7 +21,7 @@
     "bridge:dev": "pnpm --filter @contexcgi/hermes-bridge dev",
     "bridge:build": "pnpm --filter @contexcgi/protocol build && pnpm --filter @contexcgi/file-transfer build && pnpm --filter @contexcgi/bridge-auth build && pnpm --filter @contexcgi/bridge-relay build && pnpm --filter @contexcgi/hermes-bridge build",
     "bridge:start": "pnpm bridge:build && pnpm --filter @contexcgi/hermes-bridge start",
-    "smoke": "tsx scripts/smoke-hermes-chat.ts",
+    "smoke": "tsx scripts/smoke-hermes-chat.ts && tsx scripts/smoke-channel.ts",
     "fake-stack": "tsx scripts/dev-hermes-fake-stack.ts"
   },
   "devDependencies": {
@@ -33,6 +33,6 @@
   },
   "packageManager": "pnpm@9.0.0",
   "engines": {
-    "node": ">=18"
+    "node": ">=22.13.0"
   }
 }
