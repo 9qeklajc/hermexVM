@@ -437,10 +437,11 @@ export class ChannelStore {
     return this.admit(() => this.write(() => this.transaction(operation)));
   }
 
-  private requireActiveChannel(id: string): void {
+  /** Agents may write to an archived channel: `commit` then restores it. */
+  private requireChannel(id: string, from: "agent" | "client"): void {
     const channel = this.channel(id);
     if (!channel) throw new Error(`Unknown channel: ${id}`);
-    if (channel.archivedAt !== undefined)
+    if (from === "client" && channel.archivedAt !== undefined)
       throw new Error(`Channel is archived: ${id}`);
   }
 
@@ -479,7 +480,7 @@ export class ChannelStore {
       throw new Error(`Channel sender exceeds ${MAX_SENDER_CHARS} characters`);
     if (Buffer.byteLength(input.text) > CHANNEL_TEXT_BYTES)
       throw new Error("Channel text exceeds 256 KiB");
-    this.requireActiveChannel(input.channel ?? HERMES_MAIN_CHANNEL_ID);
+    this.requireChannel(input.channel ?? HERMES_MAIN_CHANNEL_ID, input.from);
     let fileDir: string | null = null;
     try {
       const attachments = await sources();
@@ -534,7 +535,14 @@ export class ChannelStore {
       const winner = this.existing(input);
       if (winner) return { message: winner, inserted: false };
       const channel = input.channel ?? HERMES_MAIN_CHANNEL_ID;
-      this.requireActiveChannel(channel);
+      this.requireChannel(channel, input.from);
+      // An answer can finish after the user archived the channel; it must not be lost or hidden.
+      this.db
+        .prepare(
+          `UPDATE channel SET archivedAt = NULL,
+           rev = (SELECT max(rev) + 1 FROM channel) WHERE id = ? AND archivedAt IS NOT NULL`,
+        )
+        .run(channel);
       this.db
         .prepare(
           `

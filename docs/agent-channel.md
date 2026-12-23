@@ -35,9 +35,10 @@ hermex channel archive home-office
 
 `channel create` prints the channel as JSON. The default id is made from the
 name. An id that exists returns that channel unchanged, so creation can be
-repeated; an archived one is an error, because only the user restores a channel,
-in the app. `send` uses `phone` without `--channel`; an unknown or archived
-channel is an error.
+repeated; an archived one is an error. `send` uses `phone` without `--channel`;
+an unknown channel is an error. A message to an archived channel restores it, so
+an answer that finishes after the user archived the channel is not lost. The
+phone cannot write to an archived channel until it is restored.
 
 `send` prints `{"id","seq"}` as JSON. It writes straight to the store, so it
 works while the bridge is down. Re-using `--id` returns the original message;

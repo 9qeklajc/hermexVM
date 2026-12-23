@@ -456,13 +456,19 @@ async function main(): Promise<void> {
       (await status()).clients[0]?.rungSeq === answer.seq ? true : undefined,
     );
     await cli("channel", "archive", "garden");
-    await assert.rejects(send("too late", "--channel", "garden"), /archived/);
     await assert.rejects(
       client.sendChannelMessage({ id: "late", channel: "garden", text: "x" }),
       /archived/,
     );
+    await send("late answer", "--channel", "garden");
+    const revived = await client.syncChannel(answer.seq);
+    assert.equal(revived.messages.at(-1)?.text, "late answer");
+    assert.equal(
+      revived.channels?.find(({ id }) => id === "garden")?.archivedAt,
+      undefined,
+    );
     console.log(
-      "✓ second channel created, used from both sides, rung and archived",
+      "✓ second channel created, used from both sides, rung, archived and restored by a late answer",
     );
     console.log("SMOKE CHANNEL OK");
   } catch (error) {

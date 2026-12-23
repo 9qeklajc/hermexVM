@@ -678,7 +678,6 @@ describe("channels", () => {
     const archive = await runCli("channel", "archive", "home-office").done;
     expect(JSON.parse(archive.stdout).archivedAt).toEqual(expect.any(Number));
     for (const [args, message] of [
-      [["send", "x", "--channel", "home-office"], "Channel is archived"],
       [["send", "x", "--channel", "nowhere"], "Unknown channel: nowhere"],
       [["channel", "archive", "nowhere"], "Unknown channel: nowhere"],
       [["channel", "archive", "phone"], "main channel cannot be"],
@@ -696,6 +695,16 @@ describe("channels", () => {
     }
     expect((await runCli("channel", "create", "x").done).code).toBe(2);
     expect(store.latestSeq()).toBe(1);
+
+    // An agent's late answer is kept and brings the channel back.
+    const seq = store.channelsSeq();
+    expect(
+      (await runCli("send", "late", "--channel", "home-office").done).code,
+    ).toBe(0);
+    expect(
+      store.channels().find(({ id }) => id === "home-office"),
+    ).not.toHaveProperty("archivedAt");
+    expect(store.channelsSeq()).toBe(seq + 1);
   }, 30_000);
 
   it("syncs only changed channels and rejects changes to the main one", async () => {

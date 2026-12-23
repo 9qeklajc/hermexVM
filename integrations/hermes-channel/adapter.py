@@ -450,8 +450,8 @@ or splits into parallel parts: delegate_task for short work, kanban tasks for lo
 Tell the user at once what you started, then end your turn; results come back to this channel, so report them here.
 Create a channel only when the user asks, or for a separate purpose that lasts: \
 `{hermex} channel create "NAME" --purpose "ONE OR TWO SENTENCES"` prints its id, and `{hermex} channel list` shows \
-the existing ones. Write to another channel with send_message(target="hermex:ID"). Channels are topics, not agents \
-or profiles."""
+the existing ones. Write to another channel with send_message(target="hermex:ID"). A printed id or a \
+successful tool result confirms delivery; no further check is needed. Channels are topics, not agents or profiles."""
 
 
 def register(ctx) -> None:
