@@ -1325,6 +1325,7 @@ export const HERMES_CHANNEL_SYNC_TOOL_NAME = "hermes.channel.sync";
 export const HERMES_CHANNEL_SEND_TOOL_NAME = "hermes.channel.send";
 export const HERMES_CHANNEL_FILE_TOOL_NAME = "hermes.channel.file";
 export const HERMES_CHANNEL_SAVE_TOOL_NAME = "hermes.channel.save";
+export const HERMES_CHANNEL_ANSWER_TOOL_NAME = "hermes.channel.answer";
 
 /** How many exchanges stay word for word when older messages are summarised. */
 export const HERMES_COMPRESS_KEEP = 3;
@@ -1384,6 +1385,62 @@ export type HermesChannelMessage = {
   files: HermesChannelFile[];
   /** Epoch ms. */
   at: number;
+};
+
+/** One answer the gateway really offers. */
+export type HermesChannelChoice = {
+  /** `once`, `session`, `always`, `deny`, `cancel`, or an index for a question. */
+  id: string;
+  /** Plain text from the gateway, in its language. */
+  label: string;
+};
+
+/** What was chosen: ids from `choices`, or free text for a question. */
+export type HermesChannelAnswer = { choices?: string[]; text?: string };
+
+/**
+ * An approval, confirmation or question Hermes waits for. It belongs to one
+ * message, whose `text` says the same for apps that do not know requests.
+ * Every field is plain text; never render it as Markdown or HTML.
+ */
+export type HermesChannelRequest = {
+  /** Unique for ever; an answer counts for this request only. */
+  id: string;
+  messageId: string;
+  channel: string;
+  kind: "approval" | "confirm" | "clarify";
+  title?: string;
+  /** The complete command, message or question. */
+  body: string;
+  /** Why Hermes asks. */
+  description?: string;
+  choices: HermesChannelChoice[];
+  /** Several choices can be sent together. */
+  multiple?: boolean;
+  /** An answer in the user's own words is accepted too. */
+  freeText?: boolean;
+  /**
+   * `answering`: the bridge has an answer that the gateway has not confirmed.
+   * `closed`: withdrawn without an answer, e.g. by `/stop` or a restart.
+   */
+  state: "open" | "answering" | "answered" | "expired" | "closed";
+  /** May be missing when the request was answered in another way. */
+  answer?: HermesChannelAnswer;
+  /** Epoch ms, by the bridge's clock. */
+  openedAt: number;
+  /** Afterwards the bridge accepts no answer; absent without a time limit. */
+  expiresAt?: number;
+};
+
+export type HermesChannelAnswerInput = HermesChannelAnswer & {
+  /** The id of the request, not of a message. */
+  id: string;
+};
+
+export type HermesChannelAnswerResult = {
+  /** False when the request was no longer open; nothing happened then. */
+  accepted: boolean;
+  request: HermesChannelRequest;
 };
 
 /**
@@ -1451,6 +1508,15 @@ export type HermesChannelSyncResult = {
   channels?: HermesChannel[];
   /** Cursor for `channels`; absent on bridges with the main channel only. */
   channelsSeq?: number;
+  /**
+   * Requests created or changed after the tool's `requestsAfter` argument; only
+   * sent to an app that passes one. Sync again until there are none.
+   */
+  requests?: HermesChannelRequest[];
+  /** Cursor for `requests`; absent on bridges that do not know them. */
+  requestsSeq?: number;
+  /** The bridge's clock in epoch ms, to place `expiresAt`. */
+  now?: number;
 };
 
 /** Creates the channel if the id is new, else changes the given fields. */

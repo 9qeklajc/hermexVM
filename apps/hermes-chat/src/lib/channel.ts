@@ -4,17 +4,24 @@ import {
   hermesChannelId,
   type HermesChannel,
   type HermesChannelAgent,
+  type HermesChannelAnswer,
   type HermesChannelMessage,
+  type HermesChannelRequest,
   type HermesChannelSaveInput,
   type HermesChannelSendInput,
 } from "@contexcgi/protocol";
+import { isBareAnswer, openRequests } from "./channel-request";
 
 export const CHANNEL_WINDOW = 100;
 const CHANNEL_TEXT_BYTES = 256 * 1024; // the bridge's limit
 
 export type ChannelClient = Pick<
   HermesChatClient,
-  "syncChannel" | "sendChannelMessage" | "readChannelFile" | "saveChannel"
+  | "syncChannel"
+  | "sendChannelMessage"
+  | "readChannelFile"
+  | "saveChannel"
+  | "answerChannelRequest"
 >;
 /** The signal aborts as soon as this client is replaced. */
 export type ChannelConnection = { client: ChannelClient; signal: AbortSignal };
@@ -35,6 +42,10 @@ export const MAIN_CHANNEL: HermesChannel = {
   createdBy: "user",
 };
 const ONLY_MAIN = [MAIN_CHANNEL];
+/** As many as a bridge sends to a new app; the messages of older ones show their text. */
+const REQUEST_HISTORY = 100;
+type KnownRequests = { seq: number; list: HermesChannelRequest[] };
+const NO_REQUESTS: KnownRequests = { seq: 0, list: [] };
 export type ChannelSnapshot = {
   availability: "checking" | "available" | "unavailable";
   connection: ChannelConnection | null;
@@ -45,6 +56,8 @@ export type ChannelSnapshot = {
   summaries: ReadonlyMap<string, ChannelSummary>;
   /** By channel, from the latest sync; an unknown state is missing. */
   agents: Readonly<Record<string, HermesChannelAgent>>;
+  /** What Hermes asks and asked; `expiresAt` is by this device's clock. */
+  requests: HermesChannelRequest[];
   cursor: Cursor | null;
   seen: ChannelSeen | null;
   /** The channel `messages` and `hasOlder` belong to; see view(). */
@@ -68,6 +81,7 @@ export const EMPTY_CHANNEL: ChannelSnapshot = {
   channels: ONLY_MAIN,
   summaries: new Map(),
   agents: {},
+  requests: [],
   cursor: null,
   seen: null,
   viewed: HERMES_MAIN_CHANNEL_ID,
@@ -251,6 +265,26 @@ export function untilReplaced<T>(
   });
 }
 
+/** Changed ones move to the end, so the oldest settled ones drop out first. */
+function mergeRequests(
+  { list }: KnownRequests,
+  changed: HermesChannelRequest[],
+  { requestsSeq = 0, now }: { requestsSeq?: number; now?: number },
+): KnownRequests {
+  const skew = now === undefined ? 0 : Date.now() - now;
+  return {
+    seq: requestsSeq,
+    list: [
+      ...list.filter(({ id }) => !changed.some((item) => item.id === id)),
+      ...changed.map((item) =>
+        item.expiresAt === undefined
+          ? item
+          : { ...item, expiresAt: item.expiresAt + skew },
+      ),
+    ].slice(-REQUEST_HISTORY),
+  };
+}
+
 function missingTool(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -268,6 +302,7 @@ export class ChannelSync {
   private unsupportedClient: ChannelClient | null = null;
   private window = CHANNEL_WINDOW;
   private known: KnownChannels = { seq: 0, list: ONLY_MAIN };
+  private knownRequests = NO_REQUESTS;
   private summarizing = 0;
   private requested = false;
   private running: Promise<void> | null = null;
@@ -293,16 +328,21 @@ export class ChannelSync {
   private async load() {
     const db = await this.database;
     const stored = db.transaction(["state", "replies"]);
-    const [cursor, seen, known, replies] = await Promise.all([
+    const [cursor, seen, known, requests, replies] = await Promise.all([
       request<Cursor | undefined>(stored.objectStore("state").get("cursor")),
       request<ChannelSeen | undefined>(stored.objectStore("state").get("seen")),
       request<KnownChannels | undefined>(
         stored.objectStore("state").get("channels"),
       ),
+      request<KnownRequests | undefined>(
+        stored.objectStore("state").get("requests"),
+      ),
       request<ChannelReply[]>(stored.objectStore("replies").getAll()),
     ]);
     if (known) this.known = known;
+    if (requests) this.knownRequests = requests;
     this.publish({
+      requests: this.knownRequests.list,
       cursor: cursor ?? null,
       seen: seen ?? null,
       multiple: Boolean(known),
@@ -438,7 +478,12 @@ export class ChannelSync {
       const after = previous?.seq ?? 0;
       const channelsAfter = this.known.seq;
       const page = await untilReplaced(
-        client.syncChannel(after, channelsAfter),
+        client.syncChannel(
+          after,
+          channelsAfter,
+          undefined,
+          this.knownRequests.seq,
+        ),
         signal,
       );
       if (
@@ -454,11 +499,14 @@ export class ChannelSync {
           transaction.objectStore("messages").clear();
           transaction.objectStore("state").delete("seen");
           transaction.objectStore("state").delete("channels");
+          transaction.objectStore("state").delete("requests");
           transaction.objectStore("state").put(cursor, "cursor");
         });
         this.window = CHANNEL_WINDOW;
         this.known = { seq: 0, list: ONLY_MAIN };
+        this.knownRequests = NO_REQUESTS;
         this.publish({
+          requests: [],
           cursor,
           seen: null,
           channels: ONLY_MAIN,
@@ -498,6 +546,13 @@ export class ChannelSync {
             ],
           }
         : this.known;
+      const asked = page.requests ?? [];
+      if (asked.length && !((page.requestsSeq ?? 0) > this.knownRequests.seq)) {
+        throw new Error("Channel requests did not advance");
+      }
+      const requests = asked.length
+        ? mergeRequests(this.knownRequests, asked, page)
+        : this.knownRequests;
       const cursor = { storeId: page.storeId, seq };
       // Older bridges only have the main channel and do not name it.
       const received = page.messages.map((message) => ({
@@ -509,7 +564,7 @@ export class ChannelSync {
           .filter((message) => message.from === "client")
           .map((message) => message.id),
       );
-      if (!previous || seq > after || changed.length) {
+      if (!previous || seq > after || changed.length || asked.length) {
         // One transaction: a committed cursor can never get ahead of its messages.
         await write(db, (transaction) => {
           const messages = transaction.objectStore("messages");
@@ -519,9 +574,12 @@ export class ChannelSync {
           transaction.objectStore("state").put(cursor, "cursor");
           if (changed.length)
             transaction.objectStore("state").put(known, "channels");
+          if (asked.length)
+            transaction.objectStore("state").put(requests, "requests");
         });
       }
       this.known = known;
+      this.knownRequests = requests;
       const multiple = page.channelsSeq !== undefined;
       const shown = received.filter(
         ({ channel }) => channel === this.state.viewed,
@@ -536,6 +594,7 @@ export class ChannelSync {
         agents:
           page.agents ??
           (page.agent ? { [HERMES_MAIN_CHANNEL_ID]: page.agent } : {}),
+        requests: requests.list,
         cursor,
         messages:
           messages.length > this.window
@@ -545,7 +604,7 @@ export class ChannelSync {
         replies: this.state.replies.filter((reply) => !delivered.has(reply.id)),
       });
       if (received.length || changed.length) await this.summarize(db);
-      if (seq >= page.latestSeq && !changed.length) return;
+      if (seq >= page.latestSeq && !changed.length && !asked.length) return;
     }
   }
 
@@ -585,6 +644,25 @@ export class ChannelSync {
       connection.signal,
     );
     await this.trigger();
+  }
+
+  /**
+   * Answer one request by its id. It is sent now or not at all: never stored,
+   * never repeated. False if the request was no longer open.
+   */
+  async answer(id: string, answer: HermesChannelAnswer): Promise<boolean> {
+    const { connection } = this.state;
+    if (!connection) throw new Error("Connect to the bridge first.");
+    try {
+      const { accepted } = await untilReplaced(
+        connection.client.answerChannelRequest({ ...answer, id }),
+        connection.signal,
+      );
+      return accepted;
+    } finally {
+      // Also after a failure: only the bridge knows whether it arrived.
+      void this.trigger();
+    }
   }
 
   /** Returns the id, which the message keeps once it is delivered. */
@@ -633,6 +711,9 @@ export class ChannelSync {
       // An older bridge would store it in the main channel.
       if (channel !== HERMES_MAIN_CHANNEL_ID && !this.state.multiple)
         throw new Error("This bridge only has the main channel");
+      // The composer answers an open request directly, so this "yes" is older.
+      if (isBareAnswer(text) && openRequests(this.state, channel).length)
+        throw new Error("Written before the open question. Tap its card.");
       await untilReplaced(
         connection.client.sendChannelMessage({ id, channel, text, fileIds }),
         connection.signal,

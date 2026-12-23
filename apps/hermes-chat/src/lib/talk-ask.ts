@@ -1,4 +1,5 @@
-import { channelView, type ChannelSync } from "./channel";
+import { channelView, type ChannelSnapshot, type ChannelSync } from "./channel";
+import { openRequests, isOpen } from "./channel-request";
 import type { ChatItem } from "./chat";
 import { talkDelay, TalkError, type TalkAsk } from "./talk";
 
@@ -78,6 +79,32 @@ export const asksForTap = (text: string) =>
   /^\s*[❓☤]/u.test(text) ||
   /(^|[^\w/])[/!](approve|deny|always|cancel)\b/i.test(text);
 
+/** Whether this message still waits for a tap; an old plugin only sends text. */
+function awaitsTap(
+  { requests }: Pick<ChannelSnapshot, "requests">,
+  { id, text }: { id: string; text: string },
+): boolean {
+  const request = requests.find(({ messageId }) => messageId === id);
+  if (!request) return asksForTap(text);
+  return request.state === "answering" || isOpen(request);
+}
+
+/** Whether Hermes waits for an approval, a confirmation or an answer here. */
+export function hasOpenRequest(
+  state: ChannelSnapshot,
+  channel: string,
+): boolean {
+  const { messages } = channelView(state, channel);
+  const written = messages.filter(({ from }) => from === "client").at(-1);
+  const recent = messages.filter(
+    ({ from, seq }) => from === "agent" && seq > (written?.seq ?? 0),
+  );
+  return (
+    openRequests(state, channel).length > 0 ||
+    recent.some((message) => awaitsTap(state, message))
+  );
+}
+
 const POLL_MS = 1_500;
 const BUSY_POLL_MS = 3_000;
 /**
@@ -110,14 +137,11 @@ export function askChannel(
   };
 
   return async (text, { signal, accepted }) => {
-    const view = channelView(await sync(signal), channel);
-    const { agent, messages, replies } = view;
+    const before = await sync(signal);
+    const { agent, replies } = channelView(before, channel);
     if (!agent) throw new TalkError("unknownState");
     if (agent.busy || replies.length) throw new TalkError("busy");
-    const written = messages.filter(({ from }) => from === "client").at(-1);
-    const since = written?.seq ?? 0;
-    if (messages.some(({ seq, text }) => seq > since && asksForTap(text)))
-      throw new TalkError("needsTap");
+    if (hasOpenRequest(before, channel)) throw new TalkError("needsTap");
 
     const id = await engine.enqueue(channel, text, []);
     let quiet = 0;
@@ -140,7 +164,7 @@ export function askChannel(
           message.from === "agent" &&
           (message.sender ?? "hermes") === "hermes",
       );
-      if (answers.some((message) => asksForTap(message.text)))
+      if (answers.some((message) => awaitsTap(state, message)))
         throw new TalkError("needsTap");
       const idle = state.agents[channel]?.busy === false;
       quiet = idle && answers.length === known ? quiet + 1 : 0;

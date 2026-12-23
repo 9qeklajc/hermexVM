@@ -15,6 +15,7 @@ import {
   HERMES_CHAT_HISTORY_TOOL_NAME,
   HERMES_CHAT_INTERRUPT_TOOL_NAME,
   HERMES_CHAT_SEND_TOOL_NAME,
+  HERMES_CHANNEL_ANSWER_TOOL_NAME,
   HERMES_CHANNEL_FILE_TOOL_NAME,
   HERMES_CHANNEL_SAVE_TOOL_NAME,
   HERMES_CHANNEL_SEND_TOOL_NAME,
@@ -60,6 +61,8 @@ import {
   parseHermesActivityChunk,
   type HermesActivityEvent,
   type HermesAgentProfile,
+  type HermesChannelAnswerInput,
+  type HermesChannelAnswerResult,
   type HermesChannelFileRangeResult,
   type HermesChannelSaveInput,
   type HermesChannelSaveResult,
@@ -1058,12 +1061,22 @@ export class HermesChatClient {
     after: number,
     channelsAfter = 0,
     limit = 50,
+    /** Omit it to get no requests. */
+    requestsAfter?: number,
   ): Promise<HermesChannelSyncResult> {
     return this.callWithRetry(HERMES_CHANNEL_SYNC_TOOL_NAME, {
       after,
       channelsAfter,
       limit,
+      ...(requestsAfter === undefined ? {} : { requestsAfter }),
     });
+  }
+
+  /** Never retried here: an answer counts now or not at all. */
+  answerChannelRequest(
+    input: HermesChannelAnswerInput,
+  ): Promise<HermesChannelAnswerResult> {
+    return this.call(HERMES_CHANNEL_ANSWER_TOOL_NAME, { ...input });
   }
 
   /** Create, change, archive or restore a channel; safe to repeat. */

@@ -34,6 +34,7 @@ const fake = () => ({
   sendChannelMessage: vi.fn<ChannelClient["sendChannelMessage"]>(),
   readChannelFile: vi.fn<ChannelClient["readChannelFile"]>(),
   saveChannel: vi.fn<ChannelClient["saveChannel"]>(),
+  answerChannelRequest: vi.fn<ChannelClient["answerChannelRequest"]>(),
 });
 let dbId = 0;
 const database = () => openChannelDatabase(`channel-test-${++dbId}`);
@@ -63,9 +64,9 @@ describe("ChannelSync", () => {
     deliver(page("first", 2, message(1)));
     await inFlight;
     expect(client.syncChannel.mock.calls).toEqual([
-      [0, 0],
-      [1, 0],
-      [2, 0],
+      [0, 0, undefined, 0],
+      [1, 0, undefined, 0],
+      [2, 0, undefined, 0],
     ]);
     expect(channel.snapshot().messages.map((item) => item.seq)).toEqual([
       1, 2, 3,
@@ -78,7 +79,7 @@ describe("ChannelSync", () => {
     client.syncChannel.mockResolvedValueOnce(page("first", 3));
     restored.setClient(client);
     await restored.trigger();
-    expect(client.syncChannel).toHaveBeenLastCalledWith(3, 0);
+    expect(client.syncChannel).toHaveBeenLastCalledWith(3, 0, undefined, 0);
     expect(restored.snapshot().unread).toBe(0);
     expect(restored.snapshot().messages).toEqual(channel.snapshot().messages);
     (await db).close();
@@ -108,8 +109,8 @@ describe("ChannelSync", () => {
     restored.setClient(client);
     await restored.trigger();
     expect(client.syncChannel.mock.calls).toEqual([
-      [0, 0],
-      [0, 0],
+      [0, 0, undefined, 0],
+      [0, 0, undefined, 0],
     ]);
     expect(restored.snapshot().messages).toEqual([message(1)]);
     (await db).close();
@@ -128,9 +129,9 @@ describe("ChannelSync", () => {
     await channel.markSeen();
     await channel.trigger();
     expect(client.syncChannel.mock.calls).toEqual([
-      [0, 0],
-      [2, 0],
-      [0, 0],
+      [0, 0, undefined, 0],
+      [2, 0, undefined, 0],
+      [0, 0, undefined, 0],
     ]);
     expect(channel.snapshot().messages).toEqual([message(1, "replacement")]);
     expect(channel.snapshot().unread).toBe(1);
@@ -139,7 +140,7 @@ describe("ChannelSync", () => {
     otherClient.syncChannel.mockResolvedValue(page("unrelated", 0));
     other.setClient(otherClient);
     await other.trigger();
-    expect(otherClient.syncChannel).toHaveBeenCalledWith(0, 0);
+    expect(otherClient.syncChannel).toHaveBeenCalledWith(0, 0, undefined, 0);
     expect(other.snapshot().messages).toEqual([]);
     (await db).close();
   });
@@ -375,8 +376,8 @@ describe("ChannelSync", () => {
     await sync.trigger();
     // Channels came with the first page, so one more page confirms the end.
     expect(client.syncChannel.mock.calls).toEqual([
-      [0, 0],
-      [4, 2],
+      [0, 0, undefined, 0],
+      [4, 2, undefined, 0],
     ]);
     const unread = (engine: ChannelSync) => {
       const { unread, summaries } = engine.snapshot();

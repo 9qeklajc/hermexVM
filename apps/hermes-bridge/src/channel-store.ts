@@ -21,9 +21,13 @@ import {
   HERMES_CHANNEL_PURPOSE_CHARS,
   HERMES_MAIN_CHANNEL_ID,
   type HermesChannel,
+  type HermesChannelAnswer,
+  type HermesChannelAnswerInput,
+  type HermesChannelAnswerResult,
   type HermesChannelFile,
   type HermesChannelFileRangeResult,
   type HermesChannelMessage,
+  type HermesChannelRequest,
   type HermesChannelSaveInput,
   type HermesChannelSyncResult,
 } from "@contexcgi/protocol";
@@ -44,10 +48,35 @@ const MAX_MIME_TYPE_CHARS = 255;
 const PAGE_BYTES = 40 * 1024;
 const CHANNEL_PAGE = 10;
 const CHANNEL_FILE_RANGE_BYTES = 36 * 1024;
+const REQUEST_PAGE = 10;
+/** A new app gets this many of the latest requests; older ones stay text. */
+const REQUEST_HISTORY = 100;
+const REQUEST_BYTES = 128 * 1024;
+const ANSWER_TEXT_BYTES = 16 * 1024;
 
 type ChannelFileSource = { path: string; name?: string; mimeType?: string };
+/** What an agent process sets when it asks; `owner` is that process. */
+export type ChannelRequestInsert = Pick<HermesChannelRequest, "id" | "kind"> &
+  Pick<HermesChannelRequest, "title" | "body" | "description" | "choices"> &
+  Pick<HermesChannelRequest, "multiple" | "freeText"> & {
+    owner: string;
+    timeoutMs?: number;
+  };
 type ChannelInsert = Omit<HermesChannelMessage, "seq" | "files" | "at"> & {
   clientPubkey?: string;
+  request?: ChannelRequestInsert;
+};
+/** `details` holds what never changes. */
+type RequestRow = {
+  id: string;
+  messageId: string;
+  channel: string;
+  details: string;
+  state: HermesChannelRequest["state"];
+  answer: string | null;
+  openedAt: number;
+  expiresAt: number | null;
+  rev: number;
 };
 type StoredMessage = HermesChannelMessage & { channel: string };
 type MessageRow = Omit<StoredMessage, "files" | "sender"> & {
@@ -74,6 +103,46 @@ function messageFromRow(row: MessageRow): StoredMessage {
     files: JSON.parse(files) as HermesChannelFile[],
     at,
   };
+}
+
+function requestFromRow(row: RequestRow): HermesChannelRequest {
+  const { id, messageId, channel, state, answer, openedAt, expiresAt } = row;
+  return {
+    id,
+    messageId,
+    channel,
+    ...(JSON.parse(row.details) as Pick<
+      HermesChannelRequest,
+      "kind" | "body" | "choices"
+    >),
+    state,
+    ...(answer ? { answer: JSON.parse(answer) as HermesChannelAnswer } : {}),
+    openedAt,
+    ...(expiresAt === null ? {} : { expiresAt }),
+  };
+}
+
+/** Throws unless the answer is one of those the request offers. */
+function checkedAnswer(
+  request: HermesChannelRequest,
+  { choices = [], text }: HermesChannelAnswer,
+): HermesChannelAnswer {
+  if (text !== undefined) {
+    if (!request.freeText || choices.length || !text.trim())
+      throw new Error("This request does not take a written answer");
+    if (Buffer.byteLength(text) > ANSWER_TEXT_BYTES)
+      throw new Error("The answer exceeds 16 KiB");
+    return { text };
+  }
+  const offered = new Set(request.choices.map(({ id }) => id));
+  if (
+    !choices.length ||
+    new Set(choices).size !== choices.length ||
+    (choices.length > 1 && !request.multiple) ||
+    choices.some((id) => !offered.has(id))
+  )
+    throw new Error("This request does not offer that choice");
+  return { choices };
 }
 
 function channelFromRow(row: ChannelRow): HermesChannel {
@@ -221,6 +290,13 @@ export class ChannelStore {
           pubkey TEXT PRIMARY KEY, syncedSeq INTEGER NOT NULL,
           rungSeq INTEGER NOT NULL DEFAULT 0, lastCreatedAt INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS channel_request (
+          id TEXT PRIMARY KEY, messageId TEXT NOT NULL UNIQUE, channel TEXT NOT NULL,
+          owner TEXT NOT NULL, details TEXT NOT NULL, state TEXT NOT NULL,
+          answer TEXT, answeredBy TEXT, openedAt INTEGER NOT NULL, expiresAt INTEGER,
+          rev INTEGER NOT NULL UNIQUE
+        );
+        CREATE INDEX IF NOT EXISTS channel_request_state ON channel_request(state);
       `);
       this.addChannels();
       // Avoid grabbing the write lock on every CLI invocation after initialization.
@@ -480,6 +556,13 @@ export class ChannelStore {
       throw new Error(`Channel sender exceeds ${MAX_SENDER_CHARS} characters`);
     if (Buffer.byteLength(input.text) > CHANNEL_TEXT_BYTES)
       throw new Error("Channel text exceeds 256 KiB");
+    if (input.request && input.from !== "agent")
+      throw new Error("Only an agent can open a request");
+    if (
+      input.request &&
+      Buffer.byteLength(JSON.stringify(input.request)) > REQUEST_BYTES
+    )
+      throw new Error("Channel request exceeds 128 KiB");
     this.requireChannel(input.channel ?? HERMES_MAIN_CHANNEL_ID, input.from);
     let fileDir: string | null = null;
     try {
@@ -562,11 +645,139 @@ export class ChannelStore {
           channel,
         );
       this.db.prepare("DELETE FROM channel_staging WHERE dir = ?").run(fileDir);
+      // In the same transaction, so nobody sees the message without its request.
+      if (input.request)
+        this.insertRequest(input.id, channel, input.request, Date.now());
       return {
         message: messageFromRow(this.row(input.id)!),
         inserted: true,
       };
     });
+  }
+
+  private insertRequest(
+    messageId: string,
+    channel: string,
+    { id, owner, timeoutMs, ...details }: ChannelRequestInsert,
+    now: number,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO channel_request
+           (id, messageId, channel, owner, details, state, openedAt, expiresAt, rev)
+         SELECT ?, ?, ?, ?, ?, 'open', ?, ?, coalesce(max(rev), 0) + 1 FROM channel_request`,
+      )
+      .run(
+        id,
+        messageId,
+        channel,
+        owner,
+        JSON.stringify(details),
+        now,
+        timeoutMs === undefined ? null : now + timeoutMs,
+      );
+  }
+
+  request(id: string): HermesChannelRequest | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM channel_request WHERE id = ?")
+      .get(id) as RequestRow | undefined;
+    return row && requestFromRow(row);
+  }
+
+  /**
+   * Take the first answer to exactly this request, while it is open. The gateway
+   * then confirms it with settleRequest(); only that makes it "answered".
+   */
+  answerRequest(
+    pubkey: string,
+    { id, ...input }: HermesChannelAnswerInput,
+  ): Promise<HermesChannelAnswerResult> {
+    return this.writeTransaction(() => {
+      const request = this.request(id);
+      if (!request) throw new Error("Unknown channel request");
+      const answer = checkedAnswer(request, input);
+      this.requireChannel(request.channel, "client");
+      const { changes } = this.db
+        .prepare(
+          `UPDATE channel_request SET state = 'answering', answer = ?, answeredBy = ?,
+           rev = (SELECT max(rev) + 1 FROM channel_request)
+           WHERE id = ? AND state = 'open' AND (expiresAt IS NULL OR expiresAt > ?)`,
+        )
+        .run(JSON.stringify(answer), pubkey, id, Date.now());
+      return { accepted: Boolean(changes), request: this.request(id)! };
+    });
+  }
+
+  /** Record the outcome; a request that has one keeps it. */
+  settleRequest(
+    id: string,
+    state: "answered" | "expired" | "closed",
+    answer?: HermesChannelAnswer,
+  ): Promise<boolean> {
+    return this.writeTransaction(() =>
+      Boolean(
+        this.db
+          .prepare(
+            `UPDATE channel_request SET state = ?, answer = ?,
+             rev = (SELECT max(rev) + 1 FROM channel_request)
+             WHERE id = ? AND state IN ('open', 'answering')`,
+          )
+          .run(state, answer ? JSON.stringify(answer) : null, id).changes,
+      ),
+    );
+  }
+
+  /**
+   * Close what other processes left open. Hermes keeps waiting requests in memory
+   * only, so none of them outlives the process that asked.
+   */
+  closeForeignRequests(owner: string): Promise<number> {
+    return this.writeTransaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT id FROM channel_request
+           WHERE state IN ('open', 'answering') AND owner <> ? ORDER BY rev`,
+        )
+        .all(owner) as { id: string }[];
+      const close = this.db.prepare(
+        `UPDATE channel_request SET state = 'closed', answer = NULL,
+         rev = (SELECT max(rev) + 1 FROM channel_request) WHERE id = ?`,
+      );
+      for (const { id } of rows) close.run(id);
+      return rows.length;
+    });
+  }
+
+  /** Answers the process `owner` has not confirmed yet. */
+  answers(owner: string): (HermesChannelAnswer & { request: string })[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, answer FROM channel_request
+         WHERE state = 'answering' AND owner = ? ORDER BY rev`,
+      )
+      .all(owner) as { id: string; answer: string }[];
+    return rows.map(({ id, answer }) => ({
+      ...(JSON.parse(answer) as HermesChannelAnswer),
+      request: id,
+    }));
+  }
+
+  isRequest(messageId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare("SELECT 1 FROM channel_request WHERE messageId = ?")
+        .get(messageId),
+    );
+  }
+
+  /** Moves with every created or changed request. */
+  requestsSeq(): number {
+    return (
+      this.db
+        .prepare("SELECT coalesce(max(rev), 0) AS rev FROM channel_request")
+        .get() as { rev: number }
+    ).rev;
   }
 
   latestSeq(): number {
@@ -590,6 +801,7 @@ export class ChannelStore {
     after: number,
     limit: number,
     channelsAfter = 0,
+    requestsAfter?: number,
   ): Promise<HermesChannelSyncResult> {
     const client = this.db
       .prepare("SELECT syncedSeq FROM channel_client WHERE pubkey = ?")
@@ -637,7 +849,35 @@ export class ChannelStore {
       bytes += size;
       if (bytes >= PAGE_BYTES) break;
     }
+    // Read last: a message on this page never comes before its request.
+    if (requestsAfter !== undefined)
+      Object.assign(result, this.requestPage(requestsAfter, bytes));
     return result;
+  }
+
+  private requestPage(after: number, bytes: number) {
+    const requests: HermesChannelRequest[] = [];
+    let requestsSeq = after;
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM channel_request WHERE rev > ? ORDER BY rev LIMIT ?",
+      )
+      .all(
+        Math.max(after, this.requestsSeq() - REQUEST_HISTORY),
+        REQUEST_PAGE,
+      ) as RequestRow[];
+    for (const row of rows) {
+      const request = requestFromRow(row);
+      bytes += Buffer.byteLength(JSON.stringify(request));
+      if (requests.length && bytes > PAGE_BYTES) break;
+      requests.push(request);
+      requestsSeq = row.rev;
+    }
+    return {
+      ...(requests.length ? { requests } : {}),
+      requestsSeq,
+      now: Date.now(),
+    };
   }
 
   replies(after: number): (Omit<StoredMessage, "files" | "sender"> & {

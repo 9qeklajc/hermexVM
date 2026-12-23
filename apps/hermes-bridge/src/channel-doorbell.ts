@@ -10,6 +10,7 @@ const POLL_MS = 1_000;
 const PUBLISH_TIMEOUT_MS = 15_000;
 const MAX_BACKOFF_MS = 60_000;
 const EXPIRATION_SECONDS = 30 * 24 * 60 * 60;
+const REQUEST_NOTICE = "Hermes needs your answer. Open the app to see it.";
 
 type Publish = (
   event: NostrEvent,
@@ -32,6 +33,7 @@ export class ChannelDoorbell {
   private readonly retry = new Map<string, ClientRetry>();
   private observedSeq: number;
   private observedChannels: number;
+  private observedRequests: number;
   private stopped = false;
 
   constructor(
@@ -43,6 +45,7 @@ export class ChannelDoorbell {
   ) {
     this.observedSeq = store.latestSeq();
     this.observedChannels = store.channelsSeq();
+    this.observedRequests = store.requestsSeq();
     this.timer = setInterval(() => this.poll(), POLL_MS);
     this.timer.unref();
   }
@@ -61,9 +64,14 @@ export class ChannelDoorbell {
         this.observedSeq = seq;
       }
       const channels = this.store.channelsSeq();
-      if (channels !== this.observedChannels) {
+      const requests = this.store.requestsSeq();
+      if (
+        channels !== this.observedChannels ||
+        requests !== this.observedRequests
+      ) {
         this.activity.channelUpdated(this.observedSeq);
         this.observedChannels = channels;
+        this.observedRequests = requests;
       }
       for (const client of this.store.clients()) {
         if (!this.allowed.has(client.pubkey)) continue;
@@ -107,7 +115,10 @@ export class ChannelDoorbell {
             : `${this.store.channelName(message.channel)} · ${sender}`,
           256,
         ),
-        body: truncate(message.text, 200),
+        // A command or question must not show on the lock screen.
+        body: this.store.isRequest(message.id)
+          ? REQUEST_NOTICE
+          : truncate(message.text, 200),
       };
       const content = nip44.v2.encrypt(
         JSON.stringify(body),

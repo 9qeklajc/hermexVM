@@ -64,6 +64,7 @@ import { formatBridgeMediaMarkdown } from "../components/MediaRenderer";
 import { ChatContextCare } from "../components/ContextCare";
 import { ModelPicker } from "../components/ModelPicker";
 import { ProjectPicker } from "../components/ProjectPicker";
+import { ApprovalCard, ClarifyCard } from "../components/RequestCard";
 import { SkillPicker } from "../components/SkillPicker";
 import { Avatar, EmptyState, Spinner, TopBar } from "../components/ui";
 import { ChatTalk } from "../components/TalkControl";
@@ -1800,108 +1801,41 @@ function ChatRow({
       return <ToolCard item={item} />;
     case "approval":
       return (
-        <div className="approval-card">
-          <div className="approval-title">Command approval requested</div>
-          <code className="approval-command">{item.command}</code>
-          {item.description ? (
-            <div className="approval-desc">{item.description}</div>
-          ) : null}
-          {item.resolved ? (
-            <div className="approval-resolved">answered: {item.resolved}</div>
-          ) : readOnly ? (
-            <div className="approval-resolved">Reconnect to answer</div>
-          ) : (
-            <div className="approval-actions">
-              {item.choices.map((choice) => (
-                <button
-                  key={choice}
-                  type="button"
-                  className={`button compact ${choice === "deny" ? "danger" : "secondary"}`}
-                  onClick={() => onApprove?.(item, choice)}
-                >
-                  {choice}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        <ApprovalCard
+          command={item.command}
+          description={item.description}
+          choices={item.choices.map((id) => ({ id, label: id }))}
+          status={
+            item.resolved
+              ? `answered: ${item.resolved}`
+              : readOnly
+                ? "Reconnect to answer"
+                : undefined
+          }
+          onChoose={(choice) => onApprove?.(item, choice)}
+        />
       );
     case "clarify":
       return (
-        <ClarifyCard item={item} onClarify={onClarify} readOnly={readOnly} />
+        <ClarifyCard
+          question={item.question}
+          choices={item.choices.map((label) => ({ id: label, label }))}
+          freeText={!item.choices.length}
+          status={
+            item.resolved
+              ? `answered: ${item.resolved}`
+              : readOnly
+                ? "Reconnect to answer"
+                : undefined
+          }
+          onAnswer={({ choices, text }) =>
+            onClarify?.(item, choices?.[0] ?? text ?? "")
+          }
+        />
       );
     case "error":
       return <div className="chat-error">{item.text}</div>;
   }
-}
-
-function ClarifyCard({
-  item,
-  onClarify,
-  readOnly,
-}: {
-  item: ChatItem & { kind: "clarify" };
-  onClarify?: (item: ChatItem & { kind: "clarify" }, answer: string) => void;
-  readOnly: boolean;
-}) {
-  const [draft, setDraft] = useState("");
-
-  // When the agent offered choices, show them as buttons; otherwise show a
-  // text input so the user can type a free-form answer.
-  const hasChoices = item.choices.length > 0;
-
-  const submit = (answer: string) => {
-    if (!answer.trim()) return;
-    onClarify?.(item, answer);
-    setDraft("");
-  };
-
-  return (
-    <div className="clarify-card">
-      <div className="clarify-title">Agent is asking</div>
-      <div className="clarify-question">{item.question}</div>
-      {item.resolved ? (
-        <div className="clarify-resolved">answered: {item.resolved}</div>
-      ) : readOnly ? (
-        <div className="clarify-resolved">Reconnect to answer</div>
-      ) : hasChoices ? (
-        <div className="clarify-actions">
-          {item.choices.map((choice) => (
-            <button
-              key={choice}
-              type="button"
-              className="button compact secondary"
-              onClick={() => submit(choice)}
-            >
-              {choice}
-            </button>
-          ))}
-        </div>
-      ) : (
-        <form
-          className="clarify-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            submit(draft);
-          }}
-        >
-          <input
-            className="clarify-input"
-            value={draft}
-            placeholder="Type your answer…"
-            onChange={(e) => setDraft(e.target.value)}
-          />
-          <button
-            type="submit"
-            className="button compact primary"
-            disabled={!draft.trim()}
-          >
-            Send
-          </button>
-        </form>
-      )}
-    </div>
-  );
 }
 
 function ThinkingBlock({

@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { FileTransferRegistry } from "@contexcgi/file-transfer";
 import {
+  HERMES_CHANNEL_ANSWER_TOOL_NAME,
   HERMES_CHANNEL_FILE_TOOL_NAME,
   HERMES_CHANNEL_SAVE_TOOL_NAME,
   HERMES_CHANNEL_SEND_TOOL_NAME,
@@ -43,6 +44,7 @@ export function registerChannelTools(
         after: z.number().int().nonnegative(),
         limit: z.number().int().positive().default(50),
         channelsAfter: z.number().int().nonnegative().default(0),
+        requestsAfter: z.number().int().nonnegative().optional(),
       },
     },
     async (args, extra) => {
@@ -51,6 +53,7 @@ export function registerChannelTools(
         args.after,
         args.limit,
         args.channelsAfter,
+        args.requestsAfter,
       );
       // Read after the messages: a confirmation never arrives with old state.
       const agents = hermesHome ? readChannelAgents(hermesHome, windows) : {};
@@ -97,6 +100,26 @@ export function registerChannelTools(
       );
       return structured({ message });
     },
+  );
+  server.registerTool(
+    HERMES_CHANNEL_ANSWER_TOOL_NAME,
+    {
+      description:
+        "Answer one open request by its id. Only the first answer to a request counts.",
+      inputSchema: {
+        id: z.string().min(1),
+        choices: z.array(z.string()).max(50).optional(),
+        text: z.string().optional(),
+      },
+    },
+    async ({ id, choices, text }, extra) =>
+      structured(
+        await store.answerRequest(requireClientPubkey(extra), {
+          id,
+          choices,
+          text,
+        }),
+      ),
   );
   server.registerTool(
     HERMES_CHANNEL_SAVE_TOOL_NAME,

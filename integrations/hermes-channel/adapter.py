@@ -33,6 +33,8 @@ try:
 except ImportError:  # Older Hermes versions do not track returned-but-uncommitted inputs.
     when_returned_inputs_durable = None
 
+from . import cards
+
 logger = logging.getLogger(__name__)
 
 _MAIN_CHANNEL = "phone"  # Hermes chat id = channel id, so each channel is its own conversation.
@@ -41,6 +43,7 @@ _LISTENER_LIMIT = 4 * 1024 * 1024  # JSON escaping can expand a 300 KiB text pay
 _RECORD_SEQ_PREFIX = re.compile(rb'^\s*\{\s*"seq"\s*:\s*([0-9]{1,16})\s*[,}]')
 _BACKOFF_INITIAL = 1.0
 _BACKOFF_MAX = 60.0
+_REQUEST_POLL = 0.5
 
 
 class HermexCLIError(RuntimeError):
@@ -167,6 +170,13 @@ class HermexAdapter(BasePlatformAdapter):
         self._position: tuple[str, int] | None = None  # Handed to Hermes; the saved cursor may lag behind.
         self._unsaved_cursor: tuple[str, int] | None = None
         self._cursor_retry: asyncio.Task | None = None
+        # Requests Hermes waits for, by the id on their card. They live as long as this adapter: the next one has
+        # another owner id, and the CLI then closes the cards nobody waits for any more.
+        self._requests: dict[str, cards.Request] = {}
+        self._request_owner = str(uuid4())
+        self._request_support = False  # Whether the installed CLI knows requests.
+        self._request_watch: asyncio.Task | None = None
+        self._request_tasks: set[asyncio.Task] = set()
 
     @property
     def authorization_is_upstream(self) -> bool:
@@ -181,16 +191,17 @@ class HermexAdapter(BasePlatformAdapter):
             return False
         self._mark_connected()
         self._listener = asyncio.create_task(self._supervise_listener(_cli_command()))
+        self._watch_requests()
         return True
 
     async def _stop_listener(self) -> None:
         # The listener first, as it starts the others.
-        for tasks in ({self._listener}, self._handovers, {self._cursor_retry}):
+        for tasks in ({self._listener}, self._handovers, {self._cursor_retry}, self._request_tasks, {self._request_watch}):
             if tasks := {task for task in tasks if task is not None}:
                 for task in tasks:
                     task.cancel()
                 await asyncio.wait(tasks)  # Never raises a task's own failure into Hermes's teardown.
-        self._listener = self._cursor_retry = None
+        self._listener = self._cursor_retry = self._request_watch = None
 
     async def cancel_background_tasks(self) -> None:
         # Hermes calls this before disconnect() and it drops held inputs, so stop reading (and checkpointing) first.
@@ -247,6 +258,7 @@ class HermexAdapter(BasePlatformAdapter):
         store_id, latest = status.get("storeId"), status.get("latestSeq")
         if not isinstance(store_id, str) or not store_id or not _is_seq(latest):
             raise HermexCLIError("hermex status returned an invalid storeId or latestSeq")
+        self._request_support = status.get("requests") is True
         if self._read is not None and self._read[0] == store_id:
             return self._read
         try:
@@ -281,8 +293,9 @@ class HermexAdapter(BasePlatformAdapter):
             delay = min(delay * 2, _BACKOFF_MAX)
 
     async def _listen(self, command: str, store_id: str, seq: int) -> None:
+        requests = ("--requests", self._request_owner) if self._request_support else ()
         process = await _spawn(
-            command, "listen", "--store", store_id, "--after", str(seq), stdin=asyncio.subprocess.DEVNULL,
+            command, "listen", "--store", store_id, "--after", str(seq), *requests, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=_LISTENER_LIMIT,
         )
         try:
@@ -299,6 +312,9 @@ class HermexAdapter(BasePlatformAdapter):
                     await self._advance(store_id, self._outstanding)
                 else:
                     record = json.loads(line)
+                    if "request" in record:  # An answer from a card; it is no message and has no seq.
+                        self._in_background(self._answer_card(record))
+                        continue
                     next_seq = record["seq"]
                     if not _is_seq(next_seq):
                         raise HermexCLIError("hermex listen returned an invalid seq")
@@ -358,6 +374,8 @@ class HermexAdapter(BasePlatformAdapter):
 
     async def _dispatch(self, record: dict) -> None:
         message_id, text = record["id"], record["text"]
+        if not record["files"] and await self._answer_typed(record):
+            return
         timestamp = datetime.fromtimestamp(record["at"] / 1000, tz=timezone.utc)
         channel = record.get("channel") or _MAIN_CHANNEL
         name, prompt = record.get("channelName"), None
@@ -366,10 +384,7 @@ class HermexAdapter(BasePlatformAdapter):
             prompt = f'This conversation is the Hermex channel "{name}" (id: {channel}).'
             if purpose := record.get("channelPurpose"):
                 prompt += f" Its purpose: {purpose}"
-        source = self.build_source(
-            chat_id=channel, chat_name=self._channel_names.get(channel, channel), chat_type="dm",
-            user_id=_MAIN_CHANNEL, user_name="Phone", message_id=message_id,
-        )
+        source = self._phone_source(channel, message_id)
         media = []
         if record["files"]:
             media = await asyncio.to_thread(lambda: [_cache_attachment(item) for item in record["files"]])
@@ -386,6 +401,193 @@ class HermexAdapter(BasePlatformAdapter):
             raw_message=record, timestamp=timestamp, media_urls=media_urls, media_types=media_types,
             channel_prompt=prompt, media_filenames=media_filenames, media_text_inlined=[False] * len(media),
         ))
+
+    def _phone_source(self, channel: str, message_id: str | None = None):
+        return self.build_source(
+            chat_id=channel, chat_name=self._channel_names.get(channel, channel), chat_type="dm",
+            user_id=_MAIN_CHANNEL, user_name="Phone", message_id=message_id,
+        )
+
+    # --- Approvals, confirmations and questions ---
+
+    def _in_background(self, work) -> None:
+        task = asyncio.create_task(work)
+        self._request_tasks.add(task)
+        task.add_done_callback(self._request_tasks.discard)
+
+    async def _open_request(self, request: cards.Request, text: str, body: str, *, title: str | None = None,
+                            description: str | None = None, free_text: bool = False) -> SendResult:
+        """Send the message and its card in one step. On failure Hermes sends its own text instead."""
+        if not self._request_support or len(body) > cards.MAX_BODY_CHARS:
+            return SendResult(success=False, error="No card for this request")
+        details = {
+            "id": request.id, "owner": self._request_owner, "kind": request.kind, "body": body,
+            "choices": [{"id": id, "label": label} for id, label in request.choices],
+            **({"title": title} if title else {}), **({"description": description} if description else {}),
+            **({"multiple": True} if request.multiple else {}), **({"freeText": True} if free_text else {}),
+            **({"timeoutMs": max(1, round((request.deadline - time.time()) * 1000))} if request.deadline else {}),
+        }
+        args = ["request", "open", "--id", str(uuid4()), "--from", "hermes"]
+        if request.channel != _MAIN_CHANNEL:
+            args.append(f"--channel={request.channel}")
+        stdin = json.dumps({"text": text, "request": details}).encode()
+        self._requests[request.id] = request  # First, because an answer can be faster than the receipt.
+        try:
+            receipt = await _cli_json(_cli_command(), *args, stdin=stdin)
+        except (HermexCLIError, TimeoutError) as exc:
+            logger.warning("[hermex] Could not show a request as a card (%s)", type(exc).__name__)
+            self._requests.pop(request.id, None)
+            self._in_background(self._settle(request, "closed", None))  # It may have been stored after all.
+            return SendResult(success=False, error="The request card could not be stored")
+        self._watch_requests()
+        return SendResult(success=True, message_id=receipt.get("id"), raw_response=receipt)
+
+    async def _send_exec_approval_prompt(self, prompt) -> SendResult:
+        if not prompt.request_id or not cards.can_answer_by_id():
+            return SendResult(success=False, error="Hermes gave no id for this approval")
+        from gateway.run import _format_exec_approval_fallback
+        offered = set(prompt.choices)
+        # The same words as without a card, for an app that does not know cards.
+        text = _format_exec_approval_fallback(
+            prompt.command, prompt.description, "/", allow_permanent="always" in offered,
+            allow_session="session" in offered, smart_denied=prompt.smart_denied)
+        entry, timeout = cards.approval_entry(prompt.session_key, prompt.request_id)
+        request = cards.Request(
+            "approval", str(prompt.chat_id), prompt.session_key, prompt.request_id,
+            [(choice, label) for label, choice, _ in prompt.actions], entry=entry,
+            deadline=time.time() + timeout if timeout and timeout > 0 else None)
+        return await self._open_request(request, text, prompt.command, description=prompt.description)
+
+    async def send_slash_confirm(self, chat_id, title, message, session_key, confirm_id, metadata=None) -> SendResult:
+        from tools.slash_confirm import DEFAULT_TIMEOUT_SECONDS
+        request = cards.Request(
+            "confirm", str(chat_id), session_key, str(confirm_id), cards.CONFIRM_CHOICES,
+            deadline=time.time() + DEFAULT_TIMEOUT_SECONDS)
+        return await self._open_request(request, message, message, title=title)
+
+    async def send_clarify(self, chat_id, question, choices, clarify_id, session_key, metadata=None) -> SendResult:
+        from tools.clarify_gateway import get_clarify_timeout, get_pending
+        entry = get_pending(clarify_id)
+        if entry is not None and self._request_support:
+            timeout = get_clarify_timeout()
+            request = cards.Request(
+                "clarify", str(chat_id), session_key, clarify_id,
+                [(str(index), str(choice)) for index, choice in enumerate(choices or [])], entry=entry,
+                multiple=bool(choices) and bool(entry.multi_select),
+                deadline=time.time() + timeout if timeout > 0 else None)
+            lines = [f"❓ {question}", *([""] if choices else []),
+                     *(f"{index}. {choice}" for index, choice in enumerate(choices or [], start=1))]
+            result = await self._open_request(request, "\n".join(lines), question, free_text=True)
+            if result.success:
+                return result
+        return await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata)
+
+    def _may_answer(self, request: cards.Request) -> bool:
+        """The checks Hermes makes for a typed /approve; the bridge has already checked the phone's key."""
+        runner = self.gateway_runner
+        if runner is None:
+            return True  # As for messages: the local listener only passes on what the bridge admitted.
+        source = self._phone_source(request.channel)
+        return runner._is_user_authorized(source) and (
+            request.kind == "clarify" or runner._check_slash_access(source, "approve") is None)
+
+    async def _answer_card(self, record: dict) -> None:
+        request = self._requests.get(record["request"])
+        if request is None:
+            return  # Its card is being closed already.
+        try:
+            if self._may_answer(request):
+                await self._resolve(request, {key: record[key] for key in ("choices", "text") if key in record})
+                return
+            logger.warning("[hermex] Refused an answer from a user who may not approve")
+        except Exception as exc:
+            logger.error("[hermex] Could not pass on an answer (%s)", type(exc).__name__)
+        await self._finish(request, "closed", None)
+
+    async def _resolve(self, request: cards.Request, answer: dict) -> bool:
+        """Give Hermes the answer to exactly this request. False if it no longer waits for it."""
+        choices = answer.get("choices")
+        choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
+        if request.kind == "clarify":
+            from tools.clarify_gateway import resolve_gateway_clarify
+            response = cards.clarify_response(request, answer)
+            done = response is not None and resolve_gateway_clarify(request.native_id, response)
+        elif choice is None or not request.offers(choice):
+            done = False
+        elif request.kind == "approval":
+            from tools.approval import resolve_gateway_approval
+            done = resolve_gateway_approval(request.session_key, choice, request_id=request.native_id) == 1
+        else:
+            done = cards.pending(request)
+            if done:  # The command may run for long.
+                self._in_background(self._run_confirmed(request, choice))
+        if not done:
+            # Answered elsewhere, timed out or withdrawn. The watcher records which, unless the answer was invalid.
+            if cards.pending(request):
+                await self._finish(request, "closed", None)
+            return False
+        logger.info("[hermex] Request answered (kind=%s, choice=%s)", request.kind, choice or "text")
+        self.resume_typing_for_chat(request.channel)
+        await self._finish(request, "answered", answer)
+        return True
+
+    async def _run_confirmed(self, request: cards.Request, choice: str) -> None:
+        from tools import slash_confirm
+        if reply := await slash_confirm.resolve(request.session_key, request.native_id, choice):
+            await self.send(request.channel, reply)
+
+    async def _answer_typed(self, record: dict) -> bool:
+        """Take a bare "yes", "no", "ja" or "nein" while a card is open. True if the message was used up."""
+        text, channel = record["text"], record.get("channel") or _MAIN_CHANNEL
+        waiting = [item for item in self._requests.values() if item.channel == channel and cards.pending(item)]
+        if not waiting:
+            return False
+        request = waiting[0]
+        if len(waiting) == 1 and request.kind == "clarify":
+            if (label := cards.german_label(request, text)) is None or not self._may_answer(request):
+                return False  # Hermes matches the other answers to a question itself.
+            return await self._resolve(request, {"choices": [label]})
+        if not cards.is_decision(text):
+            return False
+        if not self._may_answer(request):
+            return False  # Hermes refuses it with its own words.
+        choice = cards.typed_choice(request.kind, text)
+        written_before = record["at"] / 1000 < request.opened_at
+        several = len(waiting) > 1 or cards.others_waiting(request)
+        if several or written_before or choice is None or not request.offers(choice):
+            await self.send(channel, "Bitte tippe auf der Karte, was du meinst." if cards.german(text)
+                            else "Please tap your choice on the card you mean.")
+            return True
+        done = await self._resolve(request, {"choices": [choice]})
+        if done and request.kind == "approval" and (receipt := cards.typed_receipt(choice)):
+            await self.send(channel, receipt)
+        return True
+
+    def _watch_requests(self) -> None:
+        if self._running and self._requests and (self._request_watch is None or self._request_watch.done()):
+            self._request_watch = asyncio.create_task(self._close_ended_requests())
+
+    async def _close_ended_requests(self) -> None:
+        """Follow answers by text or from elsewhere, timeouts, /stop and /new, which Hermes does not announce."""
+        while self._requests:
+            for request in list(self._requests.values()):
+                if request.id in self._requests and not cards.pending(request):
+                    await self._finish(request, *cards.outcome(request))
+            await asyncio.sleep(_REQUEST_POLL)
+
+    async def _finish(self, request: cards.Request, state: str, answer: dict | None) -> None:
+        if self._requests.pop(request.id, None) is not None:
+            await self._settle(request, state, answer)
+
+    async def _settle(self, request: cards.Request, state: str, answer: dict | None) -> None:
+        stdin = json.dumps({"id": request.id, "state": state, **({"answer": answer} if answer else {})}).encode()
+        for attempt in range(3):
+            try:
+                await _cli_json(_cli_command(), "request", "settle", stdin=stdin)
+                return
+            except (HermexCLIError, TimeoutError) as exc:
+                logger.warning("[hermex] Could not update a request card (%s)", type(exc).__name__)
+            await asyncio.sleep(_BACKOFF_INITIAL * 2**attempt)
 
     async def _send(self, chat_id: str, text: str, paths: list[str]) -> SendResult:
         try:

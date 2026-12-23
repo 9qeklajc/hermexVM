@@ -4,10 +4,11 @@ import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { hermesChannelId } from "@contexcgi/protocol";
+import { z } from "zod";
 import { bridgeDataRoot } from "./data-root.js";
 
 const usage =
-  "Usage: hermex send TEXT [--channel ID] [--file FILE] [--from NAME] [--id KEY] | hermex listen [--after SEQ] [--store ID] | hermex status | hermex channel create NAME --purpose TEXT [--id ID] | hermex channel list | hermex channel archive ID";
+  "Usage: hermex send TEXT [--channel ID] [--file FILE] [--from NAME] [--id KEY] | hermex listen [--after SEQ] [--store ID] [--requests OWNER] | hermex request open --id KEY [--channel ID] [--from NAME] < JSON | hermex request settle < JSON | hermex status | hermex channel create NAME --purpose TEXT [--id ID] | hermex channel list | hermex channel archive ID";
 
 class UsageError extends Error {}
 
@@ -42,7 +43,11 @@ function parseCommand([command, ...args]: string[]) {
     if (command === "listen") {
       const { values } = parseArgs({
         args,
-        options: { after: { type: "string" }, store: { type: "string" } },
+        options: {
+          after: { type: "string" },
+          store: { type: "string" },
+          requests: { type: "string" },
+        },
       });
       const after =
         values.after === undefined ? undefined : Number(values.after);
@@ -50,8 +55,35 @@ function parseCommand([command, ...args]: string[]) {
         after === undefined ||
         (/^\d+$/.test(values.after ?? "") && Number.isSafeInteger(after))
       ) {
-        return { command, after, storeId: values.store } as const;
+        return {
+          command,
+          after,
+          storeId: values.store,
+          owner: values.requests,
+        } as const;
       }
+    }
+    if (command === "request") {
+      const [action, ...rest] = args;
+      if (action === "open") {
+        const { values } = parseArgs({
+          args: rest,
+          options: {
+            channel: { type: "string" },
+            from: { type: "string" },
+            id: { type: "string" },
+          },
+        });
+        if (values.id)
+          return {
+            command: "request open",
+            id: values.id,
+            channel: values.channel,
+            sender: values.from,
+          } as const;
+      }
+      if (action === "settle" && !rest.length)
+        return { command: "request settle" } as const;
     }
     if (command === "channel") {
       const [action, ...rest] = args;
@@ -97,6 +129,34 @@ async function readStdin(maxBytes: number): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+const requestOpen = z.object({
+  text: z.string().min(1),
+  request: z.strictObject({
+    id: z.string().min(1).max(128),
+    owner: z.string().min(1).max(128),
+    kind: z.enum(["approval", "confirm", "clarify"]),
+    title: z.string().optional(),
+    body: z.string().min(1),
+    description: z.string().optional(),
+    choices: z
+      .array(z.strictObject({ id: z.string().min(1), label: z.string() }))
+      .max(50),
+    multiple: z.boolean().optional(),
+    freeText: z.boolean().optional(),
+    timeoutMs: z.number().int().positive().optional(),
+  }),
+});
+const requestSettle = z.object({
+  id: z.string().min(1),
+  state: z.enum(["answered", "expired", "closed"]),
+  answer: z
+    .strictObject({
+      choices: z.array(z.string()).optional(),
+      text: z.string().optional(),
+    })
+    .optional(),
+});
+
 async function printJson(value: unknown): Promise<void> {
   if (!process.stdout.write(`${JSON.stringify(value)}\n`))
     await once(process.stdout, "drain");
@@ -122,6 +182,27 @@ async function main(): Promise<void> {
         () => args.paths.map((path) => ({ path })),
       );
       await printJson({ id: message.id, seq: message.seq });
+    } else if (args.command === "request open") {
+      // On stdin: a command may be long, and arguments show in process lists.
+      const { text, request } = requestOpen.parse(
+        JSON.parse(await readStdin(CHANNEL_TEXT_BYTES)),
+      );
+      const message = await store.send({
+        id: args.id,
+        from: "agent",
+        channel: args.channel,
+        ...(args.sender ? { sender: args.sender } : {}),
+        text,
+        request,
+      });
+      await printJson({ id: message.id, seq: message.seq });
+    } else if (args.command === "request settle") {
+      const { id, state, answer } = requestSettle.parse(
+        JSON.parse(await readStdin(CHANNEL_TEXT_BYTES)),
+      );
+      await printJson({
+        settled: await store.settleRequest(id, state, answer),
+      });
     } else if (args.command === "channel create") {
       const id = args.id ?? hermesChannelId(args.name);
       if (!id)
@@ -144,6 +225,7 @@ async function main(): Promise<void> {
         storeId: store.storeId,
         latestSeq: store.latestSeq(),
         clients: store.clients(),
+        requests: true, // Tells the plugin that `request` and `--requests` exist.
       });
     } else {
       if (args.storeId !== undefined && args.storeId !== store.storeId)
@@ -151,7 +233,15 @@ async function main(): Promise<void> {
           `Channel store mismatch: expected ${args.storeId}, found ${store.storeId}`,
         );
       let after = args.after ?? store.latestSeq();
+      const { owner } = args;
+      const passedOn = new Set<string>();
+      if (owner) await store.closeForeignRequests(owner);
       for (;;) {
+        for (const answer of owner ? store.answers(owner) : []) {
+          if (passedOn.has(answer.request)) continue;
+          await printJson(answer);
+          passedOn.add(answer.request);
+        }
         const messages = store.replies(after);
         for (const message of messages) {
           await printJson(message);

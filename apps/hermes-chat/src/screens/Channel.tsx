@@ -39,10 +39,12 @@ import {
   useNewReplies,
   useReader,
 } from "../components/SpeechControls";
+import { RequestCard } from "../components/RequestCard";
 import { ChannelTalk } from "../components/TalkControl";
 import { EmptyState, Spinner, TopBar } from "../components/ui";
 import { VoiceRecorder } from "../components/VoiceRecorder";
 import { useChannel } from "../lib/channel-context";
+import { openRequests, typedAnswer } from "../lib/channel-request";
 import {
   updateChannelDraft,
   useChannelDraft,
@@ -402,7 +404,7 @@ export function ChannelScreen({ id }: { id: string }) {
     } else if (follow.current) {
       node.scrollTop = node.scrollHeight;
     }
-  }, [state.messages, state.replies, state.viewed]);
+  }, [state.messages, state.replies, state.requests, state.viewed]);
 
   useEffect(() => {
     if (atBottom && active && state.viewed === id)
@@ -421,9 +423,29 @@ export function ChannelScreen({ id }: { id: string }) {
   async function send() {
     if (!canSend || !engine || saving || (!text.trim() && !files.length))
       return;
+    const typed =
+      replyTarget || files.length
+        ? undefined
+        : typedAnswer(text, openRequests(state, id));
+    if (typed === "several") {
+      setSaveError("Several questions are open. Tap the card you mean.");
+      return;
+    }
     follow.current = true;
     setSaving(true);
     setSaveError(null);
+    if (typed) {
+      try {
+        if (await engine.answer(typed.id, typed.answer))
+          updateChannelDraft(draftKey, (now) => withoutSent(now, draft));
+        else setSaveError("This question is no longer open.");
+      } catch {
+        setSaveError("Your answer was not confirmed. Check the connection.");
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     try {
       await engine.enqueue(
         id,
@@ -606,6 +628,20 @@ export function ChannelScreen({ id }: { id: string }) {
             {messages.map((message) => {
               const side = message.from === "agent" ? "assistant" : "user";
               const outcome = outcomes.get(message.id);
+              const request = state.requests.find(
+                ({ messageId }) => messageId === message.id,
+              );
+              if (request && engine)
+                return (
+                  <RequestCard
+                    key={`${state.cursor?.storeId}:${message.seq}`}
+                    request={request}
+                    online={canSend}
+                    onAnswer={(requestId, answer) =>
+                      engine.answer(requestId, answer)
+                    }
+                  />
+                );
               return (
                 <Fragment key={`${state.cursor?.storeId}:${message.seq}`}>
                   {fresh.has(message.id) ? (
