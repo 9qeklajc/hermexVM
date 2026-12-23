@@ -31,6 +31,8 @@ type ChannelPlugin = {
   >;
   hashFile(options: { path: string }): Promise<{ sha256: string }>;
   openFile(options: { path: string; mimeType: string }): Promise<void>;
+  /** Only while the app is on screen; Android drops it with the activity. */
+  keepScreenOn(options: { on: boolean }): Promise<void>;
   addListener(
     event: "channelTap",
     listener: (event: ChannelIdentity & { channel?: string }) => void,
