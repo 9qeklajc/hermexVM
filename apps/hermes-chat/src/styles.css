@@ -2810,6 +2810,7 @@ body {
 }
 
 .capability-filter-bar {
+  flex-shrink: 0;
   display: flex;
   gap: 6px;
   padding: 8px 14px 4px;
@@ -3046,6 +3047,7 @@ body {
 }
 
 .channel-model {
+  min-height: 32px;
   max-width: 150px;
 }
 
@@ -3061,6 +3063,7 @@ body {
 }
 
 .channel-model-scope {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 8px;

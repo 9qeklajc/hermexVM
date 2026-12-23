@@ -60,6 +60,19 @@ File reads echo `offsetBytes` and report the total attachment `sizeBytes`;
 advance by the decoded length of `contentBase64`. Lengths over 36 KiB are
 clamped. A read at the end returns an empty slice; an offset past it is an error.
 
+## Model
+
+The conversation belongs to the Hermes gateway, not to the bridge's own Hermes
+process, so `hermes.model.switch` does not reach it. The app's model button
+sends `/model <id> --provider <slug> --session` (or `--global`) as an ordinary
+channel message, and Hermes answers it.
+
+`hermes.channel.sync` adds `agent: {model?, provider?, busy}`, which the bridge
+reads from Hermes' `state.db` (read only): the conversation's own override, else
+the default in `config.yaml`. The field is absent until the conversation exists;
+the app then shows "Model" without a name. While `busy`, Hermes refuses the
+switch, and the app offers to send `/stop` first.
+
 ## Doorbell
 
 When agent messages arrive, the bridge publishes one event for the newest
