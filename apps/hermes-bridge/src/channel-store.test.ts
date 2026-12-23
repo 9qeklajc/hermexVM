@@ -434,27 +434,6 @@ describe("channel review regressions", () => {
     );
   });
 
-  it("records ownership in stores created before it existed", async () => {
-    await new ChannelStore(root).close();
-    const legacy = new DatabaseSync(join(root, "channel/channel.db"));
-    legacy.exec(`
-      ALTER TABLE channel_message DROP COLUMN clientPubkey;
-      INSERT INTO channel_message (id, "from", text, files, at)
-      VALUES ('old', 'client', 'old', '[]', 1);
-    `);
-    legacy.close();
-    store = new ChannelStore(root);
-    const input = { id: "old", from: "client" as const, text: "retry" };
-    expect(await store.send({ ...input, clientPubkey: "phone" })).toMatchObject(
-      { seq: 1, text: "old" },
-    );
-    const sent = await store.send({ ...input, id: "new", clientPubkey: "a" });
-    expect(sent).not.toHaveProperty("clientPubkey");
-    await expect(
-      store.send({ ...input, id: "new", clientPubkey: "b" }),
-    ).rejects.toThrow("different sender");
-  });
-
   it("listens normally when --store matches", async () => {
     store = new ChannelStore(root);
     await store.send({ id: "reply", from: "client", text: "hello" });

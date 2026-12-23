@@ -180,7 +180,6 @@ export class ChannelStore {
           rungSeq INTEGER NOT NULL DEFAULT 0, lastCreatedAt INTEGER NOT NULL DEFAULT 0
         );
       `);
-      this.addClientPubkeyColumn();
       // Avoid grabbing the write lock on every CLI invocation after initialization.
       const meta = this.db.prepare(
         "SELECT storeId FROM channel_meta WHERE singleton = 1",
@@ -237,23 +236,6 @@ export class ChannelStore {
     }
   }
 
-  /** Stores created before message ownership was recorded lack this column. */
-  private addClientPubkeyColumn(): void {
-    const exists = () =>
-      this.db
-        .prepare(
-          "SELECT 1 FROM pragma_table_info('channel_message') WHERE name = 'clientPubkey'",
-        )
-        .get();
-    if (exists()) return;
-    try {
-      this.db.exec("ALTER TABLE channel_message ADD COLUMN clientPubkey TEXT");
-    } catch (error) {
-      // Another process may have added it first.
-      if (!exists()) throw error;
-    }
-  }
-
   private recoverStaging(): void {
     const abandoned = this.db
       .prepare("SELECT dir, pid FROM channel_staging")
@@ -285,10 +267,9 @@ export class ChannelStore {
   private existing(input: ChannelInsert): HermesChannelMessage | undefined {
     const row = this.row(input.id);
     if (!row) return undefined;
-    // Client rows stored before ownership was recorded have no pubkey to compare.
     if (
       row.from !== input.from ||
-      (row.clientPubkey && row.clientPubkey !== input.clientPubkey)
+      row.clientPubkey !== (input.clientPubkey ?? null)
     )
       throw new Error(
         "Channel message id was already used by a different sender",
