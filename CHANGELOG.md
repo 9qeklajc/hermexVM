@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Agent channel: a durable inbox between local agents and the app. Agents send text and files with `hermex send` or Hermes `send_message`; an Android background service notifies while the app is closed. See `docs/agent-channel.md`.
+
 ## [0.1.4]
 
 ### Fixed
