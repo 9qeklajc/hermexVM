@@ -14,7 +14,8 @@ import okhttp3.WebSocketListener;
 final class ChannelRelay {
     interface Clock { long millis(); }
     interface Listener { void onFrame(String frame); }
-    private static final long HEALTH_MILLIS = 15 * 60_000L;
+    // Just under the 15-minute alarm, so an exactly periodic alarm finds a quiet socket stale.
+    private static final long HEALTH_MILLIS = 14 * 60_000L;
     private static final long STABLE_MILLIS = 65_000L;
 
     private final OkHttpClient client;
@@ -31,6 +32,7 @@ final class ChannelRelay {
     private long opened = -1;
     private long lastActivity;
     private boolean closed;
+    private Runnable storedEventsHandled;
 
     ChannelRelay(OkHttpClient client, String url, String subscription, ScheduledExecutorService executor, Clock clock, Listener listener) {
         this.client = client;
@@ -46,8 +48,13 @@ final class ChannelRelay {
         replace();
     }
 
-    void check() {
-        if (socket == null || clock.millis() - lastActivity >= HEALTH_MILLIS) replace();
+    void check() { check(null); }
+
+    boolean check(Runnable afterStoredEvents) {
+        if (closed || (socket != null && clock.millis() - lastActivity < HEALTH_MILLIS)) return false;
+        storedEventsHandled = afterStoredEvents;
+        replace();
+        return true;
     }
 
     private void replace() {
@@ -75,6 +82,7 @@ final class ChannelRelay {
                         if (ws != socket) return;
                         lastActivity = clock.millis();
                         listener.onFrame(text);
+                        if (storedEventsHandled != null && ChannelDoorbell.endOfStoredEvents(text)) finishStoredEvents();
                     } finally {
                         pendingFrames.decrementAndGet();
                     }
@@ -122,7 +130,14 @@ final class ChannelRelay {
         if (current != null) current.cancel();
     }
 
+    private void finishStoredEvents() {
+        Runnable handled = storedEventsHandled;
+        storedEventsHandled = null;
+        if (handled != null) handled.run();
+    }
+
     void close() {
+        finishStoredEvents();
         closed = true;
         cancel();
     }

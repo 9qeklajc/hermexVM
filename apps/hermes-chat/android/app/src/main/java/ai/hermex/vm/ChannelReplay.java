@@ -1,31 +1,28 @@
 package ai.hermex.vm;
 
-import java.util.ArrayDeque;
-import java.util.Deque;
-import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Seen and notified sequences are independent and scoped to the current store. */
+/** Only an app sync can establish or replace the authoritative store. */
 final class ChannelReplay {
-    private static final int RETIRED_LIMIT = 32;
-    private final Deque<String> retired = new ArrayDeque<>();
+    enum Alert { NONE, MESSAGE, SYNC_HINT }
+
     private String storeId;
     private long seen;
     private long notified;
-    private long latestEventTime;
+    private String provisionalStore;
+    private String unknownStoreAlerted;
 
     static ChannelReplay restore(String data) {
         ChannelReplay state = new ChannelReplay();
         if (data == null) return state;
         try {
             JSONObject json = new JSONObject(data);
-            state.storeId = json.optString("storeId", null);
+            state.storeId = json.optString("syncedStore", null);
             state.seen = json.optLong("seen");
             state.notified = json.optLong("notified");
-            state.latestEventTime = json.optLong("eventTime");
-            JSONArray list = json.getJSONArray("retired");
-            for (int i = 0; i < Math.min(RETIRED_LIMIT, list.length()); i++) state.retired.add(list.getString(i));
+            state.provisionalStore = json.optString("provisionalStore", null);
+            state.unknownStoreAlerted = json.optString("unknownStoreAlerted", null);
         } catch (JSONException e) {
             return new ChannelReplay();
         }
@@ -34,39 +31,37 @@ final class ChannelReplay {
 
     String serialize() {
         try {
-            return new JSONObject().put("storeId", storeId).put("seen", seen).put("notified", notified)
-                    .put("eventTime", latestEventTime).put("retired", new JSONArray(retired)).toString();
+            return new JSONObject().put("syncedStore", storeId).put("seen", seen).put("notified", notified)
+                    .put("provisionalStore", provisionalStore).put("unknownStoreAlerted", unknownStoreAlerted).toString();
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
     }
 
-    boolean shouldNotify(ChannelDoorbell bell) {
-        if (!bell.storeId.equals(storeId)) {
-            if (retired.contains(bell.storeId) || bell.createdAt < latestEventTime) return false;
-            changeStore(bell.storeId);
+    Alert alert(ChannelDoorbell bell) {
+        String current = storeId != null ? storeId : provisionalStore;
+        if (current != null && !bell.storeId.equals(current)) {
+            return unknownStoreAlerted == null ? Alert.SYNC_HINT : Alert.NONE;
         }
-        latestEventTime = Math.max(latestEventTime, bell.createdAt);
-        return bell.seq > seen && bell.seq > notified;
+        return bell.seq > seen && bell.seq > notified ? Alert.MESSAGE : Alert.NONE;
     }
 
-    void recordNotification(long seq) {
-        notified = Math.max(notified, seq);
+    void recordNotification(ChannelDoorbell bell, Alert alert) {
+        if (alert == Alert.SYNC_HINT) unknownStoreAlerted = bell.storeId;
+        else if (alert == Alert.MESSAGE) {
+            if (storeId == null) provisionalStore = bell.storeId;
+            notified = Math.max(notified, bell.seq);
+        }
     }
 
     void setSeen(String id, long seq) {
-        if (retired.contains(id)) return;
-        if (!id.equals(storeId)) changeStore(id);
-        seen = Math.max(seen, seq);
-    }
-
-    private void changeStore(String id) {
-        if (storeId != null) {
-            retired.addLast(storeId);
-            if (retired.size() > RETIRED_LIMIT) retired.removeFirst();
+        if (!id.equals(storeId)) {
+            if (!id.equals(provisionalStore)) notified = 0;
+            storeId = id;
+            provisionalStore = null;
+            unknownStoreAlerted = null;
+            seen = 0;
         }
-        storeId = id;
-        seen = 0;
-        notified = 0;
+        seen = Math.max(seen, seq);
     }
 }

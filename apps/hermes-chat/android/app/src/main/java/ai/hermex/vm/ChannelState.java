@@ -78,6 +78,19 @@ final class ChannelState {
         if (!prefs(context).edit().remove(CONFIG).commit()) throw new IllegalStateException("Could not clear channel state");
     }
 
+    /** Remove one identity, or all of them when bridge is null. */
+    static synchronized void forget(Context context, String bridge, String client) {
+        SharedPreferences.Editor transaction = prefs(context).edit();
+        if (bridge == null) {
+            transaction.clear();
+        } else {
+            transaction.remove(replayKey(bridge, client));
+            ChannelState state = load(context);
+            if (state != null && state.bridge.equals(bridge) && state.client.equals(client)) transaction.remove(CONFIG);
+        }
+        if (!transaction.commit()) throw new IllegalStateException("Could not clear channel state");
+    }
+
     static synchronized void setSeen(Context context, String storeId, long seq) {
         ChannelState state = load(context);
         if (state == null) return;
@@ -89,15 +102,26 @@ final class ChannelState {
         }
     }
 
-    interface Notify { boolean post(ChannelDoorbell bell); }
+    interface Notify { boolean post(ChannelDoorbell bell, ChannelReplay.Alert alert); }
 
     static synchronized void received(Context context, ChannelState subscription, ChannelDoorbell bell, Notify notify) {
         if (!subscription.sameAs(load(context))) return;
         SharedPreferences store = prefs(context);
         ChannelReplay replay = subscription.replay(store);
-        if (replay.shouldNotify(bell) && notify.post(bell)) replay.recordNotification(bell.seq);
-        // Synchronous disk write: a sticky restart must not ring the same doorbell again.
-        store.edit().putString(subscription.replayKey(), replay.serialize()).commit();
+        ChannelReplay.Alert alert = replay.alert(bell);
+        if (alert == ChannelReplay.Alert.NONE || !notify.post(bell, alert)) return;
+        replay.recordNotification(bell, alert);
+        String key = subscription.replayKey();
+        String data = replay.serialize();
+        if (!store.edit().putString(key, data).commit()) {
+            // commit() updates the in-process preferences even on disk failure.
+            // Retry asynchronously; never overwrite a newer sync or a profile deletion.
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> retryReplay(store, key, data), 1000);
+        }
+    }
+
+    private static synchronized void retryReplay(SharedPreferences store, String key, String data) {
+        if (data.equals(store.getString(key, null))) store.edit().putString(key, data).apply();
     }
 
     boolean sameAs(ChannelState other) {
@@ -105,7 +129,8 @@ final class ChannelState {
                 && keyHex.equals(other.keyHex) && relays.equals(other.relays);
     }
 
-    private String replayKey() { return "replay:" + bridge + ":" + client; }
+    private String replayKey() { return replayKey(bridge, client); }
+    private static String replayKey(String bridge, String client) { return "replay:" + bridge + ":" + client; }
     private ChannelReplay replay(SharedPreferences store) {
         return ChannelReplay.restore(store.getString(replayKey(), null));
     }

@@ -49,9 +49,15 @@ public class ChannelPlugin extends Plugin {
             long seq = seen == null ? 0 : sequence(seen);
             if (seen != null && !validSeen(storeId, seq)) throw new IllegalArgumentException();
             Context context = getContext();
+            if (!ChannelService.canNotify(context)) {
+                call.reject("Channel notifications are blocked");
+                return;
+            }
             ChannelState.save(context, state, storeId, seq);
-            ChannelService.scheduleCheck(context);
-            ChannelService.requestStart(context);
+            if (!ChannelService.requestStart(context)) {
+                call.reject("Android did not allow the channel service to start");
+                return;
+            }
             call.resolve();
         } catch (JSONException | IllegalArgumentException | IllegalStateException e) {
             call.reject("Could not configure channel notifications");
@@ -65,6 +71,18 @@ public class ChannelPlugin extends Plugin {
             } finally {
                 ChannelService.stop(getContext());
             }
+            call.resolve();
+        } catch (IllegalStateException e) {
+            call.reject("Could not clear channel notifications");
+        }
+    }
+
+    /** Forget one identity's notification state, or everything when no identity is given. */
+    @PluginMethod public void forget(PluginCall call) {
+        Context context = getContext();
+        try {
+            ChannelState.forget(context, call.getString("bridgePubkey"), call.getString("clientPubkey"));
+            if (ChannelState.load(context) == null) ChannelService.stop(context);
             call.resolve();
         } catch (IllegalStateException e) {
             call.reject("Could not clear channel notifications");
@@ -98,7 +116,7 @@ public class ChannelPlugin extends Plugin {
     @PluginMethod public void status(PluginCall call) {
         Context context = getContext();
         PowerManager manager = context.getSystemService(PowerManager.class);
-        JSObject result = new JSObject().put("running", ChannelService.isRunning())
+        JSObject result = new JSObject().put("notificationsAllowed", ChannelService.canNotify(context))
                 .put("unrestricted", manager != null && manager.isIgnoringBatteryOptimizations(context.getPackageName()));
         ChannelState state = ChannelState.load(context);
         if (state != null) result.put("bridgePubkey", state.bridge).put("clientPubkey", state.client);
@@ -140,7 +158,7 @@ public class ChannelPlugin extends Plugin {
     }
 
     private File attachment(String path) throws IOException {
-        if (path == null || !path.matches("channel/[0-9a-f]{64}-[0-9]{1,9}/[A-Za-z0-9._ -]{1,126}")) throw new IllegalArgumentException();
+        if (path == null || !path.matches("channel/[0-9a-f]{64}-[0-9a-f]{64}/[0-9a-f]{64}-[0-9]{1,9}/[A-Za-z0-9._ -]{1,126}")) throw new IllegalArgumentException();
         File cache = getContext().getCacheDir();
         File root = new File(cache, "channel").getCanonicalFile();
         File file = new File(cache, path).getCanonicalFile();

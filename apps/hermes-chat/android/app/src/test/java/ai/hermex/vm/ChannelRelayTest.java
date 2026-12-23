@@ -6,6 +6,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import okhttp3.OkHttpClient;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
@@ -21,7 +22,6 @@ public class ChannelRelayTest {
         String bridge = frames.getString("bridgePubkey");
         String client = frames.getString("clientPubkey");
         byte[] key = Nip44Test.hex(frames.getString("key"));
-        long now = frames.getLong("now");
         BlockingQueue<String> requests = new LinkedBlockingQueue<>();
         BlockingQueue<ChannelDoorbell> bells = new LinkedBlockingQueue<>();
         ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
@@ -32,7 +32,7 @@ public class ChannelRelayTest {
             relay.start();
             ChannelRelay connection = new ChannelRelay(http, relay.url("/").toString(), ChannelDoorbell.request(bridge, client),
                     executor, () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime()), text -> {
-                        ChannelDoorbell bell = ChannelDoorbell.parse(text, bridge, client, key, now);
+                        ChannelDoorbell bell = ChannelDoorbell.parse(text, bridge, client, key);
                         if (bell != null) bells.add(bell);
                     });
             try {
@@ -46,6 +46,46 @@ public class ChannelRelayTest {
                 assertNotNull(missed);
                 assertEquals(8, missed.seq);
                 assertEquals(2, relay.getRequestCount());
+            } finally {
+                executor.submit(connection::close).get(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            executor.shutdownNow();
+            http.dispatcher().executorService().shutdownNow();
+            http.connectionPool().evictAll();
+        }
+    }
+
+    @Test public void reopensQuietSocketAndCompletesOnlyAfterStoredEventIsHandled() throws Exception {
+        BlockingQueue<WebSocket> sockets = new LinkedBlockingQueue<>();
+        BlockingQueue<String> handled = new LinkedBlockingQueue<>();
+        AtomicLong now = new AtomicLong();
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
+        OkHttpClient http = new OkHttpClient();
+        try (MockWebServer relay = new MockWebServer()) {
+            WebSocketListener subscribed = new WebSocketListener() {
+                @Override public void onMessage(WebSocket socket, String text) { sockets.add(socket); }
+            };
+            relay.enqueue(new MockResponse().withWebSocketUpgrade(subscribed));
+            relay.enqueue(new MockResponse().withWebSocketUpgrade(subscribed));
+            relay.start();
+            ChannelRelay connection = new ChannelRelay(http, relay.url("/").toString(), "REQ", executor, now::get, handled::add);
+            Runnable completed = () -> handled.add("completed");
+            try {
+                executor.execute(connection::check);
+                assertNotNull(sockets.poll(5, TimeUnit.SECONDS));
+                now.set(60_000);
+                assertFalse(executor.submit(() -> connection.check(completed)).get(5, TimeUnit.SECONDS));
+                now.set(15 * 60_000);
+                assertTrue(executor.submit(() -> connection.check(completed)).get(5, TimeUnit.SECONDS));
+                WebSocket reopened = sockets.poll(5, TimeUnit.SECONDS);
+                assertNotNull(reopened);
+                assertNull(handled.poll(200, TimeUnit.MILLISECONDS));
+                reopened.send("[\"EVENT\"]");
+                reopened.send("[\"EOSE\",\"hermex-channel\"]");
+                assertEquals("[\"EVENT\"]", handled.poll(5, TimeUnit.SECONDS));
+                assertEquals("[\"EOSE\",\"hermex-channel\"]", handled.poll(5, TimeUnit.SECONDS));
+                assertEquals("completed", handled.poll(5, TimeUnit.SECONDS));
             } finally {
                 executor.submit(connection::close).get(5, TimeUnit.SECONDS);
             }
