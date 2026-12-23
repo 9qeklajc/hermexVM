@@ -889,3 +889,75 @@ describe("HermesChatClient file upload resilience", () => {
     ).toHaveLength(2);
   });
 });
+
+describe("HermesChatClient explicit close", () => {
+  it("rejects in-flight and future channel calls without reconnecting", async () => {
+    vi.useFakeTimers();
+    try {
+      const { callTool, calls } = deferredToolCalls();
+      const client = clientWithFakeCallTool(callTool);
+      Object.assign((client as unknown as { mcpClient: object }).mcpClient, {
+        close: async () => calls[0]?.reject(new Error("Connection closed")),
+      });
+      const reconnect = vi
+        .spyOn(
+          client as unknown as { reconnectTransport: () => Promise<void> },
+          "reconnectTransport",
+        )
+        .mockResolvedValue();
+      const pending = client.syncChannel(0);
+      const outcome = Promise.allSettled([pending]);
+      await client.close();
+      callTool.mockRejectedValue(new Error("Not connected"));
+      const later = Promise.allSettled([
+        client.syncChannel(0),
+        client.sendChannelMessage({ id: "test", text: "x" }),
+        client.readChannelFile({
+          messageId: "test",
+          index: 0,
+          offsetBytes: 0,
+          lengthBytes: 1,
+        }),
+      ]);
+      await vi.advanceTimersByTimeAsync(31_000);
+      for (const result of [...(await outcome), ...(await later)]) {
+        expect(result).toMatchObject({
+          status: "rejected",
+          reason: { message: "Hermes client is closed" },
+        });
+      }
+      expect(reconnect).not.toHaveBeenCalled();
+      expect(callTool).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not leave a connection behind when closed during a reconnect", async () => {
+    const client = clientWithFakeCallTool(
+      vi.fn(async () => {
+        throw new Error("Not connected");
+      }),
+    );
+    let previousClosed!: () => void;
+    const internals = client as unknown as {
+      mcpClient: { close: () => Promise<void> };
+      createConnection: () => unknown;
+    };
+    internals.mcpClient.close = vi
+      .fn(async () => {})
+      .mockImplementationOnce(
+        () => new Promise<void>((resolve) => (previousClosed = resolve)),
+      );
+    const createConnection = vi.spyOn(internals, "createConnection");
+    const outcome = Promise.allSettled([client.syncChannel(0)]);
+    await vi.waitFor(() => expect(previousClosed).toBeDefined());
+    await client.close();
+    previousClosed();
+    expect(await outcome).toMatchObject([
+      { status: "rejected", reason: { message: "Hermes client is closed" } },
+    ]);
+    expect(createConnection).not.toHaveBeenCalled();
+    await expect(client.connect()).rejects.toThrow("Hermes client is closed");
+  });
+});
