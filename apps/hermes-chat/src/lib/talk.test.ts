@@ -85,7 +85,7 @@ describe("Talk ownership", () => {
       }
       const count = f.io.send.mock.calls.length;
       f.s.stop();
-      expect(f.io.record.mock.calls[0][0].aborted).toBe(true);
+      expect(f.io.record.mock.calls[0]?.[0].aborted).toBe(true);
       f.clip.resolve("late");
       f.text.resolve("late");
       f.answer.resolve("late");
