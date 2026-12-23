@@ -3,7 +3,8 @@ import type {
   HermesChannelMessage,
 } from "@contexcgi/protocol";
 import type { ChannelReply } from "./channel";
-import { contextCommand } from "./context-care";
+import { parseReplyMessage } from "./chat";
+import { COMMAND_LABELS, contextCommand } from "./context-care";
 
 /** A `/model` command, the only way to switch the gateway's conversation. */
 export type ModelSwitch = {
@@ -62,6 +63,28 @@ export function modelLabel(model: string): string {
 
 export const providerLabel = (slug: string) => slug.replace(/^custom:/, "");
 
+/** What copying or quoting a message takes: its text as the channel shows it. */
+export function readableText({
+  from,
+  text,
+  files,
+}: Pick<HermesChannelMessage, "from" | "text"> & {
+  /** Names, or how many when only that is known. */
+  files: string[] | number;
+}): string {
+  const target = from === "client" ? parseModelCommand(text) : undefined;
+  if (target)
+    return `Switch to ${modelLabel(target.model)} (${providerLabel(target.provider)}${
+      target.global ? ", also for new conversations" : ""
+    })`;
+  const care = from === "client" ? contextCommand(text) : undefined;
+  if (care) return COMMAND_LABELS[care];
+  if (text.trim()) return text;
+  return typeof files === "number"
+    ? `${files} attachment${files === 1 ? "" : "s"}`
+    : files.join("\n");
+}
+
 /** A message as one line of plain text for the channel list. */
 export function messagePreview({
   from,
@@ -70,13 +93,12 @@ export function messagePreview({
 }: HermesChannelMessage): string {
   const target = from === "client" ? parseModelCommand(text) : undefined;
   const care = from === "client" ? contextCommand(text) : undefined;
+  const reply = from === "client" ? parseReplyMessage(text) : null;
   const line = target
     ? `Switch to ${modelLabel(target.model)}`
     : care
-      ? care === "tidy"
-        ? "Tidy up"
-        : "Start fresh"
-      : text
+      ? COMMAND_LABELS[care]
+      : (reply?.message ?? text)
           .slice(0, 400)
           .replace(/```\w*|[*`]+/g, "")
           .replace(/(^|\s)[#>|]+(?=\s)/g, " ")

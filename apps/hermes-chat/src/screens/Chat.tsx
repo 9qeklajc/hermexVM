@@ -6,8 +6,6 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type MouseEvent as ReactMouseEvent,
-  type PointerEvent as ReactPointerEvent,
 } from "react";
 import type {
   HermesChatHistoryResult,
@@ -39,6 +37,7 @@ import {
   type QueuedPrompt,
   type ReplyTarget,
 } from "../lib/chat";
+import { copyText } from "../lib/clipboard";
 import { appendTranscript } from "../lib/voice";
 import {
   activityKey,
@@ -65,10 +64,17 @@ import { VoiceRecorder } from "../components/VoiceRecorder";
 import { FileUploader } from "../components/FileUploader";
 import { AttachmentChips } from "../components/AttachmentChips";
 import {
+  ReplyPreview,
+  SendIcon,
+  SentReply,
+  useAutoGrow,
+  useVisualViewportTop,
+} from "../components/ComposerParts";
+import { MessageActions, useMessagePress } from "../components/MessageActions";
+import {
   HandoffComposer,
   type HandoffSeed,
 } from "../components/HandoffComposer";
-import { bindVisualViewportTop } from "../visual-viewport";
 import { fetchAuthoritativeHistory, queryKeys } from "../lib/query";
 import {
   beginAuthoritativeHistory,
@@ -286,7 +292,8 @@ export function ChatScreen({
   // only composed at send time so the draft stays clean for a message.
   const [attachments, setAttachments] = useState<FileTransferDescriptor[]>([]);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const [visualViewportTop, setVisualViewportTop] = useState(0);
+  useAutoGrow(composerRef, input);
+  const visualViewportTop = useVisualViewportTop();
   const historyMessagesRef = useRef<HermesChatMessage[]>([]);
   const historyKeyRef = useRef<string | null>(null);
   const historyCursorRef = useRef<number | undefined>(undefined);
@@ -378,32 +385,6 @@ export function ChatScreen({
     },
     [activeBridgeId, agentId, canMutate, client, isClientCurrent, queryClient],
   );
-
-  // Android WebView may pan its visual viewport to keep the focused composer
-  // above the IME. In that state a CSS-fixed header at layout-viewport top:0
-  // is still above the visible screen. Track both viewport scroll and resize
-  // so the model/project controls follow the actually visible top edge.
-  useEffect(() => {
-    const viewport = window.visualViewport;
-    if (!viewport) return;
-    return bindVisualViewportTop(viewport, setVisualViewportTop);
-  }, []);
-
-  // A controlled textarea does not grow with its content on its own. Resize
-  // after each draft update, capped by the CSS four-row max-height; beyond
-  // that cap the textarea scrolls internally.
-  useLayoutEffect(() => {
-    const textarea = composerRef.current;
-    if (!textarea) return;
-    textarea.style.height = "auto";
-    const maxHeight = Number.parseFloat(getComputedStyle(textarea).maxHeight);
-    const nextHeight = Number.isFinite(maxHeight)
-      ? Math.min(textarea.scrollHeight, maxHeight)
-      : textarea.scrollHeight;
-    textarea.style.height = `${nextHeight}px`;
-    textarea.style.overflowY =
-      textarea.scrollHeight > nextHeight ? "auto" : "hidden";
-  }, [input]);
 
   // Re-attach to a turn that is running RIGHT NOW: stream its remaining
   // frames into the same reducer the sender uses. Turn state stays live even
@@ -1553,20 +1534,10 @@ export function ChatScreen({
         </>
       )}
       {replyTarget ? (
-        <div className="reply-preview">
-          <div className="reply-preview__body">
-            <strong>Reply to {replyTarget.author}</strong>
-            <span>{replyTarget.text}</span>
-          </div>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Cancel reply"
-            onClick={() => setReplyTarget(null)}
-          >
-            ×
-          </button>
-        </div>
+        <ReplyPreview
+          target={replyTarget}
+          onCancel={() => setReplyTarget(null)}
+        />
       ) : null}
       <AttachmentChips files={attachments} onRemove={removeAttachment} />
       {sendQueue.length ? (
@@ -1631,37 +1602,24 @@ export function ChatScreen({
             disabled={!input.trim() && attachments.length === 0}
             aria-label={running ? "Queue message" : "Send"}
           >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M3.4 20.4 22 12 3.4 3.6 3.4 10l13 2-13 2z" />
-            </svg>
+            <SendIcon />
           </button>
         )}
       </div>
       {canMutate && selectedMessage ? (
-        <div
-          className="modal-backdrop"
-          onClick={() => setSelectedMessage(null)}
-        >
-          <div
-            className="message-actions"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Message actions"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <button type="button" onClick={replyToSelected}>
-              Reply
+        <MessageActions onClose={() => setSelectedMessage(null)}>
+          <button type="button" onClick={replyToSelected}>
+            Reply
+          </button>
+          {chatIdRef.current ? (
+            <button type="button" onClick={handoffSelected}>
+              Send to…
             </button>
-            {chatIdRef.current ? (
-              <button type="button" onClick={handoffSelected}>
-                Send to…
-              </button>
-            ) : null}
-            <button type="button" onClick={() => void copySelected()}>
-              Copy
-            </button>
-          </div>
-        </div>
+          ) : null}
+          <button type="button" onClick={() => void copySelected()}>
+            Copy
+          </button>
+        </MessageActions>
       ) : null}
       {canMutate && handoffSeed && chatIdRef.current ? (
         <HandoffComposer
@@ -1735,30 +1693,15 @@ function ChatRow({
   const selectable =
     !readOnly &&
     (item.kind === "user" || (item.kind === "assistant" && !item.streaming));
-  const pressHandlers = useLongPress(() => {
-    if (item.kind === "user" || item.kind === "assistant") {
-      onSelectMessage?.(item);
-    }
-  }, selectable);
-  const excerpt =
-    item.kind === "user" || item.kind === "assistant"
-      ? item.text.replace(/\s+/g, " ").trim().slice(0, 80)
-      : "";
-  const selectableProps = selectable
-    ? {
-        role: "button" as const,
-        tabIndex: 0,
-        "aria-label": `${
-          item.kind === "user" ? "You" : "Assistant"
-        }: ${excerpt}. Open message actions`,
-        onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
-          if (event.key !== "Enter" && event.key !== " ") return;
-          event.preventDefault();
-          if (item.kind === "user" || item.kind === "assistant")
-            onSelectMessage?.(item);
-        },
-      }
-    : {};
+  const pressProps = useMessagePress({
+    author: item.kind === "user" ? "You" : "Assistant",
+    text: item.kind === "user" || item.kind === "assistant" ? item.text : "",
+    enabled: selectable,
+    onOpen: () => {
+      if (item.kind === "user" || item.kind === "assistant")
+        onSelectMessage?.(item);
+    },
+  });
 
   switch (item.kind) {
     case "user": {
@@ -1766,15 +1709,11 @@ function ChatRow({
       return (
         <div
           className={`bubble-row user${readOnly ? "" : " message-pressable"}`}
-          {...pressHandlers}
-          {...selectableProps}
+          {...pressProps}
         >
           <div className="bubble user">
             {reply ? (
-              <div className="sent-reply">
-                <strong>{reply.author}</strong>
-                <span>{reply.quote}</span>
-              </div>
+              <SentReply author={reply.author} quote={reply.quote} />
             ) : null}
             <span className="bubble-copy">{reply?.message ?? item.text}</span>
             {!readOnly ? (
@@ -1792,8 +1731,7 @@ function ChatRow({
       return (
         <div
           className={`bubble-row assistant${readOnly ? "" : " message-pressable"}`}
-          {...pressHandlers}
-          {...selectableProps}
+          {...pressProps}
         >
           <div
             className={`bubble assistant${item.streaming ? " streaming" : ""}${item.failed ? " failed" : ""}`}
@@ -1943,82 +1881,6 @@ function ThinkingBlock({
       {expanded ? <div className="think-body">{text}</div> : null}
     </div>
   );
-}
-
-function useLongPress(action: () => void, enabled: boolean) {
-  const actionRef = useRef(action);
-  actionRef.current = action;
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const startRef = useRef<{ x: number; y: number } | null>(null);
-  const triggeredAtRef = useRef(0);
-
-  const cancel = useCallback(() => {
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = null;
-    startRef.current = null;
-  }, []);
-
-  useEffect(() => cancel, [cancel]);
-
-  const trigger = () => {
-    const now = Date.now();
-    if (now - triggeredAtRef.current < 700) return;
-    triggeredAtRef.current = now;
-    actionRef.current();
-  };
-
-  const begin = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!enabled || (event.pointerType === "mouse" && event.button !== 0))
-      return;
-    cancel();
-    startRef.current = { x: event.clientX, y: event.clientY };
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      navigator.vibrate?.(20);
-      trigger();
-    }, 550);
-  };
-
-  const move = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const start = startRef.current;
-    if (
-      start &&
-      Math.hypot(event.clientX - start.x, event.clientY - start.y) > 10
-    ) {
-      cancel();
-    }
-  };
-
-  const context = (event: ReactMouseEvent<HTMLDivElement>) => {
-    if (!enabled) return;
-    event.preventDefault();
-    cancel();
-    trigger();
-  };
-
-  return {
-    onPointerDown: begin,
-    onPointerMove: move,
-    onPointerUp: cancel,
-    onPointerCancel: cancel,
-    onPointerLeave: cancel,
-    onContextMenu: context,
-  };
-}
-
-async function copyText(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  const fallback = document.createElement("textarea");
-  fallback.value = text;
-  fallback.style.position = "fixed";
-  fallback.style.opacity = "0";
-  document.body.appendChild(fallback);
-  fallback.select();
-  document.execCommand("copy");
-  fallback.remove();
 }
 
 function ToolCard({ item }: { item: ChatItem & { kind: "tool" } }) {

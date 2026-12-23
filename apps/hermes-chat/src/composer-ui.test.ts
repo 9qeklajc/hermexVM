@@ -5,6 +5,10 @@ const chatSource = readFileSync(
   new URL("./screens/Chat.tsx", import.meta.url),
   "utf8",
 );
+const composerPartsSource = readFileSync(
+  new URL("./components/ComposerParts.tsx", import.meta.url),
+  "utf8",
+);
 const fileUploaderSource = readFileSync(
   new URL("./components/FileUploader.tsx", import.meta.url),
   "utf8",
@@ -23,8 +27,9 @@ describe("chat composer interaction contract", () => {
   });
 
   it("grows the draft field but caps it at four text rows", () => {
-    expect(chatSource).toContain("useLayoutEffect(() =>");
-    expect(chatSource).toContain("textarea.scrollHeight");
+    expect(chatSource).toContain("useAutoGrow(composerRef, input)");
+    expect(composerPartsSource).toContain("useLayoutEffect(() =>");
+    expect(composerPartsSource).toContain("textarea.scrollHeight");
     expect(styles).toContain("--composer-line-height: 20px");
     expect(styles).toContain("Four 20px text rows plus 21px vertical padding");
     expect(styles).toContain("max-height: 101px");

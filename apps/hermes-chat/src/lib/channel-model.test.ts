@@ -7,6 +7,7 @@ import {
   modelCommand,
   modelLabel,
   parseModelCommand,
+  readableText,
   recentSwitches,
 } from "./channel-model";
 
@@ -163,6 +164,28 @@ it("previews a message as one line of plain text", () => {
       text: "/model claude-opus-5-6 --provider p --session",
     }),
   ).toBe("You: Switch to Claude Opus 5.6");
+  expect(
+    preview({ from: "client", text: "Replying to Agent:\n> long\n\nyes" }),
+  ).toBe("You: yes");
+  expect(preview({ from: "client", text: "/compress here 3" })).toBe(
+    "You: Tidy up",
+  );
   const file = { name: "a.pdf", mimeType: "", sizeBytes: 1, sha256: "" };
   expect(preview({ files: [file] })).toBe("a.pdf");
+});
+
+it("copies and quotes a message the way it is shown", () => {
+  const sent = (text: string, files: string[] | number = []) =>
+    readableText({ from: "client", text, files });
+  expect(sent("**as** typed", ["a.pdf"])).toBe("**as** typed");
+  expect(sent(opus)).toBe("Switch to Claude Opus 5.6 (claude-bridge)");
+  expect(sent("/model glm-5 --provider z --global")).toBe(
+    "Switch to GLM 5 (z, also for new conversations)",
+  );
+  expect(sent("/compress here 3")).toBe("Tidy up");
+  expect(sent("/new")).toBe("Start fresh");
+  expect(readableText({ from: "agent", text: opus, files: [] })).toBe(opus);
+  expect(sent("", ["a.pdf", "b.png"])).toBe("a.pdf\nb.png");
+  expect(sent("", 1)).toBe("1 attachment");
+  expect(sent("", 2)).toBe("2 attachments");
 });

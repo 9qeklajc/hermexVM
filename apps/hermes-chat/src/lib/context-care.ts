@@ -10,6 +10,9 @@ import type { ChannelReply } from "./channel";
 export const TIDY_COMMAND = `/compress here ${HERMES_COMPRESS_KEEP}`;
 export const FRESH_COMMAND = "/new";
 
+/** How the app names them in place of the raw command. */
+export const COMMAND_LABELS = { tidy: "Tidy up", fresh: "Start fresh" };
+
 /**
  * Hermes prepares a compression from 12 % below its threshold on
  * (PREPARE_BAND_RATIO), so from there tidying up is about to happen anyway.

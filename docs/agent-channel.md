@@ -147,6 +147,13 @@ instead: `hermes.chat.context` and `hermes.chat.compress`. They add an estimate 
 what takes up the space, and Hermes' own rough figure (`estimated`) until the next
 answer. Starting fresh opens a new conversation there; the old one stays as it is.
 
+## Voice and replies
+
+Neither needs anything from the protocol. A voice message is transcribed by the
+bridge and its text is added to the draft of the channel it was recorded in. A
+reply carries its quote as plain text, exactly as in the agent chat:
+`Replying to <author>:`, the quoted lines behind `> `, an empty line, the answer.
+
 ## Doorbell
 
 When agent messages arrive, the bridge publishes one event per channel, for its
