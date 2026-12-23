@@ -633,6 +633,23 @@ body {
   overflow-wrap: anywhere;
 }
 
+.approval-card .button,
+.clarify-card .button,
+.clarify-input {
+  min-height: 44px;
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.approval-card .button.secondary,
+.clarify-card .button.secondary {
+  border: 1px solid color-mix(in srgb, var(--muted-foreground) 45%, transparent);
+}
+
+.approval-card .button.danger {
+  color: color-mix(in srgb, var(--red) 65%, white);
+}
+
 /* A lasting rule stands apart from the answers for this one request. */
 .approval-always {
   display: flex;
@@ -644,7 +661,7 @@ body {
   color: var(--muted-foreground);
 }
 
-.approval-always > .button {
+.approval-always > .button.secondary {
   flex: none;
   border: 1px dashed var(--gold);
   background: transparent;

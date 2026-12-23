@@ -470,6 +470,53 @@ async function main(): Promise<void> {
     console.log(
       "✓ second channel created, used from both sides, rung, archived and restored by a late answer",
     );
+
+    // An approval as a card: opened by the CLI, answered by the app, passed on by id.
+    const pipe = async (args: string[], input: object) => {
+      const child = run(hermex, args, { env, timeout: 15_000 });
+      child.child.stdin?.end(JSON.stringify(input));
+      return JSON.parse((await child).stdout) as Record<string, unknown>;
+    };
+    for (const id of ["ask-1", "ask-2"])
+      await pipe(["request", "open", "--id", `card-${id}`], {
+        text: `Run ${id}? Reply /approve or /deny`,
+        request: {
+          ...{ id, owner: "smoke", kind: "approval", body: `rm ${id}` },
+          choices: ["once", "deny"].map((id) => ({ id, label: id })),
+          timeoutMs: 60_000,
+        },
+      });
+    const asked = await client.syncChannel(0, 0, 1, 0);
+    assert.deepEqual(
+      asked.requests?.map(({ id, state }) => [id, state]),
+      [
+        ["ask-1", "open"],
+        ["ask-2", "open"],
+      ],
+    );
+    assert.equal((await client.syncChannel(0, 0, 1)).requests, undefined);
+    const tapped = { id: "ask-2", choices: ["once"] };
+    assert((await client.answerChannelRequest(tapped)).accepted);
+    assert(!(await client.answerChannelRequest(tapped)).accepted);
+    await stop(listener, "SIGTERM");
+    listener = start(hermex, ["listen", "--requests", "smoke"], env);
+    const answered = await until(
+      "tap seen by hermex listen",
+      () => listener?.stdout().split("\n")[0] || undefined,
+    );
+    assert.deepEqual(JSON.parse(answered), {
+      choices: ["once"],
+      request: "ask-2",
+    });
+    await pipe(["request", "settle"], {
+      ...{ id: "ask-2", state: "answered", answer: { choices: ["once"] } },
+    });
+    const outcome = await client.syncChannel(0, 0, 1, asked.requestsSeq);
+    assert.deepEqual(
+      outcome.requests?.map(({ id, state }) => [id, state]),
+      [["ask-2", "answered"]],
+    );
+    console.log("✓ one of two open approvals answered by its id, once");
     console.log("SMOKE CHANNEL OK");
   } catch (error) {
     if (bridge)

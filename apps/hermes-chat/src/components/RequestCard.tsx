@@ -38,7 +38,7 @@ const EN = {
   left: (time: string) => `${time} left to answer`,
   until: (time: string) => `Open until ${time}`,
   placeholder: "Type your answer…",
-  other: "Or type another answer…",
+  other: "Another answer…",
   send: "Send",
 };
 const DE: typeof EN = {
@@ -73,7 +73,7 @@ const DE: typeof EN = {
   left: (time) => `Noch ${time} zum Antworten`,
   until: (time) => `Offen bis ${time}`,
   placeholder: "Antwort eingeben…",
-  other: "Oder andere Antwort eingeben…",
+  other: "Andere Antwort…",
   send: "Senden",
 };
 const words = () => (/^de\b/i.test(navigator.language) ? DE : EN);
@@ -271,13 +271,13 @@ export function ClarifyCard({
 
 /** Render again every second while the time to answer runs. */
 function useNow(running: boolean): number {
-  const [now, setNow] = useState(Date.now);
+  const [, tick] = useState(0);
   useEffect(() => {
     if (!running) return;
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    const timer = setInterval(() => tick((count) => count + 1), 1_000);
     return () => clearInterval(timer);
   }, [running]);
-  return Math.max(now, running ? 0 : Date.now());
+  return Date.now();
 }
 
 function timeHint(expiresAt: number | undefined, now: number) {

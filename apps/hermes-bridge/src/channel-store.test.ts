@@ -262,6 +262,7 @@ describe("hermex CLI", () => {
       storeId: store.storeId,
       latestSeq: 0,
       clients: [],
+      requests: true,
     });
     await store.send({ id: "old", from: "client", text: "old" });
     const stdin = runCli("send", "-", "--from", "tester", "--id", "stdin");
@@ -324,6 +325,7 @@ describe("hermex CLI", () => {
       storeId: store.storeId,
       latestSeq: 4,
       clients: [{ pubkey: "phone", syncedSeq: 3, rungSeq: 4 }],
+      requests: true,
     });
   }, 15_000);
 

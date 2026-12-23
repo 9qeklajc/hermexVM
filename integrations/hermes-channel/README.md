@@ -22,6 +22,10 @@ The channel id is the Hermes chat id. So every channel is a conversation of its 
 
 The main agent is the orchestrator in all of them. The platform hint tells it when to answer itself, when to hire helpers and when to create a channel. Hermes does the rest: a `delegate_task` result re-enters the session that started it, and a kanban task reports to the chat that created it. Helpers cannot send messages themselves; the main agent reports for them.
 
+## Approvals and questions
+
+Approvals, slash-command confirmations and questions go out as cards (see "Requests" in `docs/agent-channel.md`). An answer is passed to Hermes' own resolver by the id of the request, after the same user check as a typed `/approve`. The plugin follows Hermes every half second, so a card also closes after a typed answer, a timeout, `/stop` or `/new`. It falls back to Hermes' text if the CLI does not report `requests` in `hermex status`, if Hermes cannot resolve an approval by id, or if the command is over 32,000 characters, because a card must show all of it.
+
 ## Inbound delivery
 
 The first run starts at the end of the channel store. Later runs resume from an atomic cursor at `<Hermes home>/plugin-data/hermes-channel/cursor.json`; if the store is recreated, the new store is read from the beginning. The listener needs a `hermex` CLI that supports `listen --store`. Oversized records and events that fail dispatch three times are logged and skipped.

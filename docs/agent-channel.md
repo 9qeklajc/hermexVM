@@ -26,11 +26,13 @@ The store is the source of truth. The live event and the doorbell only say
 ```bash
 hermex send "Build finished" --file app.apk --file demo.mp4 [--channel ID] [--from builder] [--id KEY]
 echo "long text" | hermex send -          # text from stdin
-hermex listen [--after SEQ] [--store ID]  # JSON line per message from the phone
+hermex listen [--after SEQ] [--store ID] [--requests OWNER]  # JSON line per message from the phone
 hermex status                             # JSON store and per-phone cursors
 hermex channel create "Home office" --purpose "Plan and buy the furniture." [--id home-office]
 hermex channel list                       # JSON line per channel, archived ones included
 hermex channel archive home-office
+hermex request open --id KEY [--channel ID] [--from NAME] < request.json   # see Requests
+hermex request settle < outcome.json
 ```
 
 `channel create` prints the channel as JSON. The default id is made from the
@@ -53,7 +55,7 @@ With `--store`, `listen` exits 1 before printing any message if the store it
 opened has another `storeId`. Pass the id your cursor came from, so that a cursor
 is never applied to a recreated store.
 `status` prints one JSON object with `storeId`, `latestSeq` (0 when empty),
-and `clients`, an array of `{pubkey,syncedSeq,rungSeq}`. It also works while
+`clients`, an array of `{pubkey,syncedSeq,rungSeq}`, and `requests: true`. It also works while
 the bridge is down, creating the store if necessary.
 Failures print one line to stderr and exit 1; usage errors exit 2.
 
@@ -78,12 +80,13 @@ to 128 characters, `--from` to 64, file names to 255 bytes and text to 256 KiB.
 
 ## Tools
 
-| Tool                  | Purpose                                           |
-| --------------------- | ------------------------------------------------- |
-| `hermes.channel.sync` | Messages with `seq > after`; registers the client |
-| `hermes.channel.send` | Store a message from the app, idempotent by `id`  |
-| `hermes.channel.file` | One range (at most 36 KiB) of one attachment      |
-| `hermes.channel.save` | Create, change, archive or restore a channel      |
+| Tool                    | Purpose                                           |
+| ----------------------- | ------------------------------------------------- |
+| `hermes.channel.sync`   | Messages with `seq > after`; registers the client |
+| `hermes.channel.send`   | Store a message from the app, idempotent by `id`  |
+| `hermes.channel.file`   | One range (at most 36 KiB) of one attachment      |
+| `hermes.channel.save`   | Create, change, archive or restore a channel      |
+| `hermes.channel.answer` | Answer one open request by its id                 |
 
 Every message has a `channel`. Sync also returns the channels changed after
 `channelsAfter` with their own cursor `channelsSeq`, and the app syncs until
@@ -96,6 +99,40 @@ transport limits. If `storeId` changes, the app starts again from 0.
 File reads echo `offsetBytes` and report the total attachment `sizeBytes`;
 advance by the decoded length of `contentBase64`. Lengths over 36 KiB are
 clamped. A read at the end returns an empty slice; an offset past it is an error.
+
+## Requests
+
+When Hermes waits for an approval, a confirmation or the answer to a question, the
+plugin sends a message and, in the same transaction, a _request_: kind, the whole
+command or question, the choices Hermes offers, and the time limit. The app shows a
+card instead of the message. The message text is what Hermes writes without cards,
+so an older app shows that and `/approve` works as before.
+
+A request has its own id, which is never used again, and one of these states:
+`open`, `answering` (the bridge has an answer, the gateway has not confirmed it),
+`answered`, `expired` or `closed` (withdrawn, e.g. by `/stop` or a restart).
+
+`hermes.channel.answer` takes that id and the chosen `choices`, or `text` for a
+question. The bridge accepts only the first answer, only while the request is open
+and within its time, and only a choice it offers. `hermex listen --requests OWNER`
+then prints `{"request",…}` for the process that asked, which gives the answer to
+Hermes' own resolver **by id** and reports the outcome with `request settle`. So a
+late, repeated or second tap changes nothing, and never reaches another request.
+The app sends a tap at once or not at all; it is not in the outbox. An
+older Hermes that cannot resolve approvals by id gets no card, only the text.
+
+Hermes keeps waiting requests in memory. `OWNER` is therefore new for every
+gateway start, and `listen` first closes what other owners left open.
+
+A bare "yes", "ok", "ja", "no" or "nein" answers the only open approval or
+confirmation, never for longer than once. With several open requests, or if it was
+written before the request, nobody guesses: the app or the plugin asks for a tap.
+A spoken word carries the mark `🎙️` and never answers a request.
+
+Sync returns the requests changed after `requestsAfter` with their own cursor
+`requestsSeq`, and `now`, the bridge's clock. Without that argument it leaves all
+three out. Requests are in the additional table `channel_request`, which older
+versions ignore. A doorbell for a request does not contain the command or question.
 
 ## Model
 
@@ -166,7 +203,8 @@ middle of a turn or a request for approval. Talk therefore relies on `busy`: it
 sends only after a fresh sync that reports no running turn, because Hermes waits
 for approvals and choices only during one, and it reads the last message after the
 turn ended. A message that names `/approve`, `/deny`, `/always` or `/cancel`, or
-starts with `❓`, ends Talk until the user taps. The mark also keeps a spoken "yes"
+starts with `❓`, ends Talk until the user taps. Where the bridge reports requests,
+their state decides instead (`hasOpenRequest` in the app). The mark also keeps a spoken "yes"
 from matching the bare words Hermes accepts as approval. Without `busy` (before the
 first message, or with an older bridge) Talk is off.
 

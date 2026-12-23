@@ -1001,3 +1001,323 @@ def test_real_chat_context_and_compression(real_cli, providers, plugin_home):
         {"size": 200_000, "compressAt": 150_000},  # Hermes waits longer in windows below 512K.
         {},  # Not Hermes' 256K fallback, which is a guess.
     ]
+
+
+# --- Requests as cards. Hermes' own approval, confirmation and question code runs for real in the temporary home. ---
+
+SESSION = "agent:main:hermex:dm:phone"
+_STORE = """
+    const { ChannelStore } = await import(process.argv[1]);
+    const store = new ChannelStore(process.argv[2], "bridge");
+    const input = JSON.parse(process.argv[3]);
+    let result;
+    if (input.answer) result = await store.answerRequest(input.phone ?? "phone-key", input.answer);
+    else if (input.say) result = await store.send({ id: crypto.randomUUID(), from: "client", text: input.say });
+    else result = await store.sync("phone-key", 0, 50, 0, 0);
+    console.log(JSON.stringify(result));
+    await store.close();
+"""
+
+
+class Cards:
+    """The gateway's side of a request, and the bridge's side of its card."""
+
+    def __init__(self, hermex, root):
+        self.adapter, self.root, self.events, self.waits = hermex.adapter, root, [], []
+
+    async def __aenter__(self):
+        async def collect(event):
+            self.events.append(event.text)
+
+        self.adapter.handle_message = collect
+        assert await self.adapter.connect()
+        await eventually(lambda: self.adapter._request_support)
+        return self
+
+    async def __aexit__(self, *_):
+        from tools import approval, clarify_gateway, slash_confirm
+        approval.clear_session(SESSION)
+        clarify_gateway.clear_session(SESSION)
+        slash_confirm.clear(SESSION)
+        await asyncio.gather(*self.waits)
+        await self.adapter.disconnect()
+
+    async def bridge(self, **request):
+        return json.loads(await asyncio.to_thread(run_node, _STORE, self.root, json.dumps(request)))
+
+    async def cards(self):
+        return (await self.bridge()).get("requests", [])
+
+    async def card(self, body, *states):
+        deadline = time.monotonic() + 10
+        while True:
+            found = next((card for card in await self.cards() if card["body"] == body), None)
+            if found and (not states or found["state"] in states):
+                return found
+            assert time.monotonic() < deadline, f"No card {body!r} in {states}: {found}"
+            await asyncio.sleep(0.05)
+
+    async def tap(self, card, *choices, **answer):
+        return await self.bridge(answer={"id": card["id"], **({"choices": choices} if choices else answer)})
+
+    async def texts(self):
+        return [m["text"] for m in (await self.bridge())["messages"] if m["from"] == "agent"]
+
+    def approval(self, command, description="shell command via -c", **flags):
+        """Block a thread on Hermes' own approval queue, as a tool call does."""
+        from tools.approval_gateway_wait import _await_gateway_decision
+        loop = asyncio.get_running_loop()
+
+        def notify(data):
+            sent = asyncio.run_coroutine_threadsafe(self.adapter.send_exec_approval(
+                chat_id="phone", command=data["command"], session_key=SESSION, description=description,
+                request_id=data["request_id"], **flags), loop).result(10)
+            assert sent.success, sent.error
+
+        wait = asyncio.create_task(asyncio.to_thread(
+            _await_gateway_decision, SESSION, notify, {"command": command, "pattern_keys": [command]}))
+        self.waits.append(wait)
+        return wait
+
+    async def clarify(self, question, choices, multi=False, name="q1"):
+        from tools import clarify_gateway
+        clarify_gateway.register(name, SESSION, question, choices, multi)
+        wait = asyncio.create_task(asyncio.to_thread(clarify_gateway.wait_for_response, name, 30))
+        self.waits.append(wait)
+        assert (await self.adapter.send_clarify("phone", question, choices, name, SESSION)).success
+        return wait
+
+
+@pytest.fixture
+def cards(hermex, real_cli, tmp_path, monkeypatch):
+    if not json.loads(real_cli("status").stdout).get("requests"):
+        pytest.skip("Built hermex CLI has no requests")
+    monkeypatch.setattr("tools.approval_context._get_approval_timeout", lambda: 30)
+    hermex.cursor.unlink(missing_ok=True)
+    return Cards(hermex, tmp_path / "bridge")
+
+
+def test_two_approvals_are_answered_by_id_in_any_order_and_only_once(cards):
+    async def scenario():
+        async with cards:
+            command = "echo '**bold** <b>x</b>' && rm -rf /tmp/a"
+            first, second = cards.approval(command), cards.approval("rm -rf /tmp/b")
+            one, two = await cards.card(command, "open"), await cards.card("rm -rf /tmp/b", "open")
+            assert one["description"] == "shell command via -c"
+            assert [choice["id"] for choice in one["choices"]] == ["once", "session", "always", "deny"]
+            assert 0 < one["expiresAt"] - one["openedAt"] <= 30_000
+            # A bare word does not say which one it means.
+            for word in ("yes", "ja", "always"):
+                await cards.bridge(say=word)
+            await eventually(lambda: len(asyncio.all_tasks()) > 0)
+            while sum("tap" in text.lower() or "tippe" in text for text in await cards.texts()) < 3:
+                await asyncio.sleep(0.05)
+            assert not first.done() and not second.done() and cards.events == []
+
+            assert (await cards.tap(two, "once"))["accepted"]
+            assert (await asyncio.wait_for(second, 5))["choice"] == "once"
+            assert (await cards.card("rm -rf /tmp/b", "answered"))["answer"] == {"choices": ["once"]}
+            again = await cards.tap(two, "always")  # A second, contradicting tap.
+            assert not again["accepted"] and again["request"]["answer"] == {"choices": ["once"]}
+            await asyncio.sleep(1)
+            assert not first.done()
+            assert (await cards.card(command))["state"] == "open"
+
+            assert (await cards.tap(one, "deny"))["accepted"]
+            assert (await asyncio.wait_for(first, 5))["choice"] == "deny"
+            await cards.card(command, "answered")
+
+    asyncio.run(scenario())
+
+
+def test_a_choice_the_gateway_does_not_offer_is_refused(cards):
+    async def scenario():
+        async with cards:
+            wait = cards.approval("rm x", smart_denied=True)
+            card = await cards.card("rm x", "open")
+            assert [choice["id"] for choice in card["choices"]] == ["once", "deny"]
+            with pytest.raises(subprocess.CalledProcessError):
+                await cards.tap(card, "always")
+            # Even past the bridge, the adapter checks the choice again.
+            await cards.adapter._answer_card({"request": card["id"], "choices": ["always"]})
+            assert not wait.done()
+            await cards.adapter._answer_card({"request": "another-id", "choices": ["once"]})
+            assert not wait.done()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("word, choice", [
+    ("yes", "once"), (" Ja ", "once"), ("no", "deny"), ("nein", "deny"), ("always", "always")])
+def test_a_typed_word_answers_the_only_open_approval(cards, word, choice):
+    async def scenario():
+        async with cards:
+            await cards.bridge(say=word)  # Nothing is open yet, so this is an ordinary message.
+            await eventually(lambda: cards.events == [word])
+            wait = cards.approval("rm x")
+            await cards.card("rm x", "open")
+            await cards.bridge(say=f"🎙️ {word.strip()}")  # Spoken words never approve.
+            await cards.bridge(say=f"{word.strip()}, but why?")
+            await eventually(lambda: len(cards.events) == 3)
+            assert not wait.done()
+            await cards.bridge(say=word)
+            assert (await asyncio.wait_for(wait, 5))["choice"] == choice
+            card = await cards.card("rm x", "answered")
+            assert card["answer"] == {"choices": [choice]} and len(cards.events) == 3
+
+    asyncio.run(scenario())
+
+
+def test_a_word_written_before_the_request_does_not_answer_it(cards):
+    async def scenario():
+        async with cards:
+            wait = cards.approval("rm x")
+            await cards.card("rm x", "open")
+            old = {**record(1, "yes"), "at": (time.time() - 60) * 1000}
+            await cards.adapter._dispatch(old)
+            assert not wait.done() and cards.events == []
+
+    asyncio.run(scenario())
+
+
+def test_typed_commands_timeouts_and_withdrawals_close_the_card(cards, monkeypatch):
+    from tools.approval import clear_session, resolve_gateway_approval
+
+    async def scenario():
+        async with cards:
+            cards.approval("typed elsewhere")
+            await cards.card("typed elsewhere", "open")
+            resolve_gateway_approval(SESSION, "session")  # What /approve session does.
+            assert (await cards.card("typed elsewhere", "answered"))["answer"] == {"choices": ["session"]}
+            cards.approval("stopped")
+            stopped = await cards.card("stopped", "open")
+            clear_session(SESSION)  # What /new does.
+            assert "answer" not in await cards.card("stopped", "closed")
+            assert not (await cards.tap(stopped, "once"))["accepted"]
+            monkeypatch.setattr("tools.approval_context._get_approval_timeout", lambda: 2)
+            wait = cards.approval("too late")
+            late = await cards.card("too late", "expired")
+            assert (await wait)["choice"] is None
+            assert not (await cards.tap(late, "once"))["accepted"]
+
+    asyncio.run(scenario())
+
+
+def test_an_unauthorised_sender_cannot_approve_by_tap_or_word(cards):
+    class Runner:
+        _is_user_authorized = staticmethod(lambda source: False)
+        _check_slash_access = staticmethod(lambda source, command: None)
+
+    async def scenario():
+        async with cards:
+            wait = cards.approval("rm x")
+            card = await cards.card("rm x", "open")
+            cards.adapter.gateway_runner = Runner()
+            await cards.bridge(say="yes")
+            await eventually(lambda: cards.events == ["yes"])  # Hermes itself refuses it.
+            await cards.tap(card, "once")
+            await cards.card("rm x", "closed")
+            assert not wait.done()
+            cards.adapter.gateway_runner = None
+
+    asyncio.run(scenario())
+
+
+def test_questions_take_a_choice_several_choices_or_own_words(cards):
+    async def scenario():
+        async with cards:
+            wait = await cards.clarify("Which?", ["Staging", "Production"])
+            card = await cards.card("Which?", "open")
+            assert card["freeText"] and not card.get("multiple")
+            await cards.tap(card, "1")
+            assert await wait == "Production"
+            wait = await cards.clarify("Both?", ["A", "B", "C"], multi=True, name="q2")
+            await cards.tap(await cards.card("Both?", "open"), "0", "2")
+            assert json.loads(await wait) == ["A", "C"]
+            wait = await cards.clarify("Name?", None, name="q3")
+            await cards.tap(await cards.card("Name?", "open"), text="Otter")
+            assert await wait == "Otter"
+            assert (await cards.card("Name?", "answered"))["answer"] == {"text": "Otter"}
+            wait = await cards.clarify("Push?", ["Yes", "No"], name="q4")
+            await cards.card("Push?", "open")
+            await cards.bridge(say="ja")
+            assert await wait == "Yes"
+            wait = await cards.clarify("Typed?", ["A", "B"], name="q5")
+            await cards.card("Typed?", "open")
+            from tools.clarify_gateway import resolve_text_response_for_session
+            assert resolve_text_response_for_session(SESSION, "2")
+            assert (await cards.card("Typed?", "answered"))["answer"] == {"choices": ["1"]}
+
+    asyncio.run(scenario())
+
+
+def test_confirmations_run_once_and_a_newer_one_replaces_the_card(cards):
+    from tools import slash_confirm
+    ran = []
+
+    async def ask(confirm_id, text):
+        async def handler(choice):
+            ran.append((confirm_id, choice))
+            return f"done {confirm_id}"
+
+        slash_confirm.register(SESSION, confirm_id, "reload-mcp", handler)
+        assert (await cards.adapter.send_slash_confirm("phone", "/reload-mcp", text, SESSION, confirm_id)).success
+
+    async def scenario():
+        async with cards:
+            await ask("1", "Reload?")
+            old = await cards.card("Reload?", "open")
+            await ask("2", "Really?")
+            new = await cards.card("Really?", "open")
+            await cards.card("Reload?", "answered", "closed")
+            assert not (await cards.tap(old, "once"))["accepted"] and ran == []
+            assert (await cards.tap(new, "once"))["accepted"]
+            await cards.card("Really?", "answered")
+            await eventually(lambda: ran == [("2", "once")])
+            while "done 2" not in await cards.texts():
+                await asyncio.sleep(0.05)
+            await ask("3", "Nein?")
+            await cards.card("Nein?", "open")
+            await cards.bridge(say="nein")
+            await cards.card("Nein?", "answered")
+            await eventually(lambda: ran[-1] == ("3", "cancel"))
+
+    asyncio.run(scenario())
+
+
+def test_a_gateway_restart_closes_cards_nobody_waits_for(cards, hermex):
+    async def scenario():
+        async with cards:
+            cards.approval("before the restart")
+            card = await cards.card("before the restart", "open")
+            await cards.adapter.disconnect()
+            assert (await cards.tap(card, "once"))["accepted"]  # The bridge cannot know that the gateway is gone.
+            fresh = hermex.entry.adapter_factory(hermex.config.platforms[hermex.platform])
+            fresh.handle_message = cards.adapter.handle_message
+            assert await fresh.connect()
+            try:
+                await cards.card("before the restart", "closed")
+                assert cards.events == []
+            finally:
+                await fresh.disconnect()
+            from tools.approval import has_blocking_approval
+            assert has_blocking_approval(SESSION)  # The replayed answer approved nothing.
+
+    asyncio.run(scenario())
+
+
+def test_without_support_in_the_cli_or_for_a_huge_command_hermes_uses_its_text(hermex, cards):
+    from tools.approval import resolve_gateway_approval  # noqa: F401  (the version check needs it)
+
+    assert type(hermex.adapter).supports_exec_approval_buttons()
+
+    async def scenario():
+        send = lambda command, **ids: hermex.adapter.send_exec_approval(  # noqa: E731
+            chat_id="phone", command=command, session_key=SESSION, description="why", **ids)
+        assert not (await send("rm x", request_id="r")).success  # Not connected, so nothing is known about the CLI.
+        async with cards:
+            assert not (await send("rm x")).success  # Hermes gave no id to answer.
+            assert not (await send("x" * 40_000, request_id="r")).success  # A card must show all of it.
+            assert await cards.cards() == [] and await cards.texts() == []
+
+    asyncio.run(scenario())
