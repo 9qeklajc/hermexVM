@@ -282,6 +282,9 @@ const SAY = {
     gone: "The question is no longer open. I did not answer it.",
   },
 };
+/** A choice as the panel shows it, in the language of the question. */
+export const labelShown = (label: string, language: TalkLanguage) =>
+  label.replace(RECOMMENDED, ` (${SAY[language].recommended})`);
 export const sayings = (language: TalkLanguage) => SAY[language];
 
 const sentence = (text: string) => (/[.!?…]$/.test(text) ? text : `${text}.`);

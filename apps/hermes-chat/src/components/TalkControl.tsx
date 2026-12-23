@@ -32,7 +32,7 @@ import {
   chatRequest,
   type SendOutcome,
 } from "../lib/talk-ask";
-import type { OpenRequest } from "../lib/spoken-answer";
+import { labelShown, type OpenRequest } from "../lib/spoken-answer";
 import { recordUtterance } from "../lib/talk-record";
 import { blobToBase64, type VoiceRecorderResult } from "../lib/voice";
 import { LANGUAGE_STORAGE_KEY } from "./VoiceRecorder";
@@ -78,7 +78,7 @@ const en = {
     sending: "Sending your answer…",
   } satisfies Record<QuestionStep, string>,
   byTap: "Answer on the screen",
-  tap: "Hermes needs a decision that only a tap or a typed answer can give.",
+  tap: "Hermes needs a decision. Answer it by tapping or typing; your voice cannot.",
   problem: {
     noVoice: "This phone has no voice for spoken answers.",
     noTranscription: "Speech recognition is not available.",
@@ -398,7 +398,9 @@ function TalkControl({
             {state.question.choices.length ? (
               <ol>
                 {state.question.choices.map(({ id, label }) => (
-                  <li key={id}>{label}</li>
+                  <li key={id}>
+                    {labelShown(label, state.question!.language)}
+                  </li>
                 ))}
               </ol>
             ) : null}
@@ -410,8 +412,12 @@ function TalkControl({
           </p>
         ) : null}
         <dl>
-          <dt>{t.you}</dt>
-          <dd>{state.transcript || "–"}</dd>
+          {phase === "question" && !state.transcript ? null : (
+            <>
+              <dt>{t.you}</dt>
+              <dd>{state.transcript || "–"}</dd>
+            </>
+          )}
           {phase === "question" ? null : (
             <>
               <dt>Hermes</dt>
