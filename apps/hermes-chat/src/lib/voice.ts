@@ -1,3 +1,5 @@
+import { getSpeechOutput } from "./speech";
+
 /**
  * Voice recording + transcript helpers for the composer/description fields.
  * Recording talks to the browser's MediaRecorder API directly; transcription
@@ -122,6 +124,8 @@ export async function startVoiceRecording(
     );
   }
 
+  // The microphone must not hear a reply that is being read aloud.
+  await getSpeechOutput().stop();
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   const stopTracks = () => {
     for (const track of stream.getTracks()) track.stop();

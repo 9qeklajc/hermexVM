@@ -12,6 +12,7 @@ import {
   savePreferences,
   selectVoice,
 } from "../lib/speechDriver";
+import { onSpeechServerChange } from "../lib/speechServer";
 import { replyLanguage, type Language } from "../lib/speechText";
 
 const speech = getSpeechOutput();
@@ -233,8 +234,10 @@ export function VoiceSettings() {
     document.addEventListener("visibilitychange", refresh);
     const browser = globalThis.speechSynthesis;
     browser?.addEventListener?.("voiceschanged", refresh);
+    const forget = onSpeechServerChange(refresh);
     return () => {
       mounted = false;
+      forget();
       document.removeEventListener("visibilitychange", refresh);
       browser?.removeEventListener?.("voiceschanged", refresh);
     };
@@ -242,6 +245,7 @@ export function VoiceSettings() {
   const choices = (voices ?? []).filter(
     (voice) => languageOf(voice.lang) === lang,
   );
+  const server = choices.find((voice) => voice.server);
   const chosen = choices.find(({ id }) => id === settings.voices[lang]);
   return (
     <section className="settings-section speech-settings">
@@ -282,13 +286,18 @@ export function VoiceSettings() {
             })
           }
         >
-          <option value="">Automatic (offline)</option>
-          {choices.map((voice, index) => (
-            <option key={voice.id} value={voice.id}>
-              Voice {index + 1} ({voice.lang}
-              {voice.offline ? "" : ", online"})
-            </option>
-          ))}
+          <option value="">
+            Automatic ({server ? server.name : "offline"})
+          </option>
+          {server ? <option value={server.id}>{server.name}</option> : null}
+          {choices
+            .filter((voice) => !voice.server)
+            .map((voice, index) => (
+              <option key={voice.id} value={voice.id}>
+                {server ? "Phone voice" : "Voice"} {index + 1} ({voice.lang}
+                {voice.offline ? "" : ", online"})
+              </option>
+            ))}
         </select>
       </label>
       {voices && !choices.some(({ offline }) => offline) ? (
@@ -297,7 +306,13 @@ export function VoiceSettings() {
           text-to-speech settings.
         </p>
       ) : null}
-      {chosen && !chosen.offline ? (
+      {server && (!chosen || chosen.server) ? (
+        <p className="settings-note">
+          {server.name} is a computer voice. Your own server speaks; a phone
+          voice takes over when it does not answer in time.
+        </p>
+      ) : null}
+      {chosen && !chosen.offline && !chosen.server ? (
         <p className="settings-note">
           An online voice sends the text of your replies to its provider.
         </p>

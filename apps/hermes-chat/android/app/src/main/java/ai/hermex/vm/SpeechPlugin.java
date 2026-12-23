@@ -4,11 +4,14 @@ import android.app.KeyguardManager;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
+import android.media.MediaDataSource;
+import android.media.MediaPlayer;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
+import android.util.Base64;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -17,14 +20,20 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-/** Reads text aloud with the phone's own voices; all state lives on the main thread. */
+/** Reads text aloud with the phone's own voices, or plays speech from the server; all state lives on the main thread. */
 @CapacitorPlugin(name = "SpeechOutput")
 public class SpeechPlugin extends Plugin {
     private static final long WATCH_MS = 2000;
+    /** Other players may go on when the next part of a reply takes longer. */
+    private static final long GAP_MS = 10000;
+    private static final AudioAttributes SPEECH = new AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ArrayList<PluginCall> waiting = new ArrayList<>();
@@ -35,20 +44,32 @@ public class SpeechPlugin extends Plugin {
     /** Tells the callbacks of the current speech from those of an earlier one. */
     private long serial;
     private boolean silent;
+    private MediaPlayer player;
+    /** The current call is one part of a longer reply. */
+    private boolean parted;
+    /** A reply goes on: more parts may follow until stop, pause or a loss of focus. */
+    private boolean open;
+    private boolean focused;
 
     // Calls, alarms and other players stop the speech; a short notification
     // sound only asks to be louder than us and does not.
     private final AudioManager.OnAudioFocusChangeListener focus = change -> {
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
-            ui.post(() -> finish("stopped"));
+            ui.post(this::end);
     };
+
+    private final Runnable gap = this::release;
 
     // An engine that crashes reports nothing; do not leave the caller waiting.
     private final Runnable watch = new Runnable() {
         @Override public void run() {
-            if (current == null || engine == null) return;
-            boolean quiet = !engine.isSpeaking();
-            if (quiet && silent) { closeEngine(); finish("error"); return; }
+            if (current == null || (player == null && engine == null)) return;
+            boolean quiet = player != null ? !player.isPlaying() : !engine.isSpeaking();
+            if (quiet && silent) {
+                if (player == null) closeEngine();
+                finish("error");
+                return;
+            }
             silent = quiet;
             ui.postDelayed(this, WATCH_MS);
         }
@@ -67,9 +88,7 @@ public class SpeechPlugin extends Plugin {
         if (destroyed || engine == null) return;
         if (status == TextToSpeech.SUCCESS) {
             ready = true;
-            engine.setAudioAttributes(new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+            engine.setAudioAttributes(SPEECH);
             engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                 @Override public void onStart(String id) {}
                 @Override public void onDone(String id) { report(id, "done"); }
@@ -137,18 +156,66 @@ public class SpeechPlugin extends Plugin {
         serial++;
         ui.removeCallbacks(watch);
         if (engine != null && !status.equals("done")) engine.stop();
-        if (audio != null) audio.abandonAudioFocus(focus);
+        if (player != null) player.release();
+        player = null;
+        // After an error, the phone's voice may read the same part.
+        if (parted && !status.equals("stopped")) ui.postDelayed(gap, GAP_MS);
+        else close();
         JSObject result = new JSObject();
         result.put("result", status);
         call.resolve(result);
     }
 
+    private void release() {
+        ui.removeCallbacks(gap);
+        if (focused) audio.abandonAudioFocus(focus);
+        focused = false;
+    }
+
+    private void close() {
+        open = false;
+        release();
+    }
+
+    /** Silence now, also between two parts; a later part does not start. */
+    private void end() {
+        finish("stopped");
+        close();
+    }
+
+    /** Takes over the call; false if it was answered because nothing may be heard now. */
+    private boolean begin(PluginCall call) {
+        String part = call.getString("part");
+        boolean next = "next".equals(part);
+        if (next) finish("stopped");
+        else end();
+        current = call;
+        parted = part != null;
+        KeyguardManager lock = (KeyguardManager) getContext().getSystemService(Context.KEYGUARD_SERVICE);
+        if (!destroyed && MainActivity.inForeground() && !lock.isKeyguardLocked() && (!next || open)) return true;
+        finish("stopped");
+        return false;
+    }
+
+    /** Refused during a phone call; then the call is answered. */
+    private boolean takeFocus() {
+        ui.removeCallbacks(gap);
+        if (audio == null) audio = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        if (!focused) focused = audio.requestAudioFocus(focus, AudioManager.STREAM_MUSIC,
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        if (!focused) { finish("stopped"); return false; }
+        open = true;
+        return true;
+    }
+
+    private void startWatch() {
+        silent = false;
+        ui.postDelayed(watch, WATCH_MS);
+    }
+
     @PluginMethod public void speak(PluginCall call) {
         ui.post(() -> {
-            finish("stopped");
-            current = call;
-            KeyguardManager lock = (KeyguardManager) getContext().getSystemService(Context.KEYGUARD_SERVICE);
-            if (destroyed || !MainActivity.inForeground() || lock.isKeyguardLocked()) { finish("stopped"); return; }
+            if (!begin(call)) return;
             String text = call.getString("text", "");
             Voice voice = null;
             for (Voice candidate : voices())
@@ -160,10 +227,7 @@ public class SpeechPlugin extends Plugin {
                 finish("error");
                 return;
             }
-            if (audio == null) audio = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
-            // Refused during a phone call.
-            if (audio.requestAudioFocus(focus, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { finish("stopped"); return; }
+            if (!takeFocus()) return;
             int limit = TextToSpeech.getMaxSpeechInputLength();
             for (int start = 0; start < text.length();) {
                 int end = SpeechText.pieceEnd(text, start, limit);
@@ -175,21 +239,76 @@ public class SpeechPlugin extends Plugin {
                 }
                 start = end;
             }
-            silent = false;
-            ui.postDelayed(watch, WATCH_MS);
+            startWatch();
         });
     }
 
-    @PluginMethod public void stop(PluginCall call) {
-        ui.post(() -> { finish("stopped"); call.resolve(); });
+    /** Plays one part from memory, so no spoken text is left in a file. */
+    @PluginMethod public void play(PluginCall call) {
+        byte[] sound;
+        try {
+            sound = Base64.decode(call.getString("audio", ""), Base64.DEFAULT);
+        } catch (IllegalArgumentException broken) {
+            sound = new byte[0];
+        }
+        Clip clip = new Clip(sound);
+        ui.post(() -> {
+            if (!begin(call)) return;
+            if (clip.getSize() == 0) { finish("error"); return; }
+            if (!takeFocus()) return;
+            long own = serial;
+            float rate = call.getFloat("rate", 1f);
+            player = new MediaPlayer();
+            player.setAudioAttributes(SPEECH);
+            player.setOnCompletionListener(done -> { if (own == serial) finish("done"); });
+            player.setOnErrorListener((failed, what, extra) -> { if (own == serial) finish("error"); return true; });
+            player.setOnPreparedListener(prepared -> {
+                if (own != serial) return;
+                try {
+                    if (rate != 1f) prepared.setPlaybackParams(prepared.getPlaybackParams().setSpeed(rate));
+                    prepared.start();
+                } catch (RuntimeException unsupported) {
+                    finish("error");
+                }
+            });
+            try {
+                player.setDataSource(clip);
+                player.prepareAsync();
+            } catch (IOException | RuntimeException unreadable) {
+                finish("error");
+                return;
+            }
+            startWatch();
+        });
     }
 
-    @Override protected void handleOnPause() { ui.post(() -> finish("stopped")); }
+    private static final class Clip extends MediaDataSource {
+        private final byte[] data;
+
+        Clip(byte[] data) { this.data = data; }
+
+        @Override public long getSize() { return data.length; }
+
+        @Override public int readAt(long position, byte[] buffer, int offset, int size) {
+            if (position >= data.length) return -1;
+            int count = (int) Math.min(size, data.length - position);
+            System.arraycopy(data, (int) position, buffer, offset, count);
+            return count;
+        }
+
+        @Override public void close() {}
+    }
+
+    @PluginMethod public void stop(PluginCall call) {
+        ui.post(() -> { end(); call.resolve(); });
+    }
+
+    @Override protected void handleOnPause() { ui.post(this::end); }
 
     @Override protected void handleOnDestroy() {
         ui.post(() -> {
             destroyed = true;
-            finish("stopped");
+            end();
             closeEngine();
             for (PluginCall call : waiting) resolveVoices(call);
             waiting.clear();

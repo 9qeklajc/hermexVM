@@ -230,3 +230,21 @@ it("has settings for reading, voice and speed, and a test", async () => {
   await act(async () => button("Test voice")!.click());
   expect(speech.speak.mock.calls[0]![1]).toEqual({ lang: "en" });
 });
+
+it("offers the voice of the own server as the automatic one", async () => {
+  localStorage.clear();
+  const matilde = { id: "server:matilde", name: "Matilde (own server)" };
+  speech.listVoices.mockResolvedValue([
+    { ...matilde, lang: "en", offline: false, server: true },
+    { id: "a", name: "a", lang: "en-US", offline: true },
+  ]);
+  await act(async () => root.render(<VoiceSettings />));
+  const select = box.querySelectorAll("select")[1]!;
+  expect([...select.options].map(({ text }) => text)).toEqual([
+    "Automatic (Matilde (own server))",
+    "Matilde (own server)",
+    "Phone voice 1 (en-US)",
+  ]);
+  expect(box.textContent).toContain("is a computer voice");
+  expect(box.textContent).not.toContain("to its provider");
+});
