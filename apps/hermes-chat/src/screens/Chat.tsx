@@ -54,6 +54,11 @@ import {
 } from "../lib/stream";
 import { Markdown } from "../components/Markdown";
 import { MediaGeneratorModal } from "../components/MediaGeneratorModal";
+import {
+  useReader,
+  SpeechAction,
+  SpeechStatus,
+} from "../components/SpeechControls";
 import { formatBridgeMediaMarkdown } from "../components/MediaRenderer";
 import { ChatContextCare } from "../components/ContextCare";
 import { ModelPicker } from "../components/ModelPicker";
@@ -199,6 +204,10 @@ export function ChatScreen({
     useConnectionState();
   const activity = useActivity();
   const nav = useNav();
+  const { read: readReply, ...readerState } = useReader(
+    `${activeBridgeId}:${agentId}:${initialChatId}`,
+  );
+  const reader = { ...readerState, read: readReply };
   const canMutate = canUseRetainedTransport(true, transportReplacing);
   const queryClient = useQueryClient();
   const [chat, setChat] = useState<ChatViewState | null>(() => {
@@ -882,6 +891,11 @@ export function ChatScreen({
         // history reload, so an aborted or stalled stream must not claim it.
         if (streamOutcome === "done" && sendResult && !sendResult.interrupted) {
           lastLocalTurnEndedAtRef.current = Date.now();
+          if (
+            isClientCurrent(client) &&
+            chatIdRef.current === sendResult.chatId
+          )
+            void readReply(sendResult.text, true);
         }
         // A stalled or errored stream may still have a live turn on the bridge.
         // Recover from history instead of freezing until the user leaves and
@@ -1606,8 +1620,16 @@ export function ChatScreen({
           </button>
         )}
       </div>
+      <SpeechStatus reader={reader} />
       {canMutate && selectedMessage ? (
         <MessageActions onClose={() => setSelectedMessage(null)}>
+          {selectedMessage.kind === "assistant" && (
+            <SpeechAction
+              reader={reader}
+              text={selectedMessage.text}
+              close={() => setSelectedMessage(null)}
+            />
+          )}
           <button type="button" onClick={replyToSelected}>
             Reply
           </button>

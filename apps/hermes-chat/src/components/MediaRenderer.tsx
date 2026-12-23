@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { HermesChatClient } from "../lib/api";
 
 export type InlineMediaDescriptor = {
-  kind: "image" | "video";
+  kind: "image" | "video" | "audio";
   src: string;
   alt: string;
   /** Non-empty when referencing a FileTransferRegistry id via `hermex-file://<id>`. */
@@ -10,11 +10,12 @@ export type InlineMediaDescriptor = {
 };
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg)(?:[?#].*)?$/i;
+const AUDIO_EXT_RE = /\.(mp3|wav|ogg|oga|opus|m4a|aac|flac)(?:[?#].*)?$/i;
 const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|mkv)(?:[?#].*)?$/i;
 
 export function classifyMediaUrl(
   url: string,
-): { kind: "image" | "video"; fileId?: string } | null {
+): { kind: InlineMediaDescriptor["kind"]; fileId?: string } | null {
   const trimmed = url.trim();
   if (!trimmed) return null;
 
@@ -25,15 +26,18 @@ export function classifyMediaUrl(
     } catch {
       return null; // Malformed: a message must never break the whole screen.
     }
+    if (AUDIO_EXT_RE.test(fileId)) return { kind: "audio", fileId };
     if (VIDEO_EXT_RE.test(fileId)) return { kind: "video", fileId };
     if (IMAGE_EXT_RE.test(fileId)) return { kind: "image", fileId };
     return null;
   }
 
+  if (trimmed.startsWith("data:audio/")) return { kind: "audio" };
   if (trimmed.startsWith("data:image/")) return { kind: "image" };
   if (trimmed.startsWith("data:video/")) return { kind: "video" };
 
   if (/^https?:\/\//i.test(trimmed)) {
+    if (AUDIO_EXT_RE.test(trimmed)) return { kind: "audio" };
     if (VIDEO_EXT_RE.test(trimmed)) return { kind: "video" };
     if (IMAGE_EXT_RE.test(trimmed)) return { kind: "image" };
   }
@@ -139,6 +143,18 @@ export function MediaRenderer({
     );
   }
 
+  if (media.kind === "audio")
+    return (
+      <figure className="md-media">
+        <audio
+          controls
+          preload="none"
+          src={resolvedUrl}
+          aria-label={media.alt || "Audio attachment"}
+        />
+        {media.alt && <figcaption>{media.alt}</figcaption>}
+      </figure>
+    );
   if (media.kind === "video") {
     return (
       <figure className="md-media md-media--video">

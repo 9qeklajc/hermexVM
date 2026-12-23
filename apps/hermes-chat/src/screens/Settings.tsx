@@ -12,6 +12,7 @@ import { TopBar } from "../components/ui";
 import { useChannel } from "../lib/channel-context";
 import { channelNative } from "../lib/channel-native";
 
+import { VoiceSettings } from "../components/SpeechControls";
 export function SettingsScreen() {
   const {
     config,
@@ -117,6 +118,7 @@ export function SettingsScreen() {
     <div className="screen settings-screen">
       <TopBar title="Settings" subtitle={activeBridgeName ?? undefined} back />
       <div className="settings-content">
+        <VoiceSettings />
         {channel.availability === "available" && background !== null ? (
           <section className="settings-section">
             <label className="settings-section-heading settings-heading-row">

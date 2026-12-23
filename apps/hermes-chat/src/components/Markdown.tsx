@@ -62,7 +62,17 @@ function renderInline(
       }
     } else if (tok.startsWith("[")) {
       const inner = /\[([^\]]+)\]\(([^)]+)\)/.exec(tok);
-      if (inner) {
+      const src = inner?.[2] ?? "";
+      const media = classifyMediaUrl(src);
+      if (media?.kind === "audio") {
+        nodes.push(
+          <MediaRenderer
+            key={nextKey()}
+            media={{ ...media, src, alt: inner?.[1] ?? "" }}
+            client={client}
+          />,
+        );
+      } else if (inner) {
         nodes.push(
           <a
             key={nextKey()}
