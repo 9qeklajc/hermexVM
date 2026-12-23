@@ -1,15 +1,14 @@
-import {
-  AppProvider,
-  useConnectionState,
-  useNav,
-  type Screen,
-} from "./lib/store";
+import type { Screen } from "./lib/navigation";
+import { AppProvider, useConnectionState, useNav } from "./lib/store";
 import { ConnectScreen } from "./screens/Connect";
 import { AgentsScreen } from "./screens/Agents";
+import { ChannelScreen } from "./screens/Channel";
+import { ChannelsScreen } from "./screens/Channels";
 import { ChatsScreen } from "./screens/Chats";
 import { CachedChatScreen, ChatScreen } from "./screens/Chat";
 import { SettingsScreen } from "./screens/Settings";
 import { ProfileSettingsScreen } from "./screens/ProfileSettings";
+import { TabBar } from "./components/TabBar";
 import { Spinner } from "./components/ui";
 import { connectionGate } from "@contexcgi/client";
 
@@ -19,6 +18,10 @@ function renderScreen(screen: Screen, hasClient: boolean) {
       return <ConnectScreen />;
     case "agents":
       return <AgentsScreen />;
+    case "channels":
+      return <ChannelsScreen />;
+    case "channel":
+      return <ChannelScreen id={screen.channel} />;
     case "settings":
       return <SettingsScreen />;
     case "profile-settings":
@@ -74,14 +77,20 @@ function Shell() {
     hasClient: Boolean(client),
     status,
   });
-  if (gate === "loading") {
+  const top = nav.stack[nav.stack.length - 1] ?? { kind: "connect" as const };
+  // Channels are readable offline; everything else needs the bridge.
+  const viewingChannel =
+    ready &&
+    Boolean(config) &&
+    (top.kind === "channels" || top.kind === "channel");
+  if (gate === "loading" && !viewingChannel) {
     return (
       <div className="app app--loading">
         <Spinner />
       </div>
     );
   }
-  if (gate === "recovery") {
+  if (gate === "recovery" && !viewingChannel) {
     return (
       <div className="app">
         <div className="connect-screen">
@@ -118,10 +127,10 @@ function Shell() {
             </button>
           </div>
         </div>
+        <TabBar current="agents" />
       </div>
     );
   }
-  const top = nav.stack[nav.stack.length - 1] ?? { kind: "connect" as const };
   if (client && config && top.kind === "connect") {
     return (
       <div className="app app--loading">
@@ -132,9 +141,25 @@ function Shell() {
   const screen =
     config || top.kind === "connect" ? top : { kind: "connect" as const };
   return (
-    <div className="app" key={`${screen.kind}:${nav.stack.length}`}>
-      {(gate === "reconnecting" || transportReplacing) &&
-      screen.kind !== "chat" ? (
+    <div
+      className="app"
+      key={
+        screen.kind === "channel"
+          ? `channel:${screen.channel}`
+          : `${screen.kind}:${nav.stack.length}`
+      }
+    >
+      {gate === "recovery" ? (
+        <div className="connection-banner">
+          {activeBridgeName ?? "Bridge"} is offline.{" "}
+          <button type="button" onClick={reconnect}>
+            Retry
+          </button>
+        </div>
+      ) : (gate === "reconnecting" ||
+          transportReplacing ||
+          (viewingChannel && !client)) &&
+        screen.kind !== "chat" ? (
         <div className="connection-banner">Reconnecting in the background…</div>
       ) : null}
       {renderScreen(screen, Boolean(client))}

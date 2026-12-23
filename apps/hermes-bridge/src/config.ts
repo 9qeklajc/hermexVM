@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseBridgeAllowlist } from "@contexcgi/bridge-auth";
+import { bridgeDataRoot } from "./data-root.js";
 import type { WhisperTranscriptionConfig } from "./transcription.js";
 
 function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
@@ -102,9 +103,7 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
   const hermesHome = env.HERMES_HOME?.trim() || join(homedir(), ".hermes");
   const agentRoot =
     env.HERMES_AGENT_ROOT?.trim() || join(hermesHome, "hermes-agent");
-  const dataRoot =
-    env.HERMES_BRIDGE_DATA_ROOT?.trim() ||
-    join(homedir(), ".hermes-bridge", "data");
+  const dataRoot = bridgeDataRoot(env);
   const fileTransferRoot =
     env.HERMES_BRIDGE_FILE_TRANSFER_ROOT?.trim() ||
     join(homedir(), ".hermes-bridge", "files");
@@ -154,6 +153,15 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
     ),
   };
 
+  const routstrNodeUrl = optionalHttpUrl(
+    env.HERMES_ROUTSTR_NODE_URL,
+    "HERMES_ROUTSTR_NODE_URL",
+  );
+  const routstrApiKey = env.HERMES_ROUTSTR_API_KEY?.trim() || undefined;
+  if (routstrApiKey && !routstrNodeUrl) {
+    throw new Error("HERMES_ROUTSTR_API_KEY requires HERMES_ROUTSTR_NODE_URL");
+  }
+
   return {
     privateKey: requireBridgePrivateKey(env),
     relays: parseRelayUrls(requireEnv(env, "HERMES_BRIDGE_RELAYS")),
@@ -169,5 +177,8 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
     ),
     allowedPublicKeys: parseBridgeAllowlist(env.CONTEXCGI_ALLOWED_NPUBS),
     transcription,
+    routstrMedia: routstrNodeUrl
+      ? { nodeUrl: routstrNodeUrl, apiKey: routstrApiKey }
+      : undefined,
   };
 }

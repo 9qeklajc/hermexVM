@@ -1,8 +1,9 @@
 import { HermesChatClient } from "@contexcgi/client";
-import { getPublicKey, nip19 } from "nostr-tools";
+import { getPublicKey, nip19, nip44 } from "nostr-tools";
 import { hexToBytes } from "nostr-tools/utils";
 
 export {
+  HERMES_REASONING_EFFORT_LEVELS,
   HermesChatClient,
   isHermesAutoContinueNote,
   isVisibleHermesHandoffMessage,
@@ -16,15 +17,23 @@ export type {
   HermesChatTurn,
   HermesClarifyAnswerResult,
   HermesConversationRef,
+  HermesGenerateImageInput,
+  HermesGenerateImageResult,
+  HermesGenerateVideoInput,
+  HermesGenerateVideoResult,
   HermesHandoffMessageRef,
   HermesHandoffPreview,
   HermesHandoffPreviewInput,
   HermesHandoffRecord,
   HermesHandoffSendInput,
   HermesHandoffSendResult,
+  HermesImageModelInfo,
+  HermesModelCapabilities,
   HermesModelOptions,
   HermesModelProvider,
   HermesModelSwitchResult,
+  HermesReasoningEffort,
+  HermesReasoningSetResult,
   HermesSendResult,
   HermesProject,
   HermesProjectLane,
@@ -34,6 +43,7 @@ export type {
   HermesSetTitleResult,
   HermesSkill,
   HermesSkillsResult,
+  HermesVideoModelInfo,
   FileTransferDescriptor,
   ListFileTransfersRequest,
 } from "@contexcgi/client";
@@ -57,7 +67,7 @@ export const DEFAULT_RELAYS = parseRelays(
 export const DEFAULT_SERVER_PUBKEY =
   import.meta.env.VITE_HERMEX_DEFAULT_SERVER_PUBKEY?.trim() ?? "";
 
-function privateKeyBytes(privateKey: string): Uint8Array | null {
+export function privateKeyBytes(privateKey: string): Uint8Array | null {
   const value = privateKey.trim();
   try {
     const secret = value.startsWith("nsec1")
@@ -87,25 +97,31 @@ export function clientNsecFromPrivateKey(privateKey: string): string | null {
   return secret ? nip19.nsecEncode(secret) : null;
 }
 
-/** Normalize a bridge hex/npub/nprofile public key for display and copying. */
-export function npubFromPublicKey(publicKey: string): string | null {
+const PROBE_SECRET = new Uint8Array(32).fill(1);
+
+/** Canonical hex of a bridge hex/npub/nprofile key, or null if it is unusable. */
+export function publicKeyHex(publicKey: string): string | null {
   const value = publicKey.trim();
   try {
-    if (value.startsWith("npub1")) {
+    let hex = value.toLowerCase();
+    if (/^(npub|nprofile)1/.test(value)) {
       const decoded = nip19.decode(value);
-      return decoded.type === "npub" ? nip19.npubEncode(decoded.data) : null;
+      if (decoded.type === "npub") hex = decoded.data;
+      else if (decoded.type === "nprofile") hex = decoded.data.pubkey;
     }
-    if (value.startsWith("nprofile1")) {
-      const decoded = nip19.decode(value);
-      return decoded.type === "nprofile"
-        ? nip19.npubEncode(decoded.data.pubkey)
-        : null;
-    }
-    if (!/^[0-9a-f]{64}$/i.test(value)) return null;
-    return nip19.npubEncode(value.toLowerCase());
+    if (!/^[0-9a-f]{64}$/.test(hex)) return null;
+    // Half of all 32-byte strings are not a curve point; key agreement throws.
+    nip44.getConversationKey(PROBE_SECRET, hex);
+    return hex;
   } catch {
     return null;
   }
+}
+
+/** Normalize a bridge hex/npub/nprofile public key for display and copying. */
+export function npubFromPublicKey(publicKey: string): string | null {
+  const hex = publicKeyHex(publicKey);
+  return hex && nip19.npubEncode(hex);
 }
 
 export function parseRelays(input: string): string[] {

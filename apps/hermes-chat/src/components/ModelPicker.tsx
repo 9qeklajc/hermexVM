@@ -1,22 +1,93 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { HermesModelOptions, HermesModelProvider } from "../lib/api";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  HERMES_REASONING_EFFORT_LEVELS,
+  type HermesModelCapabilities,
+  type HermesModelOptions,
+  type HermesModelProvider,
+} from "../lib/api";
 import { Spinner } from "./ui";
+
+export type ModelCapabilityFilter =
+  "all" | "chat" | "reasoning" | "vision" | "image" | "video";
+
+const CAPABILITY_FILTERS: Array<{ id: ModelCapabilityFilter; label: string }> =
+  [
+    { id: "all", label: "All" },
+    { id: "chat", label: "Chat" },
+    { id: "reasoning", label: "Reasoning" },
+    { id: "vision", label: "Vision" },
+    { id: "image", label: "Image" },
+    { id: "video", label: "Video" },
+  ];
+
+function matchesCapabilityFilter(
+  caps: HermesModelCapabilities | undefined,
+  filter: ModelCapabilityFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (!caps) return filter === "chat";
+  switch (filter) {
+    case "chat":
+      return caps.chat !== false && !caps.videoGeneration;
+    case "reasoning":
+      return Boolean(caps.reasoning);
+    case "vision":
+      return Boolean(caps.vision);
+    case "image":
+      return Boolean(caps.imageGeneration);
+    case "video":
+      return Boolean(caps.videoGeneration);
+  }
+}
+
+function capabilityBadges(caps: HermesModelCapabilities | undefined): string[] {
+  if (!caps) return [];
+  const badges: string[] = [];
+  if (caps.reasoning) badges.push("reasoning");
+  if (caps.vision) badges.push("vision");
+  if (caps.imageGeneration) badges.push("image");
+  if (caps.videoGeneration) badges.push("video");
+  if (caps.fast) badges.push("fast");
+  return badges;
+}
+
+const searchable = (text: string) => text.toLowerCase().replace(/[._]/g, "-");
+
+/** Every word must occur, so "opus 5.6" also finds "claude-opus-5-6". */
+export function matchesModelSearch(
+  query: string,
+  provider: string,
+  model: string,
+): boolean {
+  const text = searchable(`${provider} ${model}`);
+  return searchable(query)
+    .split(/\s+/)
+    .every((word) => text.includes(word));
+}
 
 /**
  * A bottom-sheet modal listing every available model grouped by provider,
- * mirroring the Hermes TUI/desktop model picker. Each provider group is
- * collapsible (tap the header) so a provider with 36 models doesn't dominate
- * the screen. Selecting a model calls `onSelect` with the model id and its
- * provider slug — the parent applies it immediately when the conversation has
- * a durable session, or atomically with the first send for a new conversation.
+ * with capability filters (All / Chat / Reasoning / Vision / Image / Video),
+ * per-model capability badges, and a reasoning effort selector.
  */
 export function ModelPicker({
   agentId,
   chatId,
   currentModel,
   currentProvider,
+  currentEffort,
+  initialFilter = "all",
+  recent = [],
+  children,
   load,
   onSelect,
+  onSelectEffort,
   onClose,
 }: {
   agentId: string;
@@ -25,24 +96,36 @@ export function ModelPicker({
   currentModel: string;
   /** The provider active right now. */
   currentProvider: string;
+  /** Current reasoning effort level (e.g. "none", "low", "medium", "high"). */
+  currentEffort?: string;
+  /** Optional initial capability filter tab. */
+  initialFilter?: ModelCapabilityFilter;
+  /** Shown first while nothing is filtered; unavailable ones are left out. */
+  recent?: Array<{ model: string; provider: string }>;
+  /** Settings that apply to the next selection. */
+  children?: ReactNode;
   /** Load the model options payload from the bridge. */
   load: () => Promise<HermesModelOptions>;
-  /** Called with the chosen model + provider slug. */
-  onSelect: (model: string, provider: string) => Promise<void>;
+  /** Called with the chosen model + provider slug (and optional capabilities). */
+  onSelect: (
+    model: string,
+    provider: string,
+    capabilities?: HermesModelCapabilities,
+  ) => Promise<void>;
+  /** Called when the user selects a reasoning effort level. */
+  onSelectEffort?: (effort: string) => Promise<void>;
   onClose: () => void;
 }) {
   const [options, setOptions] = useState<HermesModelOptions | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [capabilityFilter, setCapabilityFilter] =
+    useState<ModelCapabilityFilter>(initialFilter);
   const [switching, setSwitching] = useState<string | null>(null);
+  const [switchingEffort, setSwitchingEffort] = useState<string | null>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
-  // Collapsed provider slugs. By default the current provider is expanded and
-  // all others are collapsed — so a provider with 36 models doesn't flood the
-  // sheet on open. Searching auto-expands all groups.
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
 
-  // Unused props are part of the stable call signature — the bridge load fn
-  // already closes over agentId/chatId, but parents pass them for clarity.
   void agentId;
   void chatId;
 
@@ -51,7 +134,6 @@ export function ModelPicker({
     load()
       .then((payload) => {
         setOptions(payload);
-        // Collapse every provider except the current one on first load.
         const currentSlug = payload.providers.find((p) => p.isCurrent)?.slug;
         setCollapsed(
           new Set(
@@ -72,26 +154,53 @@ export function ModelPicker({
     reload();
   }, [reload]);
 
+  const activeModel = currentModel || options?.model || "";
+  const activeProvider = currentProvider || options?.provider || "";
+  const activeEffort = currentEffort || options?.reasoningEffort || "medium";
+
+  const activeModelCaps = useMemo<HermesModelCapabilities | undefined>(() => {
+    if (!options || !activeModel) return undefined;
+    const provider = options.providers.find(
+      (p) =>
+        p.isCurrent ||
+        (activeProvider &&
+          p.slug.toLowerCase() === activeProvider.toLowerCase()),
+    );
+    return provider?.capabilities?.[activeModel];
+  }, [options, activeModel, activeProvider]);
+
+  const effortLevels = useMemo<string[]>(() => {
+    const advertised = activeModelCaps?.supportedEfforts;
+    const base =
+      advertised && advertised.length > 0
+        ? [...advertised]
+        : [...HERMES_REASONING_EFFORT_LEVELS];
+    if (activeModelCaps?.reasoningMandatory) {
+      return base.filter((level) => level !== "none");
+    }
+    if (!base.includes("none")) {
+      return ["none", ...base];
+    }
+    return base;
+  }, [activeModelCaps]);
+
   const filtered = useMemo<HermesModelProvider[]>(() => {
     if (!options) return [];
-    const q = query.trim().toLowerCase();
-    if (!q) return options.providers;
+    const q = query.trim();
     return options.providers
       .map((provider) => {
-        const models = provider.models.filter((m: string) =>
-          m.toLowerCase().includes(q),
-        );
-        if (models.length === 0 && !provider.name.toLowerCase().includes(q))
-          return null;
+        const models = provider.models.filter((m: string) => {
+          const caps = provider.capabilities?.[m];
+          if (!matchesCapabilityFilter(caps, capabilityFilter)) return false;
+          return !q || matchesModelSearch(q, provider.name, m);
+        });
+        if (models.length === 0) return null;
         return { ...provider, models, totalModels: models.length };
       })
       .filter(
         (p: HermesModelProvider | null): p is HermesModelProvider => p !== null,
       );
-  }, [options, query]);
-
-  const activeModel = currentModel || options?.model || "";
-  const activeProvider = currentProvider || options?.provider || "";
+  }, [options, query, capabilityFilter]);
 
   const toggleProvider = (slug: string) => {
     setCollapsed((current) => {
@@ -102,12 +211,16 @@ export function ModelPicker({
     });
   };
 
-  const choose = async (model: string, provider: string) => {
+  const choose = async (
+    model: string,
+    provider: string,
+    caps?: HermesModelCapabilities,
+  ) => {
     if (switching) return;
     setSwitching(`${provider}/${model}`);
     setSwitchError(null);
     try {
-      await onSelect(model, provider);
+      await onSelect(model, provider, caps);
       onClose();
     } catch (cause) {
       setSwitchError(cause instanceof Error ? cause.message : String(cause));
@@ -115,6 +228,87 @@ export function ModelPicker({
       setSwitching(null);
     }
   };
+
+  const chooseEffort = async (effort: string) => {
+    if (!onSelectEffort || switchingEffort) return;
+    setSwitchingEffort(effort);
+    setSwitchError(null);
+    try {
+      await onSelectEffort(effort);
+    } catch (cause) {
+      setSwitchError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSwitchingEffort(null);
+    }
+  };
+
+  const isActiveProvider = (provider: HermesModelProvider) =>
+    provider.isCurrent ||
+    provider.slug.toLowerCase() === activeProvider.toLowerCase();
+
+  const renderModel = (
+    provider: HermesModelProvider,
+    model: string,
+    showProvider = false,
+  ) => {
+    const isActive =
+      isActiveProvider(provider) &&
+      model.toLowerCase() === activeModel.toLowerCase();
+    const switchKey = `${provider.slug}/${model}`;
+    const isSwitching = switching === switchKey;
+    const caps = provider.capabilities?.[model];
+    const badges = capabilityBadges(caps);
+    return (
+      <button
+        key={switchKey}
+        type="button"
+        className={`model-row${isActive ? " active" : ""}`}
+        onClick={() => choose(model, provider.slug, caps)}
+        disabled={Boolean(switching)}
+      >
+        <span className="model-row__main">
+          <span className="model-name">{model}</span>
+          {showProvider ? (
+            <span className="model-row__provider">{provider.name}</span>
+          ) : null}
+          {badges.length > 0 ? (
+            <span className="model-badges">
+              {badges.map((badge) => (
+                <span key={badge} className={`cap-badge cap-badge--${badge}`}>
+                  {badge}
+                </span>
+              ))}
+            </span>
+          ) : null}
+        </span>
+        {isActive ? (
+          <svg
+            className="model-check"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+        ) : isSwitching ? (
+          <span className="voice-spinner" />
+        ) : null}
+      </button>
+    );
+  };
+
+  const recentRows =
+    query.trim() || capabilityFilter !== "all"
+      ? []
+      : recent.flatMap(({ model, provider: slug }) => {
+          const provider = options?.providers.find((p) => p.slug === slug);
+          return provider?.models.includes(model) ? [{ provider, model }] : [];
+        });
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -148,6 +342,51 @@ export function ModelPicker({
             </svg>
           </button>
         </div>
+        {onSelectEffort ? (
+          <div
+            className="effort-selector"
+            role="group"
+            aria-label="Reasoning effort"
+          >
+            <span className="effort-selector__label">Effort</span>
+            <div className="effort-selector__pills">
+              {effortLevels.map((level) => {
+                const selected =
+                  activeEffort.toLowerCase() === level.toLowerCase();
+                return (
+                  <button
+                    key={level}
+                    type="button"
+                    className={`effort-pill${selected ? " active" : ""}`}
+                    aria-pressed={selected}
+                    disabled={Boolean(switchingEffort)}
+                    onClick={() => void chooseEffort(level)}
+                  >
+                    {level}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+        <div
+          className="capability-filter-bar"
+          role="tablist"
+          aria-label="Filter by capability"
+        >
+          {CAPABILITY_FILTERS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={capabilityFilter === tab.id}
+              className={`capability-filter-tab${capabilityFilter === tab.id ? " active" : ""}`}
+              onClick={() => setCapabilityFilter(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
         <div className="model-picker-search">
           <input
             type="search"
@@ -156,7 +395,17 @@ export function ModelPicker({
             onChange={(event) => setQuery(event.target.value)}
           />
         </div>
+        {children}
         <div className="model-picker-body">
+          {recentRows.length > 0 ? (
+            <div className="provider-group" role="group" aria-label="Recent">
+              <div className="provider-models">
+                {recentRows.map(({ provider, model }) =>
+                  renderModel(provider, model, true),
+                )}
+              </div>
+            </div>
+          ) : null}
           {error ? (
             <div className="screen-error">{error}</div>
           ) : options === null ? (
@@ -165,19 +414,18 @@ export function ModelPicker({
             <div className="empty-state">
               <p className="empty-title">No models found</p>
               <p className="empty-hint">
-                {query
-                  ? "Try a different search."
+                {query || capabilityFilter !== "all"
+                  ? "Try a different search or capability filter."
                   : "No providers are configured on this Hermes profile."}
               </p>
             </div>
           ) : (
             filtered.map((provider: HermesModelProvider) => {
-              const providerActive =
-                provider.isCurrent ||
-                (activeProvider &&
-                  provider.slug.toLowerCase() === activeProvider.toLowerCase());
-              // When searching, never collapse — the user wants to see matches.
-              const isCollapsed = !query && collapsed.has(provider.slug);
+              const providerActive = isActiveProvider(provider);
+              const isCollapsed =
+                !query &&
+                capabilityFilter === "all" &&
+                collapsed.has(provider.slug);
               return (
                 <div key={provider.slug} className="provider-group">
                   <button
@@ -203,41 +451,9 @@ export function ModelPicker({
                   </button>
                   {!isCollapsed ? (
                     <div className="provider-models">
-                      {provider.models.map((model: string) => {
-                        const isActive =
-                          providerActive &&
-                          model.toLowerCase() === activeModel.toLowerCase();
-                        const switchKey = `${provider.slug}/${model}`;
-                        const isSwitching = switching === switchKey;
-                        return (
-                          <button
-                            key={model}
-                            type="button"
-                            className={`model-row${isActive ? " active" : ""}`}
-                            onClick={() => choose(model, provider.slug)}
-                            disabled={Boolean(switching)}
-                          >
-                            <span className="model-name">{model}</span>
-                            {isActive ? (
-                              <svg
-                                className="model-check"
-                                width="16"
-                                height="16"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="2.5"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              >
-                                <path d="M20 6 9 17l-5-5" />
-                              </svg>
-                            ) : isSwitching ? (
-                              <span className="voice-spinner" />
-                            ) : null}
-                          </button>
-                        );
-                      })}
+                      {provider.models.map((model: string) =>
+                        renderModel(provider, model),
+                      )}
                     </div>
                   ) : null}
                 </div>

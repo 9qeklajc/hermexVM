@@ -9,6 +9,8 @@ import {
 import { useConnectionState, useNav } from "../lib/store";
 import { RelayEditor } from "../components/RelayEditor";
 import { TopBar } from "../components/ui";
+import { useChannel } from "../lib/channel-context";
+import { channelNative } from "../lib/channel-native";
 
 export function SettingsScreen() {
   const {
@@ -24,6 +26,13 @@ export function SettingsScreen() {
     disconnect,
   } = useConnectionState();
   const nav = useNav();
+  const {
+    state: channel,
+    background,
+    notificationsAllowed,
+    setBackgroundNotifications,
+    unrestricted,
+  } = useChannel();
   const currentNsec = config
     ? (clientNsecFromPrivateKey(config.privateKey) ?? "")
     : "";
@@ -49,7 +58,7 @@ export function SettingsScreen() {
   const parsedNewRelays = parseRelays(newRelays);
   const newBridgeValid =
     newName.trim().length > 0 &&
-    newServerPubkey.trim().length > 0 &&
+    npubFromPublicKey(newServerPubkey) !== null &&
     parsedNewRelays.length > 0 &&
     parsedNewRelays.every(isValidRelayUrl);
 
@@ -67,7 +76,7 @@ export function SettingsScreen() {
   const saveBridge = async () => {
     if (
       !name.trim() ||
-      !serverPubkey.trim() ||
+      !bridgeNpub ||
       !canonicalNsec ||
       !relaysValid ||
       saving ||
@@ -108,6 +117,52 @@ export function SettingsScreen() {
     <div className="screen settings-screen">
       <TopBar title="Settings" subtitle={activeBridgeName ?? undefined} back />
       <div className="settings-content">
+        {channel.availability === "available" && background !== null ? (
+          <section className="settings-section">
+            <label className="settings-section-heading settings-heading-row">
+              <div>
+                <h2>Background notifications</h2>
+                <p>Get channel messages when Hermes is closed.</p>
+              </div>
+              <input
+                className="channel-notification-switch"
+                type="checkbox"
+                role="switch"
+                aria-label="Background notifications"
+                checked={background}
+                onChange={(event) =>
+                  void setBackgroundNotifications(event.target.checked).catch(
+                    () => setNotice("Couldn't update notifications"),
+                  )
+                }
+              />
+            </label>
+            {background && !notificationsAllowed ? (
+              <p className="form-error" role="status">
+                Blocked: Android is not letting hermexVM show channel
+                notifications, so the background connection is off. Allow them
+                in Android&apos;s app notification settings.
+              </p>
+            ) : null}
+            {background && notificationsAllowed && !unrestricted ? (
+              <button
+                type="button"
+                className="button secondary compact"
+                onClick={() =>
+                  void channelNative
+                    .requestBatteryExemption()
+                    .catch(() =>
+                      setNotice(
+                        "Open Android battery settings to allow unrestricted use",
+                      ),
+                    )
+                }
+              >
+                Allow unrestricted battery use
+              </button>
+            ) : null}
+          </section>
+        ) : null}
         <section className="settings-section">
           <div className="settings-section-heading settings-heading-row">
             <div>
@@ -204,6 +259,11 @@ export function SettingsScreen() {
                   onChange={(event) => setNewRelays(event.target.value)}
                 />
               </label>
+              {newServerPubkey.trim() && !npubFromPublicKey(newServerPubkey) ? (
+                <div className="form-error">
+                  Enter a valid bridge public key.
+                </div>
+              ) : null}
               <button
                 type="button"
                 className="button primary"
@@ -313,6 +373,9 @@ export function SettingsScreen() {
               </button>
             ) : null}
           </label>
+          {!bridgeNpub ? (
+            <div className="form-error">Enter a valid bridge public key.</div>
+          ) : null}
           {!canonicalNsec ? (
             <div className="form-error">Enter a valid nsec secret key.</div>
           ) : null}
@@ -323,7 +386,7 @@ export function SettingsScreen() {
               saving ||
               transportReplacing ||
               !name.trim() ||
-              !serverPubkey.trim() ||
+              !bridgeNpub ||
               !canonicalNsec ||
               !relaysValid
             }

@@ -13,6 +13,8 @@ import type {
   HermesChatHistoryResult,
   HermesChatMessage,
   HermesChatTurn,
+  HermesGenerateImageResult,
+  HermesGenerateVideoResult,
   HermesModelOptions,
   HermesSendResult,
   FileTransferDescriptor,
@@ -52,6 +54,8 @@ import {
   type StreamWatchOutcome,
 } from "../lib/stream";
 import { Markdown } from "../components/Markdown";
+import { MediaGeneratorModal } from "../components/MediaGeneratorModal";
+import { formatBridgeMediaMarkdown } from "../components/MediaRenderer";
 import { ModelPicker } from "../components/ModelPicker";
 import { ProjectPicker } from "../components/ProjectPicker";
 import { SkillPicker } from "../components/SkillPicker";
@@ -250,7 +254,10 @@ export function ChatScreen({
   // open or the agent profile). Shown as a chip in the top bar.
   const [activeModel, setActiveModel] = useState<string>("");
   const [activeProvider, setActiveProvider] = useState<string>("");
+  const [activeEffort, setActiveEffort] = useState<string>("");
+  const [pendingEffort, setPendingEffort] = useState<string | null>(null);
   const [showModelPicker, setShowModelPicker] = useState(false);
+  const [showMediaGenerator, setShowMediaGenerator] = useState(false);
 
   // Project picker: lets the user pin a working directory (project root) onto
   // this conversation so the agent operates there without being told each
@@ -518,6 +525,9 @@ export function ChatScreen({
           setLoadError(null); // a previous failure just healed
           setActiveModel(history.context?.model ?? "");
           setActiveProvider(history.context?.provider ?? "");
+          if (history.context?.reasoningEffort) {
+            setActiveEffort(history.context.reasoningEffort);
+          }
           setPinnedCwd(history.context?.cwd ?? null);
           applyHistory(history);
           if (history.running && !watchingRef.current) {
@@ -813,6 +823,7 @@ export function ChatScreen({
         // let that first request run on the profile default while the top-bar
         // chip already showed the picked model.
         const sendModel = pendingModel;
+        const sendEffort = pendingEffort;
 
         // sendMessage can throw -32000 (ConnectionClosed) when the relay drops
         // mid-handshake during a hot-swap reconnect. The turn may have started
@@ -833,11 +844,12 @@ export function ChatScreen({
                     : {}),
                 }
               : {}),
+            ...(sendEffort ? { reasoningEffort: sendEffort } : {}),
           });
-          // The model override rode on the send RPC (applied on the bridge's
-          // session), so the pending switch is fulfilled — release it so it
-          // doesn't keep firing on every later message.
+          // The model/effort overrides rode on the send RPC (applied on the
+          // bridge's session), so release them so they don't keep firing.
           if (sendModel) setPendingModel(null);
+          if (sendEffort) setPendingEffort(null);
         } catch (cause) {
           // Transient relay/transport loss — not a real turn failure.
           if (isTransientTransportError(cause)) return;
@@ -939,6 +951,7 @@ export function ChatScreen({
       initialChatId,
       titleDraft,
       pendingModel,
+      pendingEffort,
       pendingCwd,
       nav,
       agentName,
@@ -1047,6 +1060,8 @@ export function ChatScreen({
     if (options.model) setActiveModel((current) => current || options.model);
     if (options.provider)
       setActiveProvider((current) => current || options.provider);
+    if (options.reasoningEffort)
+      setActiveEffort((current) => current || options.reasoningEffort || "");
     return options;
   }, [agentId, canMutate, client]);
 
@@ -1090,6 +1105,79 @@ export function ChatScreen({
     [agentId, canMutate, client],
   );
 
+  const handleEffortSelect = useCallback(
+    async (effort: string) => {
+      if (!canMutate) throw new Error("Bridge is reconnecting");
+      const chatId = chatIdRef.current;
+      if (chatId) {
+        const result = await client.setReasoningEffort({
+          agentId,
+          chatId,
+          effort,
+        });
+        setPendingEffort(null);
+        setActiveEffort(result.value);
+      } else {
+        setPendingEffort(effort);
+        setActiveEffort(effort);
+      }
+    },
+    [agentId, canMutate, client],
+  );
+
+  const appendGeneratedMedia = useCallback((markdown: string) => {
+    setChat((current) => {
+      const base = current ?? emptyChat();
+      return {
+        ...base,
+        items: [
+          ...base.items,
+          {
+            kind: "assistant",
+            id: `media-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            text: markdown,
+            streaming: false,
+          },
+        ],
+      };
+    });
+    followBottomRef.current = true;
+  }, []);
+
+  const handleImageGenerated = useCallback(
+    (result: HermesGenerateImageResult) => {
+      const lines = [
+        `**Generated image** (${result.model})`,
+        result.prompt,
+        ...result.files.map((file) =>
+          formatBridgeMediaMarkdown(file.id, result.prompt),
+        ),
+      ];
+      appendGeneratedMedia(lines.join("\n\n"));
+    },
+    [appendGeneratedMedia],
+  );
+
+  const handleVideoGenerated = useCallback(
+    (result: HermesGenerateVideoResult) => {
+      const meta = [
+        result.model,
+        `${result.seconds}s`,
+        result.resolution,
+        result.aspectRatio,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const lines = [
+        `**Generated video** (${meta})`,
+        result.prompt,
+        formatBridgeMediaMarkdown(result.file.id, result.prompt),
+      ];
+      appendGeneratedMedia(lines.join("\n\n"));
+    },
+    [appendGeneratedMedia],
+  );
+
   // Called when the user selects a project in the picker. For an existing
   // chat, the cwd is applied immediately. For a new (unsent) chat, we stash
   // it and apply on the first send — the bridge needs a chatId to set the cwd.
@@ -1123,12 +1211,13 @@ export function ChatScreen({
   }, []);
 
   const openPicker = useCallback(
-    (picker: "model" | "project" | "skills") => {
+    (picker: "model" | "project" | "skills" | "media") => {
       if (!canMutate) return;
       const active = document.activeElement;
       if (active instanceof HTMLElement) active.blur();
       if (picker === "model") setShowModelPicker(true);
       else if (picker === "project") setShowProjectPicker(true);
+      else if (picker === "media") setShowMediaGenerator(true);
       else setShowSkillPicker(true);
     },
     [canMutate],
@@ -1139,6 +1228,7 @@ export function ChatScreen({
     setShowModelPicker(false);
     setShowProjectPicker(false);
     setShowSkillPicker(false);
+    setShowMediaGenerator(false);
     setSelectedMessage(null);
     setHandoffSeed(null);
   }, [transportReplacing]);
@@ -1218,6 +1308,7 @@ export function ChatScreen({
 
   // The model chip in the top bar: pending > active > none.
   const modelChip = pendingModel?.model || activeModel || "";
+  const effortChip = pendingEffort || activeEffort || "";
 
   // The project chip in the top bar: pending > pinned > none.
   // Shows the basename of the pinned project path so it fits in the top bar.
@@ -1300,6 +1391,28 @@ export function ChatScreen({
               type="button"
               className="icon-button"
               disabled={!canMutate}
+              onClick={() => openPicker("media")}
+              aria-label="Generate image or video"
+            >
+              <svg
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <path d="m21 15-5-5L5 21" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              disabled={!canMutate}
               onClick={() => openPicker("model")}
               aria-label="Switch model"
             >
@@ -1326,7 +1439,7 @@ export function ChatScreen({
           queued.
         </div>
       ) : null}
-      {modelChip || cwdChip ? (
+      {modelChip || effortChip || cwdChip ? (
         <div className="chat-context-chips" aria-label="Conversation context">
           {modelChip ? (
             <button
@@ -1337,6 +1450,17 @@ export function ChatScreen({
             >
               {pendingModel ? "pending: " : ""}
               {modelChip}
+            </button>
+          ) : null}
+          {effortChip ? (
+            <button
+              type="button"
+              className="model-pill"
+              disabled={!canMutate}
+              onClick={() => openPicker("model")}
+              aria-label={`Reasoning effort: ${effortChip}`}
+            >
+              {pendingEffort ? "pending: " : ""}effort: {effortChip}
             </button>
           ) : null}
           {cwdChip ? (
@@ -1392,6 +1516,7 @@ export function ChatScreen({
                 <ChatRow
                   key={item.id}
                   item={item}
+                  client={client}
                   onApprove={answerApproval}
                   onClarify={answerClarify}
                   onSelectMessage={setSelectedMessage}
@@ -1542,9 +1667,20 @@ export function ChatScreen({
           chatId={chatIdRef.current}
           currentModel={activeModel}
           currentProvider={activeProvider}
+          currentEffort={pendingEffort || activeEffort}
           load={loadModels}
           onSelect={handleModelSelect}
+          onSelectEffort={handleEffortSelect}
           onClose={() => setShowModelPicker(false)}
+        />
+      ) : null}
+      {canMutate && showMediaGenerator ? (
+        <MediaGeneratorModal
+          client={client}
+          loadModels={loadModels}
+          onImageGenerated={handleImageGenerated}
+          onVideoGenerated={handleVideoGenerated}
+          onClose={() => setShowMediaGenerator(false)}
         />
       ) : null}
       {canMutate && showProjectPicker ? (
@@ -1568,12 +1704,14 @@ export function ChatScreen({
 
 function ChatRow({
   item,
+  client,
   onApprove,
   onClarify,
   onSelectMessage,
   readOnly = false,
 }: {
   item: ChatItem;
+  client?: import("../lib/api").HermesChatClient | null;
   onApprove?: (item: ChatItem & { kind: "approval" }, choice: string) => void;
   onClarify?: (item: ChatItem & { kind: "clarify" }, answer: string) => void;
   onSelectMessage?: (item: SelectableMessage) => void;
@@ -1645,7 +1783,7 @@ function ChatRow({
           <div
             className={`bubble assistant${item.streaming ? " streaming" : ""}${item.failed ? " failed" : ""}`}
           >
-            <Markdown text={item.text} />
+            <Markdown text={item.text} client={client} />
             {item.streaming ? <span className="cursor" /> : null}
             {item.failed ? (
               <div className="bubble-error">turn failed: {item.failed}</div>

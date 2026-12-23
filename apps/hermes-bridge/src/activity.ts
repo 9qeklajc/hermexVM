@@ -54,6 +54,10 @@ export class ActivityTracker {
     return { type: "activity.snapshot", turns: [...this.running.values()] };
   }
 
+  channelUpdated(seq: number): void {
+    this.emit({ type: "channel.updated", seq });
+  }
+
   start(agentId: string, chatId: string): void {
     const at = Date.now();
     this.running.set(this.key(agentId, chatId), {

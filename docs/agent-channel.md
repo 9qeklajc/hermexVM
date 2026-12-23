@@ -1,0 +1,136 @@
+# Agent channels
+
+A durable inbox between local agents and the Hermes Chat app, divided into
+channels. A channel is a topic you talk about, with its own Hermes conversation
+(own history, own model). An agent is a Hermes profile; those stay in the app's
+Agents section and have nothing to do with channels.
+
+`phone` is the built-in channel, shown as "Main". It always exists and cannot be
+changed or archived. Every other channel has an id (lower-case letters, digits
+and hyphens, up to 32), a name (64 characters) and a purpose (500 characters)
+that Hermes gives the agent as context.
+
+```
+hermex send / Hermes send_message
+        │
+        ▼
+ channel.db + file copies ──▶ bridge ──ContextVM──▶ app (sync by cursor)
+                                 └──── doorbell ──▶ Android service (notification)
+```
+
+The store is the source of truth. The live event and the doorbell only say
+"sync now", so losing either one never loses a message.
+
+## Command
+
+```bash
+hermex send "Build finished" --file app.apk --file demo.mp4 [--channel ID] [--from builder] [--id KEY]
+echo "long text" | hermex send -          # text from stdin
+hermex listen [--after SEQ] [--store ID]  # JSON line per message from the phone
+hermex status                             # JSON store and per-phone cursors
+hermex channel create "Home office" --purpose "Plan and buy the furniture." [--id home-office]
+hermex channel list                       # JSON line per channel, archived ones included
+hermex channel archive home-office
+```
+
+`channel create` prints the channel as JSON. The default id is made from the
+name. An id that exists returns that channel unchanged, so creation can be
+repeated; an archived one is an error. `send` uses `phone` without `--channel`;
+an unknown channel is an error. A message to an archived channel restores it, so
+an answer that finishes after the user archived the channel is not lost. The
+phone cannot write to an archived channel until it is restored.
+
+`send` prints `{"id","seq"}` as JSON. It writes straight to the store, so it
+works while the bridge is down. Re-using `--id` returns the original message;
+an id already used by another sender (the phone, or a different phone) is an error.
+`--file` takes regular files (a symlink is followed) and infers the MIME type
+from the name.
+Without `--after`, `listen` starts at the end of the store. Each reply is one
+JSON line with `seq`, `id`, `from`, `channel`, `text`, `files` and `at` (epoch
+ms), and `channelName` and `channelPurpose` for channels other than `phone`. File
+entries contain `name`, `mimeType`, `sizeBytes`, `sha256` and an absolute `path`.
+With `--store`, `listen` exits 1 before printing any message if the store it
+opened has another `storeId`. Pass the id your cursor came from, so that a cursor
+is never applied to a recreated store.
+`status` prints one JSON object with `storeId`, `latestSeq` (0 when empty),
+and `clients`, an array of `{pubkey,syncedSeq,rungSeq}`. It also works while
+the bridge is down, creating the store if necessary.
+Failures print one line to stderr and exit 1; usage errors exit 2.
+
+## Store
+
+`<HERMES_BRIDGE_DATA_ROOT>/channel/channel.db` (default `~/.hermes-bridge/data`),
+SQLite in WAL mode. Files are copied to `channel/files/<uuid>/<index>`
+before the row is inserted, so a visible message always has complete files.
+All channels share one `seq` and one cursor per reader.
+
+The first start of a version with channels adds the column
+`channel_message.channel` (default `phone`), an index and the table `channel`, in
+one transaction. Older versions ignore them, so old and new processes can use the
+store at the same time and a rollback needs no step. An older bridge or plugin
+treats the messages of all channels as one conversation.
+
+The app upgrades its own cache in the same way, but Android's WebView cannot open
+it with an older app version again. After an app downgrade, remove and add the
+bridge connection; the history then syncs from the store.
+Any file type is accepted, up to 256 MiB each and 20 per message. Ids are limited
+to 128 characters, `--from` to 64, file names to 255 bytes and text to 256 KiB.
+
+## Tools
+
+| Tool                  | Purpose                                           |
+| --------------------- | ------------------------------------------------- |
+| `hermes.channel.sync` | Messages with `seq > after`; registers the client |
+| `hermes.channel.send` | Store a message from the app, idempotent by `id`  |
+| `hermes.channel.file` | One range (at most 36 KiB) of one attachment      |
+| `hermes.channel.save` | Create, change, archive or restore a channel      |
+
+Every message has a `channel`. Sync also returns the channels changed after
+`channelsAfter` with their own cursor `channelsSeq`, and the app syncs until
+neither messages nor channels remain. An app without channels ignores these
+fields and shows everything in one list; it replies to `phone`. An app that gets
+no `channelsSeq` shows only Main and cannot create channels.
+
+Sync pages are capped by count and by bytes, so a reply stays within the
+transport limits. If `storeId` changes, the app starts again from 0.
+File reads echo `offsetBytes` and report the total attachment `sizeBytes`;
+advance by the decoded length of `contentBase64`. Lengths over 36 KiB are
+clamped. A read at the end returns an empty slice; an offset past it is an error.
+
+## Model
+
+A conversation belongs to the Hermes gateway, not to the bridge's own Hermes
+process, so `hermes.model.switch` does not reach it. The app's model button
+sends `/model <id> --provider <slug> --session` (or `--global`) as an ordinary
+channel message, and Hermes answers it.
+
+`hermes.channel.sync` adds `agents`, by channel id `{model?, provider?, busy}`
+(and `agent`, the same for `phone`, for older apps), which the bridge
+reads from Hermes' `state.db` (read only): the conversation's own override, else
+the default in `config.yaml`. An entry is absent until its conversation exists;
+the app then shows "Model" without a name. While `busy`, Hermes refuses the
+switch, and the app offers to send `/stop` first.
+
+## Doorbell
+
+When agent messages arrive, the bridge publishes one event per channel, for its
+newest message, to every client that has synced before: kind 1059, signed by the bridge,
+`["p", client]`, a 30-day `expiration`, and NIP-44 v2 content holding
+`HermesChannelDoorbell`, whose `channel` selects the notification to replace and
+the channel a tap opens. The bridge remembers the last seq rung per client and
+retries until a relay accepts it, including after a restart.
+
+Relay policy requires kind 1059; the usual app-data kinds are rejected. Real
+gift wraps have random authors, so `{kinds:[1059], authors:[bridge], #p:[client]}`
+matches doorbells only.
+
+The Android service receives the NIP-44 _conversation key_, never the private
+key. The NIP-44 MAC authenticates the bridge; `seq` stops replays.
+
+## Conversations and helpers
+
+The `hermex` plugin uses the channel id as the Hermes chat id, so the session key
+is `agent:main:hermex:dm:<id>`. All channels are conversations of the default
+profile: the main agent answers simple requests and hires helpers with Hermes'
+own tools (`delegate_task` for short work, kanban for long work), whose results
+return to the channel that asked. See `integrations/hermes-channel/README.md`.

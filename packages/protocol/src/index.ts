@@ -745,6 +745,14 @@ export const HERMES_MODELS_LIST_TOOL_NAME = "hermes.models.list";
 export const HERMES_PROFILE_UPDATE_TOOL_NAME = "hermes.profile.update";
 /** Switch the conversation's model for the next request (proxies config.set model). */
 export const HERMES_MODEL_SWITCH_TOOL_NAME = "hermes.model.switch";
+/** Switch the conversation's reasoning effort (proxies config.set reasoning). */
+export const HERMES_REASONING_SET_TOOL_NAME = "hermes.reasoning.set";
+/** Generate one or more images via a configured Routstr / OpenAI-compatible node. */
+export const HERMES_MEDIA_GENERATE_IMAGE_TOOL_NAME =
+  "hermes.media.generateImage";
+/** Generate a video via a configured routstr-rs node (async job with polling). */
+export const HERMES_MEDIA_GENERATE_VIDEO_TOOL_NAME =
+  "hermes.media.generateVideo";
 /** Canonicalize and validate an immutable cross-agent handoff snapshot. */
 export const HERMES_HANDOFF_PREVIEW_TOOL_NAME = "hermes.handoffs.preview";
 /** CEP-41 stream: persist and deliver a confirmed cross-agent handoff. */
@@ -831,6 +839,8 @@ export type HermesConversationContext = {
   provider?: string;
   /** The working directory currently pinned to this conversation. */
   cwd?: string;
+  /** Active reasoning effort level (e.g. "none", "low", "medium", "high", "max"). */
+  reasoningEffort?: string;
 };
 
 export type HermesConversationRef = {
@@ -1037,6 +1047,64 @@ export type HermesSetTitleResult = {
 // the next request in this conversation.
 // ---------------------------------------------------------------------------
 
+/** Canonical Hermes reasoning effort levels ("none" disables thinking). */
+export const HERMES_REASONING_EFFORT_LEVELS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+] as const;
+
+export type HermesReasoningEffort =
+  (typeof HERMES_REASONING_EFFORT_LEVELS)[number];
+
+/** Normalized image generation constraints advertised by a model. */
+export type HermesImageModelInfo = {
+  sizes?: string[];
+  qualities?: string[];
+  defaultSize?: string;
+  defaultQuality?: string;
+  maxImages?: number;
+};
+
+/** Normalized video generation constraints advertised by a routstr-rs video card. */
+export type HermesVideoModelInfo = {
+  durations?: number[];
+  resolutions?: string[];
+  aspectRatios?: string[];
+  sizes?: string[];
+  audio?: "none" | "optional" | "always";
+  quoteRequired?: boolean;
+};
+
+/** Per-model capability metadata normalized across Hermes, routstrd, and routstr-rs. */
+export type HermesModelCapabilities = {
+  fast?: boolean;
+  reasoning?: boolean;
+  /** Supported reasoning effort tiers when advertised by the provider. */
+  supportedEfforts?: string[];
+  /** Default reasoning effort when advertised. */
+  defaultEffort?: string;
+  /** True when reasoning cannot be turned off for this model. */
+  reasoningMandatory?: boolean;
+  /** True when the model can handle normal chat/text generation. */
+  chat?: boolean;
+  /** True when the model accepts image inputs (vision). */
+  vision?: boolean;
+  /** True when the model generates images (/v1/images/generations). */
+  imageGeneration?: boolean;
+  /** True when the model generates videos (/v1/videos). */
+  videoGeneration?: boolean;
+  inputModalities?: string[];
+  outputModalities?: string[];
+  image?: HermesImageModelInfo;
+  video?: HermesVideoModelInfo;
+};
+
 /** One provider row in the model picker, with its curated model list. */
 export type HermesModelProvider = {
   /** Stable provider slug (e.g. "openrouter", "anthropic", "custom:ollama"). */
@@ -1054,7 +1122,7 @@ export type HermesModelProvider = {
   /** Whether this is a user-defined custom endpoint. */
   isUserDefined?: boolean;
   /** Per-model capability hints, when available. */
-  capabilities?: Record<string, { fast?: boolean; reasoning?: boolean }>;
+  capabilities?: Record<string, HermesModelCapabilities>;
 };
 
 /** The full model picker payload — providers, current selection. */
@@ -1065,6 +1133,64 @@ export type HermesModelOptions = {
   model: string;
   /** The currently active provider slug. */
   provider: string;
+  /** Currently active reasoning effort level for this session/profile, if known. */
+  reasoningEffort?: string;
+};
+
+/** Result of updating the conversation's reasoning effort. */
+export type HermesReasoningSetResult = {
+  value: string;
+  scope: string;
+};
+
+/** Input for generating one or more images via a Routstr / OpenAI-compatible node. */
+export type HermesGenerateImageInput = {
+  prompt: string;
+  model: string;
+  /** Optional provider slug (e.g. "custom:Routstr (localhost:8008)"). */
+  provider?: string;
+  size?: string;
+  quality?: string;
+  n?: number;
+};
+
+/** Result of image generation — files are persisted in FileTransferRegistry. */
+export type HermesGenerateImageResult = {
+  model: string;
+  provider: string;
+  prompt: string;
+  files: FileTransferDescriptor[];
+  revisedPrompt?: string;
+  costMsats?: number;
+};
+
+/** Input for generating a video via a routstr-rs provider node. */
+export type HermesGenerateVideoInput = {
+  prompt: string;
+  model: string;
+  /** Optional provider slug (e.g. "custom:routstr-rs" or "routstr-video"). */
+  provider?: string;
+  seconds: number;
+  resolution?: string;
+  aspectRatio?: string;
+  size?: string;
+  audio?: boolean;
+  maxPriceMsat?: number;
+};
+
+/** Result of video generation — MP4 is persisted in FileTransferRegistry. */
+export type HermesGenerateVideoResult = {
+  jobId: string;
+  model: string;
+  provider: string;
+  prompt: string;
+  seconds: number;
+  resolution?: string;
+  aspectRatio?: string;
+  size?: string;
+  audio?: boolean;
+  chargedMsat?: number;
+  file: FileTransferDescriptor;
 };
 
 /** Result of switching the conversation's model. */
@@ -1168,6 +1294,8 @@ export type HermesActivityEvent =
       preview?: string;
       failureReason?: string;
     }
+  /** The agent channel has new messages; call `hermes.channel.sync`. */
+  | { type: "channel.updated"; seq: number }
   | { type: "keepalive"; ts: number };
 
 export function encodeHermesActivityEvent(event: HermesActivityEvent): string {
@@ -1181,6 +1309,145 @@ export function parseHermesActivityChunk(chunk: string): HermesActivityEvent[] {
     .filter(Boolean)
     .map((line) => JSON.parse(line) as HermesActivityEvent);
 }
+
+// ---------------------------------------------------------------------------
+// Agent channels — a durable, ordered inbox shared by local agents and the app,
+// divided into channels: topics, each with its own Hermes conversation.
+// Sync is cursor-based, so nothing depends on the phone being online. See
+// docs/agent-channel.md.
+// ---------------------------------------------------------------------------
+
+export const HERMES_CHANNEL_SYNC_TOOL_NAME = "hermes.channel.sync";
+export const HERMES_CHANNEL_SEND_TOOL_NAME = "hermes.channel.send";
+export const HERMES_CHANNEL_FILE_TOOL_NAME = "hermes.channel.file";
+export const HERMES_CHANNEL_SAVE_TOOL_NAME = "hermes.channel.save";
+
+/** The built-in channel, shown as "Main". It cannot be changed or archived. */
+export const HERMES_MAIN_CHANNEL_ID = "phone";
+/** Lower-case letters, digits and hyphens, at most 32 characters. */
+export const HERMES_CHANNEL_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const HERMES_CHANNEL_NAME_CHARS = 64;
+export const HERMES_CHANNEL_PURPOSE_CHARS = 500;
+
+/** An id made from the name; empty when the name has no usable letter. */
+export function hermesChannelId(name: string): string {
+  return name
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-/, "")
+    .slice(0, 32)
+    .replace(/-$/, "");
+}
+
+/** A topic with its own Hermes conversation; not an agent or a profile. */
+export type HermesChannel = {
+  id: string;
+  name: string;
+  /** One or two sentences the agent gets as context; may be empty. */
+  purpose: string;
+  createdAt: number;
+  createdBy: "user" | "agent";
+  /** Set while the channel is archived: the app cannot write; an agent's message restores it. */
+  archivedAt?: number;
+};
+
+export type HermesChannelFile = {
+  /** Original filename, for display and saving. */
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+};
+
+export type HermesChannelMessage = {
+  /** Strictly increasing within one `storeId`. */
+  seq: number;
+  /** Sender-chosen idempotency key. */
+  id: string;
+  from: "agent" | "client";
+  /** Channel id; absent on older bridges, which only have the main channel. */
+  channel?: string;
+  /** Display name of the sending agent, when it gave one. */
+  sender?: string;
+  /** Markdown; may be empty when files are attached. */
+  text: string;
+  /** Position in this array is the `index` for `hermes.channel.file`. */
+  files: HermesChannelFile[];
+  /** Epoch ms. */
+  at: number;
+};
+
+/** The Hermes gateway's own state for one channel's conversation. */
+export type HermesChannelAgent = {
+  /** Model and provider slug of the next turn; absent when not known. */
+  model?: string;
+  provider?: string;
+  /** A turn is running, so Hermes refuses `/model` until it ends or `/stop`. */
+  busy: boolean;
+};
+
+export type HermesChannelSyncResult = {
+  /** Changes when the store is recreated; the app must then sync from 0. */
+  storeId: string;
+  /** Messages with seq > after, ascending. */
+  messages: HermesChannelMessage[];
+  /** Highest seq in the store; keep syncing until the cursor reaches it. */
+  latestSeq: number;
+  /** State of the main channel. Absent when no Hermes gateway serves it. */
+  agent?: HermesChannelAgent;
+  /** State by channel id, for each conversation that exists. */
+  agents?: Record<string, HermesChannelAgent>;
+  /**
+   * Channels created or changed after the tool's `channelsAfter` argument, the
+   * last `channelsSeq`; sync again until there are none. Channels are never deleted.
+   */
+  channels?: HermesChannel[];
+  /** Cursor for `channels`; absent on bridges with the main channel only. */
+  channelsSeq?: number;
+};
+
+/** Creates the channel if the id is new, else changes the given fields. */
+export type HermesChannelSaveInput = {
+  id: string;
+  name?: string;
+  purpose?: string;
+  archived?: boolean;
+};
+
+export type HermesChannelSaveResult = { channel: HermesChannel };
+
+export type HermesChannelSendInput = {
+  id: string;
+  /** Default: the main channel. */
+  channel?: string;
+  text: string;
+  /** Ids of files already uploaded with contexcgi.fileTransfer.upload.*. */
+  fileIds?: string[];
+};
+
+export type HermesChannelSendResult = { message: HermesChannelMessage };
+
+export type HermesChannelFileRangeResult = {
+  offsetBytes: number;
+  sizeBytes: number;
+  contentBase64: string;
+};
+
+/**
+ * Decrypted body of the doorbell: a kind-1059 event signed by the bridge,
+ * p-tagged to the client, whose content is NIP-44 between those two keys.
+ */
+export type HermesChannelDoorbell = {
+  type: "hermex.channel";
+  storeId: string;
+  seq: number;
+  /** Channel id; absent on older bridges. */
+  channel?: string;
+  title: string;
+  body: string;
+};
 
 // ---------------------------------------------------------------------------
 // Hermes projects — ContextVM tools that list every project the agent has ever

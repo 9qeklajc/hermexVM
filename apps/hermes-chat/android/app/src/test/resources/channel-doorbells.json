@@ -1,0 +1,120 @@
+{
+  "bridgePubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+  "clientPubkey": "c1252a71c9e1e3253aca075f230742835deeb50e39c7bf2ca5ca28babc7aa29b",
+  "key": "a1fd7d7b2160bf9ff61255a835691fbd232c2235ad209ce0f36a8bca7c87302a",
+  "now": 1760000000,
+  "first": [
+    "EVENT",
+    "hermex-channel",
+    {
+      "kind": 1059,
+      "created_at": 1759999993,
+      "tags": [
+        [
+          "p",
+          "c1252a71c9e1e3253aca075f230742835deeb50e39c7bf2ca5ca28babc7aa29b"
+        ],
+        ["expiration", "1762591993"]
+      ],
+      "content": "AgcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHkZjXT7aOM+4JUWL1akilNwfHaNRk7i37RQqnY2WmExFbWkkOkE2CzyMmYTEtdjpGGxMimFnaHW8KfoWia+QaA0V5d2/Jz0IDJgu1cYJ1NLLvPjmRHVnVAlVD2PHkBHHCGuoxDbEBOy+JGr5b7u9gFRsfSQEJzekw+I9cNY69mj2/4GH+h8MKJeLePAefl+seeRQc6SoGqv4wEXkzWKD0GiHR",
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "id": "baaed29be22421926e4323738ba69a80dee3641fdeba9e425710acd902cfbf8d",
+      "sig": "96476c8fdaa60ba526dde98a8e0e98cacdb86ed433d77e7014849169079218bff4f9715c4f6fecdf5d1a9d91e923895a3dbbbb1623edda3ed7e76d0e010c5f5d"
+    }
+  ],
+  "missed": [
+    "EVENT",
+    "hermex-channel",
+    {
+      "kind": 1059,
+      "created_at": 1759999994,
+      "tags": [
+        [
+          "p",
+          "c1252a71c9e1e3253aca075f230742835deeb50e39c7bf2ca5ca28babc7aa29b"
+        ],
+        ["expiration", "1762591994"]
+      ],
+      "content": "AggICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI2Au3Kt1iSZevNWqw56M78YkBdRmU+wOrUV9WNeCPW1cAvqCmT8FKvLvuDLaVWXZpIIOSCl7w1B/Yi0HRA9M2ifHQkxs6KS5gvqLzmxd5Ubq5HVuBQWcMxGUz5zJO+92cBUpotYECQ05oY+sEs+GXUnExUE8g4vbkQyD6mYvLNIke8VcqFaBECV+72PR1TBvAMIYVd1QK/uIEC3O3+O3J4xuB",
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "id": "08081d8cd426480c19f804e159fe67ddf53f7ac39c29abe42e929b7e1b61090f",
+      "sig": "6ce20675b3b0f34c53ab307ff2587dd5e90d489096bbc8046a9e23891580b140ff62a9cf28bdb7d0121f9ce30a25ae3eb9369fc4f62132c346f666725b6847e9"
+    }
+  ],
+  "reset": [
+    "EVENT",
+    "hermex-channel",
+    {
+      "kind": 1059,
+      "created_at": 1759999998,
+      "tags": [
+        [
+          "p",
+          "c1252a71c9e1e3253aca075f230742835deeb50e39c7bf2ca5ca28babc7aa29b"
+        ],
+        ["expiration", "1762591998"]
+      ],
+      "content": "AgEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBLVrWUf9MKCeC0RNwcjvy3kybjHOG2vJIziuvoE9ZqzPgrbDxoyYOfWvRwTIB7xKhT+t7o85glGUxZrg21JjHioKnH7qMaVE54ra5BROmpJ4YjnoAHOuDPtOwmBOtCKIK0xBiu4ddYqpKqxa8arbhXD2muXr2JmOdPnikCCFTBY1atcRXeHR0+gK2TtK14r39gJerCerP6PnqGK6ghiDG5wVY",
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "id": "56deb8b5ff004d209850888798a4db40e69ef318086bebb12d1d93b48ae30f7f",
+      "sig": "bb2552ba741542844e5946832217fa2091340b7dc0fbaf644fd91a31f66094973028d5768a0af3951abae723296efb7b4213f707dcc030617a28de438a73812a"
+    }
+  ],
+  "invalid": [
+    "EVENT",
+    "hermex-channel",
+    {
+      "kind": 1059,
+      "created_at": 1759999998,
+      "tags": [
+        [
+          "p",
+          "c1252a71c9e1e3253aca075f230742835deeb50e39c7bf2ca5ca28babc7aa29b"
+        ],
+        ["expiration", "1762591998"]
+      ],
+      "content": "AgkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJGYYZsbRntQQyjAn2JeTvilxv8mtmoTLeilPqBZFcSSU9Dy6/RPLvr6RXOfvNcEGofNztwb3npKVehcRnvaW3Bjmajk0BSKH2FD18Nyvp6tVPVGrbZ09doQzjDlCgjCaN6OCAZx0IWPSqIMTG5AaJ6iOfliy3+H6fJgAGs2ZIyjEUbzQhDlU5gKeQ7BpaGjxWrl4W+VZC+Z6ULuycv+ILkqxs",
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "id": "dcdcb404623a1798d62e3b708f56ac3a9d372f7c38b2e9c4052078f2d492e266",
+      "sig": "eb55d778f3243e6a07a79ef30961034c8d4f1a4f6870d88d5206c3265ede47b26de02215051e3493a84dc981b99818658df6ddc1bd4b8b63ff24f957889557ec"
+    }
+  ],
+  "garden": [
+    "EVENT",
+    "hermex-channel",
+    {
+      "kind": 1059,
+      "created_at": 1759999994,
+      "tags": [
+        [
+          "p",
+          "c1252a71c9e1e3253aca075f230742835deeb50e39c7bf2ca5ca28babc7aa29b"
+        ],
+        ["expiration", "1762591994"]
+      ],
+      "content": "AnhPJzbYrxw4gxG4+zJq5gwfh0WaW+hXg8xc3KKA6+L8xzMI1ZqUK8xmBu9WyL7HIUIYRccTj5PAINBFJt1b5SRsXThlkFD4fjSfXu5gD5FQ9Tfi1m4su3bcReUgm21FikgbxnhK558tN2T1DupLU1F/T5BX3gOD4ikSNht7rVYsqAhozgQ0WjqzUoEdqvl6FWynMIvYyvw93PUATwhFWSqOEtwhbf1w3t9qyCljEqVHi1e7JnHrY/x6gjGGwRn7vmDa",
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "id": "08081d8cd426480c19f804e159fe67ddf53f7ac39c29abe42e929b7e1b61090f",
+      "sig": "6ce20675b3b0f34c53ab307ff2587dd5e90d489096bbc8046a9e23891580b140ff62a9cf28bdb7d0121f9ce30a25ae3eb9369fc4f62132c346f666725b6847e9"
+    }
+  ],
+  "gardenOlder": [
+    "EVENT",
+    "hermex-channel",
+    {
+      "kind": 1059,
+      "created_at": 1759999994,
+      "tags": [
+        [
+          "p",
+          "c1252a71c9e1e3253aca075f230742835deeb50e39c7bf2ca5ca28babc7aa29b"
+        ],
+        ["expiration", "1762591994"]
+      ],
+      "content": "Ao4RzO5vH2uoQJ86hwJgkW2LJ9UcwdEmcNDE3w+z8q8o8xeelpIhTwjRsSb9K4Fu7X0W0/o1swRlVOVeoLPu/jmvUcePG0Tuxj3DFAKaEDxCY23zuaTBdfsRbb1/yXRue8HcPEv+6+1HJYVYM1XCQDj0SSri5OltvdIYVPan69JQ6NHh9exDNm8DKW0qeyctWXoX8LoTWKnp3w9sXDrpgs1vephxTUYaHNEzXSnOyJlkZ2Nn19N7mnWd6wjydMQb/iS5",
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "id": "08081d8cd426480c19f804e159fe67ddf53f7ac39c29abe42e929b7e1b61090f",
+      "sig": "6ce20675b3b0f34c53ab307ff2587dd5e90d489096bbc8046a9e23891580b140ff62a9cf28bdb7d0121f9ce30a25ae3eb9369fc4f62132c346f666725b6847e9"
+    }
+  ]
+}

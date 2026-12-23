@@ -30,6 +30,11 @@ import {
   FileTransferRegistry,
   registerFileTransferTools,
 } from "@contexcgi/file-transfer";
+import type { RoutstrMediaConfig } from "./media.js";
+import { ActivityTracker } from "./activity.js";
+import { ChannelStore } from "./channel-store.js";
+import { registerChannelTools } from "./channel-tools.js";
+import { ChannelDoorbell } from "./channel-doorbell.js";
 
 export type HermesBridgeConfig = {
   /** Nostr secret key (hex) that identifies this bridge to clients. */
@@ -51,6 +56,8 @@ export type HermesBridgeConfig = {
   transcription?: WhisperTranscriptionConfig;
   /** Root directory for file transfer uploads. When set, file transfer tools are registered. */
   fileTransferRoot?: string;
+  /** Optional direct routstr-rs node URL + prepaid sk- key for image/video generation. */
+  routstrMedia?: RoutstrMediaConfig;
 };
 
 export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
@@ -92,12 +99,19 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
   const fileTransferRegistry = config.fileTransferRoot
     ? new FileTransferRegistry({ root: config.fileTransferRoot })
     : undefined;
+  const activity = new ActivityTracker();
   registerHermesTools(
     server,
     gateway,
-    { hermesHome: config.hermesHome, handoffStore, fileTransferRegistry },
+    {
+      hermesHome: config.hermesHome,
+      handoffStore,
+      fileTransferRegistry,
+      routstrMedia: config.routstrMedia,
+    },
     transcription,
     uploadBuffer,
+    activity,
   );
   registerRelayTools(
     server,
@@ -159,7 +173,29 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     injectClientPubkey: true,
   });
 
-  await server.connect(transport);
+  const channelStore = new ChannelStore(dataRoot, "bridge");
+  registerChannelTools(
+    server,
+    channelStore,
+    fileTransferRegistry,
+    config.hermesHome,
+  );
+  const doorbell = new ChannelDoorbell(
+    channelStore,
+    activity,
+    Buffer.from(config.privateKey, "hex"),
+    new Set(allowedPublicKeys),
+    (event, options) => relayPool.publish(event, options),
+  );
+  try {
+    await server.connect(transport);
+    await relayPool.watchDelivery(signer, publicKey);
+  } catch (error) {
+    doorbell.close();
+    await channelStore.close();
+    await relayPool.disconnect();
+    throw error;
+  }
   return {
     server,
     transport,
@@ -168,6 +204,9 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     relays,
     transcription,
     close: async () => {
+      doorbell.close();
+      // Drain while clients can still receive the replies to their sends.
+      await channelStore.close();
       await server.close();
       await gateway.stop();
       uploadBuffer.dispose();

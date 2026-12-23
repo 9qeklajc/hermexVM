@@ -14,7 +14,7 @@ const base: UiRouteCache = {
   version: 2,
   bridgeId,
   updatedAt: now,
-  route: { kind: "agents" },
+  route: { kind: "start" },
 };
 
 describe("UI route cache", () => {

@@ -68,3 +68,4 @@ yarn-error.log*
 # apps/camera holds only Capacitor sync output — no source to regenerate from
 /apps/camera/
 docs/research
+__pycache__/
