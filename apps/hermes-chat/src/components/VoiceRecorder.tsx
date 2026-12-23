@@ -124,11 +124,14 @@ export function VoiceRecorder({
   onTranscript,
   onBusyChange,
   disabled,
+  draftKey,
 }: {
   client: HermesChatClient;
   onTranscript: (transcript: string) => void;
   onBusyChange?: (busy: boolean) => void;
   disabled?: boolean;
+  /** Where a kept recording is stored; only the same key offers it again. */
+  draftKey?: string;
 }) {
   const [phase, setPhase] = useState<Phase>("checking");
   const [caps, setCaps] = useState<HermesTranscriptionCapabilities | null>(
@@ -215,7 +218,7 @@ export function VoiceRecorder({
           setPhase("unavailable");
           return;
         }
-        const recovered = await loadVoiceDraft().catch(() => null);
+        const recovered = await loadVoiceDraft(draftKey).catch(() => null);
         if (cancelled) return;
         if (recovered) {
           lastRecordingRef.current = recovered;
@@ -233,7 +236,7 @@ export function VoiceRecorder({
     return () => {
       cancelled = true;
     };
-  }, [client]);
+  }, [client, draftKey]);
 
   const busy = BUSY_PHASES.has(phase);
   useEffect(() => {
@@ -260,7 +263,7 @@ export function VoiceRecorder({
         );
         return;
       }
-      await saveVoiceDraft(recording).catch(() => undefined);
+      await saveVoiceDraft(recording, draftKey).catch(() => undefined);
       setUploadPercent(0);
       setPhase("uploading");
       const controller = new AbortController();
@@ -289,7 +292,7 @@ export function VoiceRecorder({
         if (!mountedRef.current) return;
         if (transcript.trim()) {
           lastRecordingRef.current = null;
-          await clearVoiceDraft().catch(() => undefined);
+          await clearVoiceDraft(draftKey).catch(() => undefined);
           onTranscript(transcript);
           setPhase("idle");
         } else {
@@ -316,7 +319,7 @@ export function VoiceRecorder({
           transcribeAbortRef.current = null;
       }
     },
-    [caps, client, onTranscript, failWith],
+    [caps, client, draftKey, onTranscript, failWith],
   );
 
   const beginRecording = useCallback(async () => {
@@ -326,7 +329,7 @@ export function VoiceRecorder({
     if (startingRef.current) return;
     startingRef.current = true;
     lastRecordingRef.current = null;
-    void clearVoiceDraft().catch(() => undefined);
+    void clearVoiceDraft(draftKey).catch(() => undefined);
     setPhase("requesting");
     setErrorMessage(null);
     try {
@@ -377,7 +380,7 @@ export function VoiceRecorder({
     } finally {
       startingRef.current = false;
     }
-  }, [caps, finishRecording, stopTimer, failWith]);
+  }, [caps, draftKey, finishRecording, stopTimer, failWith]);
 
   const stopRecording = () => handleRef.current?.stop();
   const cancelRecording = () => {
@@ -385,7 +388,7 @@ export function VoiceRecorder({
     handleRef.current?.cancel();
     handleRef.current = null;
     lastRecordingRef.current = null;
-    void clearVoiceDraft().catch(() => undefined);
+    void clearVoiceDraft(draftKey).catch(() => undefined);
     setPhase("idle");
   };
 
@@ -402,7 +405,7 @@ export function VoiceRecorder({
   // Give up on the kept recording entirely.
   const discardLastRecording = () => {
     lastRecordingRef.current = null;
-    void clearVoiceDraft().catch(() => undefined);
+    void clearVoiceDraft(draftKey).catch(() => undefined);
     setPhase("idle");
     setErrorMessage(null);
   };

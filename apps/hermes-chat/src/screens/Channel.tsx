@@ -4,6 +4,8 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
+  type ReactNode,
 } from "react";
 import { Capacitor } from "@capacitor/core";
 import { Share } from "@capacitor/share";
@@ -17,12 +19,26 @@ import {
   formatFileSize,
 } from "../components/AttachmentChips";
 import { ChannelSheet } from "../components/ChannelSheet";
+import {
+  ReplyPreview,
+  SendIcon,
+  SentReply,
+  useAutoGrow,
+  useVisualViewportTop,
+} from "../components/ComposerParts";
 import { FileUploader } from "../components/FileUploader";
 import { Markdown } from "../components/Markdown";
 import { MediaRenderer } from "../components/MediaRenderer";
+import { MessageActions, useMessagePress } from "../components/MessageActions";
 import { ModelPicker } from "../components/ModelPicker";
 import { EmptyState, Spinner, TopBar } from "../components/ui";
+import { VoiceRecorder } from "../components/VoiceRecorder";
 import { useChannel } from "../lib/channel-context";
+import {
+  updateChannelDraft,
+  useChannelDraft,
+  withoutSent,
+} from "../lib/channel-draft";
 import {
   cachedChannelFile,
   CHANNEL_AUTO_IMAGE_BYTES,
@@ -35,13 +51,22 @@ import {
   modelLabel,
   parseModelCommand,
   providerLabel,
+  readableText,
   recentSwitches,
   type ModelSwitch,
 } from "../lib/channel-model";
 import { channelNative, hasNativeChannel } from "../lib/channel-native";
 import { channelView, type ChannelConnection } from "../lib/channel";
 import type { FileTransferDescriptor } from "../lib/api";
+import {
+  formatReplyMessage,
+  parseReplyMessage,
+  type ReplyTarget,
+} from "../lib/chat";
+import { copyText } from "../lib/clipboard";
 import { useConnectionState } from "../lib/store";
+import { appendTranscript } from "../lib/voice";
+import { channelVoiceKey } from "../lib/voice-draft";
 
 function ChannelAttachment({
   file,
@@ -215,9 +240,17 @@ function ChannelAttachment({
   );
 }
 
-/** A sent message, with a model switch in words instead of its command. */
+/** A sent message; a model switch in words and a quote apart from the answer. */
 function ClientText({ text }: { text: string }) {
   const target = parseModelCommand(text);
+  const reply = target ? null : parseReplyMessage(text);
+  if (reply)
+    return (
+      <>
+        <SentReply author={reply.author} quote={reply.quote} />
+        {reply.message ? <Markdown text={reply.message} /> : null}
+      </>
+    );
   if (!target) return <Markdown text={text} />;
   return (
     <div className="channel-model-switch" title={text}>
@@ -226,6 +259,35 @@ function ClientText({ text }: { text: string }) {
         {providerLabel(target.provider)}
         {target.global ? " · also for new conversations" : ""}
       </span>
+    </div>
+  );
+}
+
+/** `message` is what its actions copy and quote. */
+function MessageBubble({
+  message,
+  side,
+  onOpen,
+  children,
+}: {
+  message: ReplyTarget;
+  side: "assistant" | "user";
+  onOpen: (message: ReplyTarget) => void;
+  children: ReactNode;
+}) {
+  const pressProps = useMessagePress({
+    ...message,
+    enabled: true,
+    onOpen: () => onOpen(message),
+  });
+  return (
+    // Not a button for screen readers: it holds text, players and buttons.
+    <div
+      className={`bubble-row ${side} message-pressable`}
+      {...pressProps}
+      role="group"
+    >
+      <article className={`bubble ${side}`}>{children}</article>
     </div>
   );
 }
@@ -251,8 +313,14 @@ export function ChannelScreen({ id }: { id: string }) {
   );
   const archived = Boolean(channel?.archivedAt);
   const canSend = online && Boolean(channel) && !archived;
-  const [text, setText] = useState("");
-  const [files, setFiles] = useState<FileTransferDescriptor[]>([]);
+  const draftKey = channelVoiceKey(namespace ?? "", id);
+  const draft = useChannelDraft(draftKey);
+  const { text, files, reply: replyTarget } = draft;
+  const composer = useRef<HTMLTextAreaElement>(null);
+  useAutoGrow(composer, text);
+  const visualViewportTop = useVisualViewportTop();
+  const [selected, setSelected] = useState<ReplyTarget | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
@@ -263,9 +331,27 @@ export function ChannelScreen({ id }: { id: string }) {
   const [atBottom, setAtBottom] = useState(true);
   const loadingFromBottom = useRef<number | null>(null);
   const onUploaded = useCallback(
-    (file: FileTransferDescriptor) => setFiles((current) => [...current, file]),
-    [],
+    (file: FileTransferDescriptor) => {
+      updateChannelDraft(draftKey, ({ files }) => ({
+        files: [...files, file],
+      }));
+      window.setTimeout(() => composer.current?.focus(), 0);
+    },
+    [draftKey],
   );
+  const onTranscript = useCallback(
+    (transcript: string) =>
+      updateChannelDraft(draftKey, ({ text }) => ({
+        text: appendTranscript(text, transcript),
+      })),
+    [draftKey],
+  );
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 2_000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   useEffect(() => {
     void engine?.view(id).catch(() => {});
@@ -300,16 +386,16 @@ export function ChannelScreen({ id }: { id: string }) {
   async function send() {
     if (!canSend || !engine || saving || (!text.trim() && !files.length))
       return;
+    follow.current = true;
     setSaving(true);
     setSaveError(null);
     try {
       await engine.enqueue(
         id,
-        text.trim(),
+        replyTarget ? formatReplyMessage(replyTarget, text) : text.trim(),
         files.map((file) => file.id),
       );
-      setText("");
-      setFiles([]);
+      updateChannelDraft(draftKey, (now) => withoutSent(now, draft));
     } catch (cause) {
       setSaveError(
         cause instanceof RangeError
@@ -319,6 +405,23 @@ export function ChannelScreen({ id }: { id: string }) {
     } finally {
       setSaving(false);
     }
+  }
+
+  function replyToSelected() {
+    updateChannelDraft(draftKey, () => ({ reply: selected }));
+    setSelected(null);
+    window.setTimeout(() => composer.current?.focus(), 0);
+  }
+
+  async function copySelected() {
+    if (!selected) return;
+    setSelected(null);
+    setNotice(
+      await copyText(selected.text).then(
+        () => "Copied",
+        () => "Could not copy",
+      ),
+    );
   }
 
   const blocked = blockedSwitch(view);
@@ -350,7 +453,14 @@ export function ChannelScreen({ id }: { id: string }) {
   }
 
   return (
-    <div className="screen chat-screen channel-screen">
+    <div
+      className="screen chat-screen channel-screen"
+      style={
+        {
+          "--chat-visual-viewport-top": `${visualViewportTop}px`,
+        } as CSSProperties
+      }
+    >
       <TopBar
         title={channel?.name ?? id}
         subtitle={
@@ -441,104 +551,132 @@ export function ChannelScreen({ id }: { id: string }) {
             {messages.map((message) => {
               const side = message.from === "agent" ? "assistant" : "user";
               return (
-                <div
-                  className={`bubble-row ${side}`}
+                <MessageBubble
                   key={`${state.cursor?.storeId}:${message.seq}`}
+                  side={side}
+                  message={{
+                    author:
+                      message.from === "agent"
+                        ? message.sender || "Agent"
+                        : "You",
+                    text: readableText({
+                      ...message,
+                      files: message.files.map(({ name }) => name),
+                    }),
+                  }}
+                  onOpen={setSelected}
                 >
-                  <article className={`bubble ${side}`}>
-                    {message.from === "agent" ? (
-                      <div className="channel-sender">
-                        {message.sender || "Agent"}
-                      </div>
-                    ) : null}
-                    {!message.text ? null : message.from === "client" ? (
-                      <ClientText text={message.text} />
-                    ) : (
-                      <Markdown text={message.text} />
-                    )}
-                    {namespace &&
-                      message.files.map((file, index) => (
-                        <ChannelAttachment
-                          key={index}
-                          file={file}
-                          index={index}
-                          messageId={message.id}
-                          connection={state.connection}
-                          namespace={namespace}
-                        />
-                      ))}
-                    {message.id === blocked ? (
-                      <button
-                        type="button"
-                        className="button secondary compact"
-                        disabled={!canSend}
-                        onClick={() => {
-                          const target = parseModelCommand(message.text);
-                          if (target)
-                            void switchModel(target, true).catch(() =>
-                              setSaveError(
-                                "Could not save the switch. Try again.",
-                              ),
-                            );
-                        }}
-                      >
-                        Stop current task and switch
-                      </button>
-                    ) : null}
-                    <time>{time.format(message.at)}</time>
-                  </article>
-                </div>
+                  {message.from === "agent" ? (
+                    <div className="channel-sender">
+                      {message.sender || "Agent"}
+                    </div>
+                  ) : null}
+                  {!message.text ? null : message.from === "client" ? (
+                    <ClientText text={message.text} />
+                  ) : (
+                    <Markdown text={message.text} />
+                  )}
+                  {namespace &&
+                    message.files.map((file, index) => (
+                      <ChannelAttachment
+                        key={index}
+                        file={file}
+                        index={index}
+                        messageId={message.id}
+                        connection={state.connection}
+                        namespace={namespace}
+                      />
+                    ))}
+                  {message.id === blocked ? (
+                    <button
+                      type="button"
+                      className="button secondary compact"
+                      disabled={!canSend}
+                      onClick={() => {
+                        const target = parseModelCommand(message.text);
+                        if (target)
+                          void switchModel(target, true).catch(() =>
+                            setSaveError(
+                              "Could not save the switch. Try again.",
+                            ),
+                          );
+                      }}
+                    >
+                      Stop current task and switch
+                    </button>
+                  ) : null}
+                  <time>{time.format(message.at)}</time>
+                </MessageBubble>
               );
             })}
             {replies.map((reply) => (
-              <div className="bubble-row user" key={reply.id}>
-                <article className="bubble user">
-                  {reply.text ? <ClientText text={reply.text} /> : null}
-                  {reply.fileIds?.length ? (
-                    <div>
-                      {reply.fileIds.length} attachment
-                      {reply.fileIds.length === 1 ? "" : "s"}
-                    </div>
-                  ) : null}
-                  {state.sending.has(reply.id) ? (
-                    <div role="status">Sending…</div>
-                  ) : (
-                    <div className="channel-file-actions" role="status">
-                      <span>
-                        {state.errors.get(reply.id) ?? "Send not confirmed"}
-                      </span>
-                      <button
-                        className="button secondary compact"
-                        disabled={!canSend}
-                        onClick={() => void engine?.retry(reply.id)}
-                      >
-                        Retry
-                      </button>
-                      <button
-                        type="button"
-                        className="button secondary compact"
-                        onClick={() =>
-                          void engine?.discard(reply.id).catch(() => {})
-                        }
-                      >
-                        Discard
-                      </button>
-                    </div>
-                  )}
-                </article>
-              </div>
+              <MessageBubble
+                key={reply.id}
+                side="user"
+                message={{
+                  author: "You",
+                  text: readableText({
+                    from: "client",
+                    text: reply.text,
+                    files: reply.fileIds?.length ?? 0,
+                  }),
+                }}
+                onOpen={setSelected}
+              >
+                {reply.text ? <ClientText text={reply.text} /> : null}
+                {reply.fileIds?.length ? (
+                  <div>
+                    {reply.fileIds.length} attachment
+                    {reply.fileIds.length === 1 ? "" : "s"}
+                  </div>
+                ) : null}
+                {state.sending.has(reply.id) ? (
+                  <div role="status">Sending…</div>
+                ) : (
+                  <div className="channel-file-actions" role="status">
+                    <span>
+                      {state.errors.get(reply.id) ?? "Send not confirmed"}
+                    </span>
+                    <button
+                      className="button secondary compact"
+                      disabled={!canSend}
+                      onClick={() => void engine?.retry(reply.id)}
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary compact"
+                      onClick={() =>
+                        void engine?.discard(reply.id).catch(() => {})
+                      }
+                    >
+                      Discard
+                    </button>
+                  </div>
+                )}
+              </MessageBubble>
             ))}
           </div>
         )}
       </div>
+      {replyTarget && !archived ? (
+        <ReplyPreview
+          target={replyTarget}
+          onCancel={() => updateChannelDraft(draftKey, () => ({ reply: null }))}
+        />
+      ) : null}
       <AttachmentChips
         files={files}
         onRemove={(index) =>
-          setFiles((current) =>
-            current.filter((_, position) => position !== index),
-          )
+          updateChannelDraft(draftKey, ({ files }) => ({
+            files: files.filter((_, position) => position !== index),
+          }))
         }
       />
+      <div className="channel-notice" role="status">
+        {notice ? <span>{notice}</span> : null}
+      </div>
       {saveError ? (
         <div className="channel-composer-error" role="alert">
           {saveError}
@@ -570,20 +708,34 @@ export function ChannelScreen({ id }: { id: string }) {
         >
           <div className="composer-field">
             <textarea
+              ref={composer}
+              enterKeyHint="enter"
               aria-label={`Message ${channel?.name ?? id}`}
               placeholder={client ? "Message…" : "Waiting for bridge…"}
               rows={1}
               value={text}
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) =>
+                updateChannelDraft(draftKey, () => ({
+                  text: event.target.value,
+                }))
+              }
               readOnly={saving}
             />
             {connected ? (
-              <FileUploader
-                client={connected}
-                waitForClient={waitForClient}
-                onUploaded={onUploaded}
-                disabled={!canSend || saving}
-              />
+              <>
+                <FileUploader
+                  client={connected}
+                  waitForClient={waitForClient}
+                  onUploaded={onUploaded}
+                  disabled={!canSend || saving}
+                />
+                <VoiceRecorder
+                  client={connected}
+                  disabled={!canSend}
+                  draftKey={draftKey}
+                  onTranscript={onTranscript}
+                />
+              </>
             ) : null}
           </div>
           <button
@@ -592,22 +744,22 @@ export function ChannelScreen({ id }: { id: string }) {
             disabled={!canSend || saving || (!text.trim() && !files.length)}
             aria-label="Send message"
           >
-            <svg
-              width="21"
-              height="21"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden
-            >
-              <path d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13" />
-            </svg>
+            <SendIcon />
           </button>
         </form>
       )}
+      {selected ? (
+        <MessageActions onClose={() => setSelected(null)}>
+          {archived ? null : (
+            <button type="button" onClick={replyToSelected}>
+              Reply
+            </button>
+          )}
+          <button type="button" onClick={() => void copySelected()}>
+            Copy
+          </button>
+        </MessageActions>
+      ) : null}
       {editing && engine && channel ? (
         <ChannelSheet
           channel={channel}
