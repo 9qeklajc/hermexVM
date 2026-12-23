@@ -590,6 +590,12 @@ export function mapGatewayEvent(
           : undefined,
       };
     }
+    case "request.cancel": {
+      const closedRequest = str(payload.id);
+      return payload.method === "clarify" && closedRequest
+        ? { type: "status", text: "working…", closedRequest }
+        : null;
+    }
     case "message.complete": {
       const failure =
         str(payload.failure_reason) ??
@@ -644,6 +650,7 @@ export function registerHermesTools(
   const handoffStore = config.handoffStore;
   const reservations = new TurnReservations();
   const releaseBySid = new Map<string, () => void>();
+  const answeredQuestions = new Set<string>();
   const handoffBySid = new Map<string, string>();
   const handoffTerminalWrites = new Map<string, Promise<void>>();
   const trackHandoffTerminalWrite = (
@@ -1812,11 +1819,36 @@ export function registerHermesTools(
       if (missing) return missing;
       const sid = live.get(agentId, chatId);
       if (!sid) return fail("no live turn for this chat");
-      await gateway.request("clarify.respond", {
-        session_id: sid,
-        request_id: requestId,
-        answer,
-      });
+      const [request, question] = requestId.split("/");
+      if (question) {
+        // Hermes lets a later answer replace an earlier one until the last
+        // question is answered; here the first one counts.
+        if (answeredQuestions.has(requestId))
+          return fail("this question is no longer open");
+        answeredQuestions.add(requestId);
+        const { status } = await gateway
+          .request<{ status?: string }>("clarify.lock", {
+            request_id: request,
+            question_id: question,
+            answer,
+          })
+          .catch((cause: unknown) => {
+            answeredQuestions.delete(requestId);
+            throw cause;
+          });
+        gateway.publish({
+          type: "request.cancel",
+          session_id: sid,
+          payload: { id: requestId, method: "clarify" },
+        });
+        if (status !== "ok") return fail("this question is no longer open");
+      } else {
+        await gateway.request("clarify.respond", {
+          session_id: sid,
+          request_id: requestId,
+          answer,
+        });
+      }
       return ok({ agentId, chatId, answer }, "clarify-answered");
     },
   );

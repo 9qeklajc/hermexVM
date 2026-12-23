@@ -26,6 +26,27 @@ export type GatewayConfig = {
   requestTimeoutMs?: number;
 };
 
+/** How Hermes asks the user: one JSON-RPC request with one or more questions. */
+type ClarifyQuestions = {
+  session_id?: string;
+  questions?: { qid?: string; question?: string; choices?: string[] | null }[];
+};
+
+/**
+ * One `clarify.request` event per question. Its id names the request and the
+ * question, as `clarify.lock` needs both.
+ */
+function clarifyEvents(frame: Record<string, unknown>): GatewayEventFrame[] {
+  if (frame.method !== "clarify" || typeof frame.id !== "string") return [];
+  const { session_id, questions = [] } = (frame.params ??
+    {}) as ClarifyQuestions;
+  return questions.map(({ qid, question, choices }) => ({
+    type: "clarify.request",
+    session_id,
+    payload: { request_id: `${frame.id as string}/${qid}`, question, choices },
+  }));
+}
+
 type Pending = {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -69,6 +90,17 @@ export class HermesGateway {
   onEvent(listener: (event: GatewayEventFrame) => void): () => void {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
+  }
+
+  /** Tell every subscriber, as if Hermes had sent this event. */
+  publish(event: GatewayEventFrame): void {
+    for (const listener of [...this.eventListeners]) {
+      try {
+        listener(event);
+      } catch (err) {
+        console.warn(`[hermes] event listener failed: ${String(err)}`);
+      }
+    }
   }
 
   async request<T>(
@@ -156,15 +188,10 @@ export class HermesGateway {
             console.log("[hermes] gateway ready");
             resolve();
           }
-          for (const listener of [...this.eventListeners]) {
-            try {
-              listener(params);
-            } catch (err) {
-              console.warn(`[hermes] event listener failed: ${String(err)}`);
-            }
-          }
+          this.publish(params);
           return;
         }
+        for (const event of clarifyEvents(frame)) this.publish(event);
         const id = typeof frame.id === "number" ? frame.id : null;
         if (id === null) return;
         const entry = this.pending.get(id);

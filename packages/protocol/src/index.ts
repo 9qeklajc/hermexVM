@@ -960,7 +960,16 @@ export type HermesChatEvent =
       created: boolean;
     }
   | { type: "thinking.delta"; text?: string }
-  | { type: "status"; text: string }
+  | {
+      type: "status";
+      text: string;
+      /**
+       * The question with this `requestId`, or whose id starts with it and a
+       * slash, was answered or withdrawn. Not an event type of its own, because
+       * older apps cannot take an unknown one.
+       */
+      closedRequest?: string;
+    }
   | { type: "message.delta"; text: string }
   /** A mid-turn assistant message (e.g. before a tool call). */
   | { type: "message.interim"; text: string }

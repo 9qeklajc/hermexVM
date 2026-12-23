@@ -715,6 +715,12 @@ def providers(plugin_home):
             COMPLETIONS.append(request)
             choice = {"index": 0, "finish_reason": "stop"}
             message = {"role": "assistant", "content": "SUMMARY OR ANSWER"}
+            if "ASK me" in str(request["messages"][-1].get("content")) and request.get("tools"):
+                call = {"name": "clarify", "arguments": json.dumps({"questions": [
+                    {"question": "Which city?", "choices": ["Berlin", "Hamburg"]}, {"question": "What name?"}]})}
+                message = {"role": "assistant", "content": None, "tool_calls": [
+                    {"index": 0, "id": "call-1", "type": "function", "function": call}]}
+                choice["finish_reason"] = "tool_calls"
             usage = {"prompt_tokens": 90_000, "completion_tokens": 5, "total_tokens": 90_005}
             base = {"id": "1", "created": 1, "model": request["model"]}
             if request.get("stream"):
@@ -1003,6 +1009,25 @@ def test_real_chat_context_and_compression(real_cli, providers, plugin_home):
     ]
 
 
+def test_real_chat_questions_are_answered_by_id_and_only_once(real_cli, providers, plugin_home):
+    """Hermes asks in an agent chat with a JSON-RPC request of its own; the bridge must show it and answer it."""
+    import gateway
+
+    result = subprocess.run(
+        ["node", "--disable-warning=ExperimentalWarning", str(Path(__file__).with_name("chat_clarify.mjs")),
+         str(_CLI.parent), str(Path(gateway.__file__).parents[1]), str(plugin_home)],
+        capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stderr[-4000:]
+    seen = json.loads(result.stdout)
+    assert [(q["question"], q.get("choices")) for q in seen["questions"]] == [
+        ("Which city?", ["Berlin (Recommended)", "Hamburg"]), ("What name?", None)]
+    assert seen["accepted"] == [True, False, True, False] and seen["closed"] == [0, 1]
+    assert seen["text"] == "SUMMARY OR ANSWER"
+    answered = json.loads(next(
+        m["content"] for request in COMPLETIONS for m in request["messages"] if m["role"] == "tool"))
+    assert [item["user_response"] for item in answered["responses"]] == ["Berlin", "Otter"]
+
+
 # --- Requests as cards. Hermes' own approval, confirmation and question code runs for real in the temporary home. ---
 
 SESSION = "agent:main:hermex:dm:phone"
@@ -1166,6 +1191,103 @@ def test_a_typed_word_answers_the_only_open_approval(cards, word, choice):
             assert card["answer"] == {"choices": [choice]} and len(cards.events) == 3
 
     asyncio.run(scenario())
+
+
+def spoken(text):
+    return f"🎙️ {text}"  # SPOKEN_MARK in apps/hermes-chat/src/lib/talk.ts.
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_no_spoken_word_matches_the_words_the_gateway_takes_as_approval(cards, monkeypatch, language):
+    """Hermes' own matching, past the plugin: a marked word approves and confirms nothing in either language."""
+    from agent.i18n import reset_language_cache
+    from gateway.config import GatewayConfig
+    from gateway.platforms.base import MessageEvent
+    from gateway.run import GatewayRunner
+    from tools import slash_confirm
+    from tools.approval import list_gateway_approvals
+
+    ran = []
+
+    async def handler(choice):
+        ran.append(choice)
+
+    async def scenario():
+        async with cards:
+            runner = GatewayRunner(GatewayConfig())
+            monkeypatch.setattr(runner, "_delivery_adapter_for", lambda source: None)
+            event = lambda text: MessageEvent(  # noqa: E731
+                text=text, source=cards.adapter._phone_source("phone"), allow_gateway_control=True)
+            wait = cards.approval("rm x")
+            await cards.card("rm x", "open")
+            words = {*runner._plaintext_approval_words(), *runner._slash_confirm_text_choices(),
+                     "ja", "yes.", "Yes", "/approve", "/approve always", "/always", "/yes"}
+            assert {"yes", "ok", "always"} <= words
+            for word in words:
+                assert not await runner._route_plaintext_approval_while_busy(event(spoken(word)), SESSION), word
+                assert event(spoken(word)).get_command() is None, word
+            assert len(list_gateway_approvals(SESSION)) == 1 and not wait.done()
+            # The same code does take the bare word, so the test above means something.
+            took = await runner._route_plaintext_approval_while_busy(event("no"), SESSION)
+            assert took and (await asyncio.wait_for(wait, 5))["choice"] == "deny"
+
+            slash_confirm.register(SESSION, "1", "reload-mcp", handler)
+            for word in words:
+                assert await runner._hm_slash_confirm_reply(event(spoken(word)), SESSION) is None, word
+            assert ran == [] and slash_confirm.get_pending(SESSION)
+            await runner._hm_slash_confirm_reply(event("cancel"), SESSION)
+            assert ran == ["cancel"]
+
+    monkeypatch.setenv("HERMES_LANGUAGE", language)
+    reset_language_cache()
+    asyncio.run(scenario())
+
+
+def test_the_mark_does_not_protect_a_question_so_the_app_must_hold_messages(cards):
+    """Any text answers an open question without choices. Talk therefore never sends while a request is open."""
+    from tools.clarify_gateway import get_pending, resolve_text_response_for_session
+
+    async def scenario():
+        async with cards:
+            wait = await cards.clarify("Which?", ["Yes", "No"])
+            assert not resolve_text_response_for_session(SESSION, spoken("yes")) and get_pending("q1")
+            await cards.tap(await cards.card("Which?", "open"), "1")
+            assert await wait == "No"
+            wait = await cards.clarify("Name?", None, name="q2")
+            assert resolve_text_response_for_session(SESSION, spoken("something else")) and await wait
+
+    asyncio.run(scenario())
+
+
+def test_each_card_counts_down_what_hermes_really_waits(hermex, real_cli, plugin_home, tmp_path):
+    """An approval follows approvals.timeout, a question agent.clarify_timeout; a confirmation is fixed at 300 s."""
+    from tools import slash_confirm
+
+    path = plugin_home / "config.yaml"
+    before = path.read_text()
+    hermex.cursor.unlink(missing_ok=True)
+
+    async def scenario():
+        async with Cards(hermex, tmp_path / "bridge") as cards:
+            async def seconds(body):
+                card = await cards.card(body, "open")
+                return round((card["expiresAt"] - card["openedAt"]) / 1000, -1)
+
+            found = []
+            for number, (approval, question) in enumerate([(300, 600), (120, 900)]):
+                path.write_text(yaml.safe_dump({**yaml.safe_load(before), "approvals": {"timeout": approval},
+                                                "agent": {"clarify_timeout": question}}))
+                cards.approval(f"rm {number}")
+                await cards.clarify(f"Which {number}?", None, name=f"t{number}")
+                slash_confirm.register(SESSION, f"c{number}", "reload-mcp", None)
+                await cards.adapter.send_slash_confirm("phone", "/reload-mcp", f"Sure {number}?", SESSION, f"c{number}")
+                found.append([await seconds(body) for body in (f"rm {number}", f"Which {number}?", f"Sure {number}?")])
+            assert found == [[300, 600, 300], [120, 900, 300]]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        path.write_text(before)
 
 
 def test_a_word_written_before_the_request_does_not_answer_it(cards):

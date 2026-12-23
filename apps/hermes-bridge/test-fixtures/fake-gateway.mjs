@@ -190,6 +190,21 @@ rl.on("line", (line) => {
         return;
       }
       ok(id, { ok: true });
+      if (params.text === "ASK") {
+        // A question is a request of its own, not an event.
+        send({
+          ...{ jsonrpc: "2.0", id: "srq-1", method: "clarify" },
+          params: {
+            session_id: sid,
+            questions: [
+              { qid: "q0", question: "Which?", choices: ["A", "B"] },
+              { qid: "q1", question: "Name?", choices: null },
+            ],
+          },
+        });
+        event("request.cancel", sid, { id: "srq-1", method: "clarify" });
+        return;
+      }
       // Surface the session model (when one was switched) so tests can
       // confirm a model override reached the gateway before the turn started.
       const model = sessionModels.get(sid)?.model || "";

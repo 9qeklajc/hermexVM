@@ -53,6 +53,8 @@ export type ChatItem =
       requestId: string;
       choices: string[];
       resolved?: string;
+      /** Answered elsewhere, out of time or withdrawn. */
+      closed?: boolean;
     }
   | { kind: "error"; id: string; text: string };
 
@@ -244,7 +246,19 @@ export function applyEvent(
     }
 
     case "status": {
-      return { ...state, activity: event.text };
+      const { text, closedRequest: closed } = event;
+      if (!closed) return { ...state, activity: text };
+      const isClosed = (id: string) =>
+        id === closed || id.startsWith(`${closed}/`);
+      return {
+        ...state,
+        items: items.map((item) =>
+          item.kind === "clarify" && isClosed(item.requestId)
+            ? { ...item, closed: true }
+            : item,
+        ),
+        activity: text,
+      };
     }
 
     case "message.delta": {
