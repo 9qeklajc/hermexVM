@@ -308,6 +308,37 @@ async function main(): Promise<void> {
     assert((after.used ?? 0) < (before.used ?? 0), "context got smaller");
     console.log("✓ context read, compressed, and read again");
 
+    // Two commands wait for approval; the younger one is answered first.
+    const { events: approvalEvents, result: approvalResult } =
+      await client.sendMessage({ agentId: "coder", text: "RUN" });
+    const approvals: Extract<HermesChatEvent, { type: "approval.request" }>[] =
+      [];
+    const outcomes: unknown[] = [];
+    let approvalChat = "";
+    for await (const event of approvalEvents) {
+      if (event.type === "chat.started") approvalChat = event.chatId;
+      if (event.type === "status" && event.outcome)
+        outcomes.push(event.outcome);
+      if (event.type !== "approval.request") continue;
+      approvals.push(event);
+      if (approvals.length < 2) continue;
+      const [first, second] = approvals.map(({ requestId }) => requestId!);
+      const tap = (id: string, choice: "once" | "deny") =>
+        client.approve("coder", approvalChat, id, choice).then(
+          () => true,
+          () => false,
+        );
+      assert(await tap(second!, "once"), "the tapped approval was answered");
+      assert(!(await tap(second!, "once")), "a second tap was refused");
+      assert(await tap(first!, "deny"), "the other one was still open");
+    }
+    assert(
+      (await approvalResult).text === "second: once. first: deny." &&
+        outcomes.join() === "once,deny",
+      "each approval got its own answer",
+    );
+    console.log("✓ two approvals in a chat answered by their ids, once");
+
     // 4. Transcript + chat listing
     const history = await client.chatHistory("coder", "20260725_090000_aaaaaa");
     assert(history.messages.length === 2, "history read");

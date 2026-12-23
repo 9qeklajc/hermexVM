@@ -721,6 +721,13 @@ def providers(plugin_home):
                 message = {"role": "assistant", "content": None, "tool_calls": [
                     {"index": 0, "id": "call-1", "type": "function", "function": call}]}
                 choice["finish_reason"] = "tool_calls"
+            said = request["messages"][-1]
+            if said["role"] == "user" and str(said["content"]).startswith("RUN [") and request.get("tools"):
+                message = {"role": "assistant", "content": None, "tool_calls": [
+                    {"index": n, "id": f"run-{n}", "type": "function",
+                     "function": {"name": "terminal", "arguments": json.dumps({"command": command})}}
+                    for n, command in enumerate(json.JSONDecoder().raw_decode(said["content"][4:])[0])]}
+                choice["finish_reason"] = "tool_calls"
             usage = {"prompt_tokens": 90_000, "completion_tokens": 5, "total_tokens": 90_005}
             base = {"id": "1", "created": 1, "model": request["model"]}
             if request.get("stream"):
@@ -1026,6 +1033,33 @@ def test_real_chat_questions_are_answered_by_id_and_only_once(real_cli, provider
     answered = json.loads(next(
         m["content"] for request in COMPLETIONS for m in request["messages"] if m["role"] == "tool"))
     assert [item["user_response"] for item in answered["responses"]] == ["Berlin", "Otter"]
+
+
+def test_real_chat_approvals_need_a_tap_on_exactly_that_request(real_cli, providers, plugin_home, tmp_path):
+    """A real Hermes process that really deletes folders, or not. Voice is tried on every way there is."""
+    import gateway
+
+    providers.write_text(yaml.safe_dump({**yaml.safe_load(providers.read_text()),
+                                         "approvals": {"mode": "manual", "timeout": 60}}))
+    box = tmp_path / "box"
+    box.mkdir()
+    result = subprocess.run(
+        ["node", "--disable-warning=ExperimentalWarning", str(Path(__file__).with_name("chat_approval.mjs")),
+         str(_CLI.parent), str(Path(gateway.__file__).parents[1]), str(plugin_home), str(box), spoken("")],
+        capture_output=True, text=True, timeout=240)
+    assert result.returncode == 0, result.stderr[-4000:]
+    seen = json.loads(result.stdout)
+    assert seen["card"]["command"] == f"rm -rf {box}/a" and seen["card"]["description"]
+    assert seen["card"]["choices"] == ["once", "session", "always", "deny"] and seen["card"]["secondsLeft"] == 60
+
+    assert not any(seen["voice"]) and seen["openAfterVoice"] == "open"
+    assert seen["pastBridge"] in ("open", "closed") and seen["keptAfterVoice"] == ["voice", "a", "b", "c"]
+
+    assert seen["taps"] == [False, False, False, True, False, True, True]
+    assert seen["joined"] == [True] and seen["keptWhileOpen"] == ["a", "b", "c"]
+    assert seen["outcomes"] == ["once", "deny", "once"] and seen["kept"] == ["b"]
+    assert seen["late"] == ["closed", "expired", False, False, False]
+    assert seen["keptAtEnd"] == ["b", "stopped", "late", "voice"]
 
 
 # --- Requests as cards. Hermes' own approval, confirmation and question code runs for real in the temporary home. ---
