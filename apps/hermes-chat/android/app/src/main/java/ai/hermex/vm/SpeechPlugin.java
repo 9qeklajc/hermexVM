@@ -20,7 +20,6 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -274,7 +273,7 @@ public class SpeechPlugin extends Plugin {
             try {
                 player.setDataSource(clip);
                 player.prepareAsync();
-            } catch (IOException | RuntimeException unreadable) {
+            } catch (RuntimeException unreadable) {
                 finish("error");
                 return;
             }
