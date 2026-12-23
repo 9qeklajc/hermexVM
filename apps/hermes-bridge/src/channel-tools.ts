@@ -3,11 +3,13 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { FileTransferRegistry } from "@contexcgi/file-transfer";
 import {
   HERMES_CHANNEL_FILE_TOOL_NAME,
+  HERMES_CHANNEL_SAVE_TOOL_NAME,
   HERMES_CHANNEL_SEND_TOOL_NAME,
   HERMES_CHANNEL_SYNC_TOOL_NAME,
+  HERMES_MAIN_CHANNEL_ID,
 } from "@contexcgi/protocol";
 import { z } from "zod";
-import { readChannelAgent } from "./channel-agent.js";
+import { readChannelAgents } from "./channel-agent.js";
 import type { ChannelStore } from "./channel-store.js";
 
 function requireClientPubkey(extra: {
@@ -34,10 +36,11 @@ export function registerChannelTools(
     HERMES_CHANNEL_SYNC_TOOL_NAME,
     {
       description:
-        "Read agent channel messages after a sequence cursor and register this client for doorbells.",
+        "Read agent channel messages and changed channels after their cursors and register this client for doorbells.",
       inputSchema: {
         after: z.number().int().nonnegative(),
         limit: z.number().int().positive().default(50),
+        channelsAfter: z.number().int().nonnegative().default(0),
       },
     },
     async (args, extra) => {
@@ -45,10 +48,12 @@ export function registerChannelTools(
         requireClientPubkey(extra),
         args.after,
         args.limit,
+        args.channelsAfter,
       );
       // Read after the messages: a confirmation never arrives with old state.
-      const agent = hermesHome ? readChannelAgent(hermesHome) : undefined;
-      return structured({ ...page, ...(agent ? { agent } : {}) });
+      const agents = hermesHome ? readChannelAgents(hermesHome) : {};
+      const agent = agents[HERMES_MAIN_CHANNEL_ID];
+      return structured({ ...page, agents, ...(agent ? { agent } : {}) });
     },
   );
   server.registerTool(
@@ -58,14 +63,15 @@ export function registerChannelTools(
         "Send a client reply to the local agent channel; repeated ids return the original message.",
       inputSchema: {
         id: z.string().min(1),
+        channel: z.string().optional(),
         text: z.string(),
         fileIds: z.array(z.string().min(1)).optional(),
       },
     },
-    async ({ id, text, fileIds }, extra) => {
+    async ({ id, channel, text, fileIds }, extra) => {
       const pubkey = requireClientPubkey(extra);
       const message = await store.send(
-        { id, text, from: "client", clientPubkey: pubkey },
+        { id, channel, text, from: "client", clientPubkey: pubkey },
         async () => {
           const sources = [];
           for (const fileId of fileIds ?? []) {
@@ -88,6 +94,23 @@ export function registerChannelTools(
         },
       );
       return structured({ message });
+    },
+  );
+  server.registerTool(
+    HERMES_CHANNEL_SAVE_TOOL_NAME,
+    {
+      description:
+        "Create a channel if the id is new, else change its name, purpose or archived state.",
+      inputSchema: {
+        id: z.string(),
+        name: z.string().optional(),
+        purpose: z.string().optional(),
+        archived: z.boolean().optional(),
+      },
+    },
+    async (args, extra) => {
+      requireClientPubkey(extra);
+      return structured({ channel: await store.saveChannel(args) });
     },
   );
   server.registerTool(

@@ -218,7 +218,7 @@ async function main(): Promise<void> {
     assert.deepEqual((await status()).clients, []);
     await within("client connect", client.connect());
     connected = true;
-    const offline = await within("offline sync", client.syncChannel(0, 100));
+    const offline = await within("offline sync", client.syncChannel(0, 0, 100));
     assert.equal(offline.latestSeq, 50);
     assert.deepEqual(
       offline.messages.map(({ seq, text }) => [seq, text]),
@@ -399,6 +399,7 @@ async function main(): Promise<void> {
       type: "hermex.channel",
       storeId: offline.storeId,
       seq: newest.seq,
+      channel: "phone",
       title: "smoke builder",
       body: "🦦".repeat(200),
     });
@@ -410,6 +411,58 @@ async function main(): Promise<void> {
     await client.ping(); // The transport ignored the non-ContextVM kind-1059 event.
     console.log(
       "✓ newest signed doorbell stored and decrypted; ContextVM still responds",
+    );
+
+    // A second channel, made in the app and used from both sides.
+    const before = await client.syncChannel(reply.message.seq);
+    assert.deepEqual(
+      before.channels?.map(({ id, name }) => [id, name]),
+      [["phone", "Main"]],
+    );
+    const { channel: garden } = await client.saveChannel({
+      id: "garden",
+      name: "Garden",
+      purpose: "Plan the garden.",
+    });
+    const answer = await send("water it", "--channel", "garden");
+    await client.sendChannelMessage({
+      id: "smoke-garden",
+      channel: "garden",
+      text: "thanks",
+    });
+    const second = await until(
+      "second channel seen by hermex listen",
+      () => listener?.stdout().split("\n")[1] || undefined,
+    );
+    assert.partialDeepStrictEqual(JSON.parse(second), {
+      channel: "garden",
+      channelName: "Garden",
+      channelPurpose: "Plan the garden.",
+      text: "thanks",
+    });
+    const after = await client.syncChannel(
+      reply.message.seq,
+      before.channelsSeq,
+    );
+    assert.deepEqual(after.channels, [garden]);
+    assert.deepEqual(
+      after.messages.map(({ channel, text }) => [channel, text]),
+      [
+        ["garden", "water it"],
+        ["garden", "thanks"],
+      ],
+    );
+    await until("doorbell of the second channel", async () =>
+      (await status()).clients[0]?.rungSeq === answer.seq ? true : undefined,
+    );
+    await cli("channel", "archive", "garden");
+    await assert.rejects(send("too late", "--channel", "garden"), /archived/);
+    await assert.rejects(
+      client.sendChannelMessage({ id: "late", channel: "garden", text: "x" }),
+      /archived/,
+    );
+    console.log(
+      "✓ second channel created, used from both sides, rung and archived",
     );
     console.log("SMOKE CHANNEL OK");
   } catch (error) {

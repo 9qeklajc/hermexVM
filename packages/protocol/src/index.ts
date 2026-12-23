@@ -1329,6 +1329,18 @@ export const HERMES_CHANNEL_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const HERMES_CHANNEL_NAME_CHARS = 64;
 export const HERMES_CHANNEL_PURPOSE_CHARS = 500;
 
+/** An id made from the name; empty when the name has no usable letter. */
+export function hermesChannelId(name: string): string {
+  return name
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-/, "")
+    .slice(0, 32)
+    .replace(/-$/, "");
+}
+
 /** A topic with its own Hermes conversation; not an agent or a profile. */
 export type HermesChannel = {
   id: string;
@@ -1376,13 +1388,6 @@ export type HermesChannelAgent = {
   busy: boolean;
 };
 
-export type HermesChannelSyncInput = {
-  after: number;
-  limit?: number;
-  /** The last `channelsSeq`, 0 at first. */
-  channelsAfter?: number;
-};
-
 export type HermesChannelSyncResult = {
   /** Changes when the store is recreated; the app must then sync from 0. */
   storeId: string;
@@ -1395,8 +1400,8 @@ export type HermesChannelSyncResult = {
   /** State by channel id, for each conversation that exists. */
   agents?: Record<string, HermesChannelAgent>;
   /**
-   * Channels created or changed after `channelsAfter`; sync again until there
-   * are none. Channels are never deleted.
+   * Channels created or changed after the tool's `channelsAfter` argument, the
+   * last `channelsSeq`; sync again until there are none. Channels are never deleted.
    */
   channels?: HermesChannel[];
   /** Cursor for `channels`; absent on bridges with the main channel only. */

@@ -3,9 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { readChannelAgent } from "./channel-agent.js";
+import { readChannelAgents } from "./channel-agent.js";
 
 let home: string;
+const readChannelAgent = (path: string) => readChannelAgents(path).phone;
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), "hermex-channel-agent-"));
 });
@@ -44,6 +45,17 @@ it("prefers the conversation's override over the profile default", async () => {
     busy: true,
     model: "claude-opus-5-6",
     provider: "custom:claude-bridge",
+  });
+});
+
+it("keeps the conversations of the channels apart", async () => {
+  await config("model: default-model\n");
+  route({ model_override: { model: "main-model", provider: "p" } });
+  route({ active_turn_token: "turn" }, "agent:main:hermex:dm:home-office");
+  route({}, "agent:main:telegram:dm:home-office");
+  expect(readChannelAgents(home)).toEqual({
+    phone: { busy: false, model: "main-model", provider: "p" },
+    "home-office": { busy: true, model: "default-model" },
   });
 });
 
