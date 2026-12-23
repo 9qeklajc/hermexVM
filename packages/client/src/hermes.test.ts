@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { HermesChatClient, HermesTranscriptionError } from "./hermes.js";
+import {
+  HermesChatClient,
+  HermesSpeechError,
+  HermesTranscriptionError,
+} from "./hermes.js";
 
 type ToolCallParams = { name: string; arguments: Record<string, unknown> };
 type FakeCallTool = (
@@ -959,5 +963,85 @@ describe("HermesChatClient explicit close", () => {
     ]);
     expect(createConnection).not.toHaveBeenCalled();
     await expect(client.connect()).rejects.toThrow("Hermes client is closed");
+  });
+});
+
+describe("HermesChatClient speech output", () => {
+  const input = { text: "Hallo.", lang: "de", voice: "matilde" };
+
+  it("treats a bridge without the tool as a bridge without voices", async () => {
+    const client = clientWithFakeCallTool(async () => ({
+      isError: true,
+      content: [
+        { type: "text", text: "Unknown tool: hermes.speech.capabilities" },
+      ],
+    }));
+    await expect(client.speechCapabilities()).resolves.toMatchObject({
+      available: false,
+      voices: [],
+    });
+  });
+
+  it("does not take a lost connection for an old bridge", async () => {
+    const client = clientWithFakeCallTool(async () => {
+      throw new Error("MCP error -32000: Connection closed");
+    });
+    await expect(client.speechCapabilities()).rejects.toThrow("-32000");
+  });
+
+  it("returns the audio and passes the signal on", async () => {
+    const callTool = vi.fn<FakeCallTool>(async () => ({
+      structuredContent: {
+        status: "ok",
+        requestId: "x",
+        mimeType: "audio/ogg",
+        contentBase64: "T2dn",
+        durationSeconds: 1.5,
+      },
+    }));
+    const { signal } = new AbortController();
+    await expect(
+      clientWithFakeCallTool(callTool).synthesizeSpeech(input, { signal }),
+    ).resolves.toEqual({ contentBase64: "T2dn", durationSeconds: 1.5 });
+    expect(callTool.mock.calls[0]).toEqual([
+      {
+        name: "hermes.speech.synthesize",
+        arguments: { ...input, requestId: expect.any(String) },
+      },
+      undefined,
+      { signal },
+    ]);
+  });
+
+  it("tells the bridge to stop when the caller stops", async () => {
+    const callTool = vi.fn<FakeCallTool>(async ({ name }) => {
+      if (name === "hermes.speech.cancel") return { structuredContent: {} };
+      throw new DOMException("Aborted", "AbortError");
+    });
+    await expect(
+      clientWithFakeCallTool(callTool).synthesizeSpeech(input),
+    ).rejects.toThrow("Aborted");
+    const [spoken, cancelled] = callTool.mock.calls.map(([params]) => params);
+    expect(cancelled).toEqual({
+      name: "hermes.speech.cancel",
+      arguments: { requestId: spoken!.arguments.requestId },
+    });
+  });
+
+  it("throws the code of the bridge and does not try again", async () => {
+    const callTool = vi.fn<FakeCallTool>(async () => ({
+      structuredContent: {
+        status: "error",
+        code: "BUSY",
+        message: "busy",
+        retryable: true,
+      },
+    }));
+    const error = await clientWithFakeCallTool(callTool)
+      .synthesizeSpeech(input)
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(HermesSpeechError);
+    expect(error).toMatchObject({ code: "BUSY", retryable: true });
+    expect(callTool).toHaveBeenCalledTimes(1);
   });
 });

@@ -273,6 +273,14 @@ Do not set `HERMES_WHISPER_SERVICE_URL` in local mode. Restart the bridge and re
 
 Safety bounds are strict: 64 KiB–8 MiB audio, 1–60 seconds, and a 15–300 second processing timeout. Invalid values stop bridge startup rather than silently weakening policy.
 
+## Natural voice for replies (optional)
+
+The app reads replies aloud with the phone's own voice. With the small speech service in [`integrations/hermes-speech`](integrations/hermes-speech/README.md) on the bridge's machine, it uses a natural voice for German and English instead, and falls back to the phone's voice whenever the service does not answer in time. The model is not part of this repository and has [use restrictions](integrations/hermes-speech/NOTICE.md).
+
+```dotenv
+HERMES_SPEECH_SERVICE_URL=http://127.0.0.1:8021
+```
+
 ## App build-time defaults
 
 These `.env` values are optional and non-secret. They make a deployment-specific build prefill the Connect screen:

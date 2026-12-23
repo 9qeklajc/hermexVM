@@ -7,6 +7,7 @@
 - A gauge in channels and chats shows how full the agent's context is. Its sheet summarises older messages ("Tidy up") or starts fresh, using Hermes' own commands.
 - Several channels: topics with a name, a purpose and their own Hermes conversation, created in the app or with `hermex channel create`. The app starts at the channels; Hermes profiles have their own Agents section.
 - Channels have the composer and message actions of the agent chat: record a voice message, long-press any message to copy or reply, and keep an unsent draft per channel until the app closes. Upload and recording notices no longer leave a narrow screen on the left, in both chats.
+- Replies can be read aloud with a natural voice for German and English from an optional speech service on the bridge's machine. The phone's voice takes over when the service is missing or slow. See `integrations/hermes-speech`.
 
 ## [0.1.4]
 

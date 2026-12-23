@@ -1269,6 +1269,66 @@ export type HermesTranscribeFileRequest = {
 export type HermesTranscribeFileResult = PaperclipTranscribeAudioResult;
 
 // ---------------------------------------------------------------------------
+// Hermes speech output — the bridge passes one sentence at a time to a speech
+// service on its own machine. A failure is an ordinary result with a code, so
+// the app can fall back to the phone's voice.
+// ---------------------------------------------------------------------------
+
+export const HERMES_SPEECH_CAPABILITIES_TOOL_NAME =
+  "hermes.speech.capabilities";
+export const HERMES_SPEECH_SYNTHESIZE_TOOL_NAME = "hermes.speech.synthesize";
+/** Over ContextVM, MCP's own cancel message does not find the request. */
+export const HERMES_SPEECH_CANCEL_TOOL_NAME = "hermes.speech.cancel";
+
+export type HermesSpeechVoice = {
+  id: string;
+  name: string;
+  /** ISO 639-1 codes. */
+  languages: string[];
+};
+
+export type HermesSpeechCapabilities = {
+  available: boolean;
+  voices: HermesSpeechVoice[];
+  /** Longest text of one request. */
+  maxChars: number;
+  /** Present only when `available` is false. Never contains paths. */
+  reason?: string;
+};
+
+export type HermesSpeechSynthesizeRequest = {
+  /** Chosen by the client; cancels the request and marks its result. */
+  requestId: string;
+  text: string;
+  lang: string;
+  voice: string;
+};
+
+export type HermesSpeechSynthesizeErrorCode =
+  | "UNSUPPORTED"
+  | "INVALID_TEXT"
+  | "BUSY"
+  | "TIMEOUT"
+  | "CANCELLED"
+  | "SYNTHESIS_FAILED";
+
+export type HermesSpeechSynthesizeResult =
+  | {
+      status: "ok";
+      requestId: string;
+      mimeType: "audio/ogg";
+      contentBase64: string;
+      durationSeconds: number;
+    }
+  | {
+      status: "error";
+      requestId: string;
+      code: HermesSpeechSynthesizeErrorCode;
+      message: string;
+      retryable: boolean;
+    };
+
+// ---------------------------------------------------------------------------
 // Hermes activity stream — one CEP-41 stream per app instance announcing which
 // conversations are running a turn right now, so every connected device can
 // show live "working…" indicators and notify on replies it didn't stream
