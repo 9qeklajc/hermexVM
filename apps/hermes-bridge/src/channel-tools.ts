@@ -7,6 +7,7 @@ import {
   HERMES_CHANNEL_SYNC_TOOL_NAME,
 } from "@contexcgi/protocol";
 import { z } from "zod";
+import { readChannelAgent } from "./channel-agent.js";
 import type { ChannelStore } from "./channel-store.js";
 
 function requireClientPubkey(extra: {
@@ -27,6 +28,7 @@ export function registerChannelTools(
   server: McpServer,
   store: ChannelStore,
   registry?: FileTransferRegistry,
+  hermesHome?: string,
 ): void {
   server.registerTool(
     HERMES_CHANNEL_SYNC_TOOL_NAME,
@@ -38,10 +40,16 @@ export function registerChannelTools(
         limit: z.number().int().positive().default(50),
       },
     },
-    async (args, extra) =>
-      structured(
-        await store.sync(requireClientPubkey(extra), args.after, args.limit),
-      ),
+    async (args, extra) => {
+      const page = await store.sync(
+        requireClientPubkey(extra),
+        args.after,
+        args.limit,
+      );
+      // Read after the messages: a confirmation never arrives with old state.
+      const agent = hermesHome ? readChannelAgent(hermesHome) : undefined;
+      return structured({ ...page, ...(agent ? { agent } : {}) });
+    },
   );
   server.registerTool(
     HERMES_CHANNEL_SEND_TOOL_NAME,

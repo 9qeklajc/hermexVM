@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   HERMES_REASONING_EFFORT_LEVELS,
   type HermesModelCapabilities,
@@ -51,6 +57,20 @@ function capabilityBadges(caps: HermesModelCapabilities | undefined): string[] {
   return badges;
 }
 
+const searchable = (text: string) => text.toLowerCase().replace(/[._]/g, "-");
+
+/** Every word must occur, so "opus 5.6" also finds "claude-opus-5-6". */
+export function matchesModelSearch(
+  query: string,
+  provider: string,
+  model: string,
+): boolean {
+  const text = searchable(`${provider} ${model}`);
+  return searchable(query)
+    .split(/\s+/)
+    .every((word) => text.includes(word));
+}
+
 /**
  * A bottom-sheet modal listing every available model grouped by provider,
  * with capability filters (All / Chat / Reasoning / Vision / Image / Video),
@@ -63,6 +83,8 @@ export function ModelPicker({
   currentProvider,
   currentEffort,
   initialFilter = "all",
+  recent = [],
+  children,
   load,
   onSelect,
   onSelectEffort,
@@ -78,6 +100,10 @@ export function ModelPicker({
   currentEffort?: string;
   /** Optional initial capability filter tab. */
   initialFilter?: ModelCapabilityFilter;
+  /** Shown first while nothing is filtered; unavailable ones are left out. */
+  recent?: Array<{ model: string; provider: string }>;
+  /** Settings that apply to the next selection. */
+  children?: ReactNode;
   /** Load the model options payload from the bridge. */
   load: () => Promise<HermesModelOptions>;
   /** Called with the chosen model + provider slug (and optional capabilities). */
@@ -160,18 +186,13 @@ export function ModelPicker({
 
   const filtered = useMemo<HermesModelProvider[]>(() => {
     if (!options) return [];
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     return options.providers
       .map((provider) => {
-        const providerNameMatches = q
-          ? provider.name.toLowerCase().includes(q)
-          : false;
         const models = provider.models.filter((m: string) => {
           const caps = provider.capabilities?.[m];
           if (!matchesCapabilityFilter(caps, capabilityFilter)) return false;
-          if (!q) return true;
-          if (providerNameMatches) return true;
-          return m.toLowerCase().includes(q);
+          return !q || matchesModelSearch(q, provider.name, m);
         });
         if (models.length === 0) return null;
         return { ...provider, models, totalModels: models.length };
@@ -220,6 +241,74 @@ export function ModelPicker({
       setSwitchingEffort(null);
     }
   };
+
+  const isActiveProvider = (provider: HermesModelProvider) =>
+    provider.isCurrent ||
+    provider.slug.toLowerCase() === activeProvider.toLowerCase();
+
+  const renderModel = (
+    provider: HermesModelProvider,
+    model: string,
+    showProvider = false,
+  ) => {
+    const isActive =
+      isActiveProvider(provider) &&
+      model.toLowerCase() === activeModel.toLowerCase();
+    const switchKey = `${provider.slug}/${model}`;
+    const isSwitching = switching === switchKey;
+    const caps = provider.capabilities?.[model];
+    const badges = capabilityBadges(caps);
+    return (
+      <button
+        key={switchKey}
+        type="button"
+        className={`model-row${isActive ? " active" : ""}`}
+        onClick={() => choose(model, provider.slug, caps)}
+        disabled={Boolean(switching)}
+      >
+        <span className="model-row__main">
+          <span className="model-name">{model}</span>
+          {showProvider ? (
+            <span className="model-row__provider">{provider.name}</span>
+          ) : null}
+          {badges.length > 0 ? (
+            <span className="model-badges">
+              {badges.map((badge) => (
+                <span key={badge} className={`cap-badge cap-badge--${badge}`}>
+                  {badge}
+                </span>
+              ))}
+            </span>
+          ) : null}
+        </span>
+        {isActive ? (
+          <svg
+            className="model-check"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+        ) : isSwitching ? (
+          <span className="voice-spinner" />
+        ) : null}
+      </button>
+    );
+  };
+
+  const recentRows =
+    query.trim() || capabilityFilter !== "all"
+      ? []
+      : recent.flatMap(({ model, provider: slug }) => {
+          const provider = options?.providers.find((p) => p.slug === slug);
+          return provider?.models.includes(model) ? [{ provider, model }] : [];
+        });
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -306,7 +395,17 @@ export function ModelPicker({
             onChange={(event) => setQuery(event.target.value)}
           />
         </div>
+        {children}
         <div className="model-picker-body">
+          {recentRows.length > 0 ? (
+            <div className="provider-group" role="group" aria-label="Recent">
+              <div className="provider-models">
+                {recentRows.map(({ provider, model }) =>
+                  renderModel(provider, model, true),
+                )}
+              </div>
+            </div>
+          ) : null}
           {error ? (
             <div className="screen-error">{error}</div>
           ) : options === null ? (
@@ -322,10 +421,7 @@ export function ModelPicker({
             </div>
           ) : (
             filtered.map((provider: HermesModelProvider) => {
-              const providerActive =
-                provider.isCurrent ||
-                (activeProvider &&
-                  provider.slug.toLowerCase() === activeProvider.toLowerCase());
+              const providerActive = isActiveProvider(provider);
               const isCollapsed =
                 !query &&
                 capabilityFilter === "all" &&
@@ -355,57 +451,9 @@ export function ModelPicker({
                   </button>
                   {!isCollapsed ? (
                     <div className="provider-models">
-                      {provider.models.map((model: string) => {
-                        const isActive =
-                          providerActive &&
-                          model.toLowerCase() === activeModel.toLowerCase();
-                        const switchKey = `${provider.slug}/${model}`;
-                        const isSwitching = switching === switchKey;
-                        const caps = provider.capabilities?.[model];
-                        const badges = capabilityBadges(caps);
-                        return (
-                          <button
-                            key={model}
-                            type="button"
-                            className={`model-row${isActive ? " active" : ""}`}
-                            onClick={() => choose(model, provider.slug, caps)}
-                            disabled={Boolean(switching)}
-                          >
-                            <span className="model-row__main">
-                              <span className="model-name">{model}</span>
-                              {badges.length > 0 ? (
-                                <span className="model-badges">
-                                  {badges.map((badge) => (
-                                    <span
-                                      key={badge}
-                                      className={`cap-badge cap-badge--${badge}`}
-                                    >
-                                      {badge}
-                                    </span>
-                                  ))}
-                                </span>
-                              ) : null}
-                            </span>
-                            {isActive ? (
-                              <svg
-                                className="model-check"
-                                width="16"
-                                height="16"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="2.5"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              >
-                                <path d="M20 6 9 17l-5-5" />
-                              </svg>
-                            ) : isSwitching ? (
-                              <span className="voice-spinner" />
-                            ) : null}
-                          </button>
-                        );
-                      })}
+                      {provider.models.map((model: string) =>
+                        renderModel(provider, model),
+                      )}
                     </div>
                   ) : null}
                 </div>

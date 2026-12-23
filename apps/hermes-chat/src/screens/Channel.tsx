@@ -16,6 +16,7 @@ import {
 import { FileUploader } from "../components/FileUploader";
 import { Markdown } from "../components/Markdown";
 import { MediaRenderer } from "../components/MediaRenderer";
+import { ModelPicker } from "../components/ModelPicker";
 import { EmptyState, Spinner, TopBar } from "../components/ui";
 import { useChannel } from "../lib/channel-context";
 import {
@@ -24,6 +25,15 @@ import {
   downloadChannelFile,
   type LocalChannelFile,
 } from "../lib/channel-file";
+import {
+  blockedSwitch,
+  modelCommand,
+  modelLabel,
+  parseModelCommand,
+  providerLabel,
+  recentSwitches,
+  type ModelSwitch,
+} from "../lib/channel-model";
 import { channelNative, hasNativeChannel } from "../lib/channel-native";
 import type { ChannelConnection } from "../lib/channel";
 import type { FileTransferDescriptor } from "../lib/api";
@@ -201,6 +211,21 @@ function ChannelAttachment({
   );
 }
 
+/** A sent message, with a model switch in words instead of its command. */
+function ClientText({ text }: { text: string }) {
+  const target = parseModelCommand(text);
+  if (!target) return <Markdown text={text} />;
+  return (
+    <div className="channel-model-switch" title={text}>
+      <strong>Switch to {modelLabel(target.model)}</strong>
+      <span>
+        {providerLabel(target.provider)}
+        {target.global ? " · also for new conversations" : ""}
+      </span>
+    </div>
+  );
+}
+
 const time = new Intl.DateTimeFormat(undefined, {
   dateStyle: "short",
   timeStyle: "short",
@@ -221,6 +246,8 @@ export function ChannelScreen() {
   const [files, setFiles] = useState<FileTransferDescriptor[]>([]);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [switchGlobal, setSwitchGlobal] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const [atBottom, setAtBottom] = useState(true);
@@ -278,12 +305,61 @@ export function ChannelScreen() {
     }
   }
 
+  const { agent } = state;
+  const blocked = blockedSwitch(state);
+
+  // The gateway serves the root profile, whose catalog the picker shows. What
+  // that profile marks as current is its default, not this conversation's.
+  const loadModels = useCallback(async () => {
+    if (!client || !engine) throw new Error("Bridge is reconnecting");
+    const options = await client.listModels({ agentId: "default" });
+    const current = engine.snapshot().agent;
+    return {
+      model: current?.model ?? "",
+      provider: current?.provider ?? "",
+      providers: options.providers
+        // The bridge's own media node; Hermes has no such provider.
+        .filter((provider) => provider.slug !== "routstr-node")
+        .map((provider) => ({
+          ...provider,
+          isCurrent: provider.slug === current?.provider,
+        })),
+    };
+  }, [client, engine]);
+
+  async function switchModel(target: ModelSwitch, stopFirst = false) {
+    if (!engine) return;
+    const command = modelCommand(target);
+    follow.current = true;
+    await engine.enqueueInOrder(stopFirst ? ["/stop", command] : [command]);
+  }
+
   return (
     <div className="screen chat-screen channel-screen">
       <TopBar
         title="Channel"
         subtitle="Messages between you and your agents"
         back
+        trailing={
+          state.availability === "unavailable" ? null : (
+            <button
+              type="button"
+              className="model-pill channel-model"
+              aria-label={
+                agent?.model
+                  ? `Model: ${modelLabel(agent.model)}. Switch model`
+                  : "Switch model"
+              }
+              disabled={!canSend}
+              onClick={() => {
+                setSwitchGlobal(false);
+                setPicking(true);
+              }}
+            >
+              {agent?.model ? modelLabel(agent.model) : "Model"}
+            </button>
+          )
+        }
       />
       <div
         className="chat-scroll"
@@ -336,7 +412,11 @@ export function ChannelScreen() {
                         {message.sender || "Agent"}
                       </div>
                     ) : null}
-                    {message.text ? <Markdown text={message.text} /> : null}
+                    {!message.text ? null : message.from === "client" ? (
+                      <ClientText text={message.text} />
+                    ) : (
+                      <Markdown text={message.text} />
+                    )}
                     {namespace &&
                       message.files.map((file, index) => (
                         <ChannelAttachment
@@ -348,6 +428,24 @@ export function ChannelScreen() {
                           namespace={namespace}
                         />
                       ))}
+                    {message.id === blocked ? (
+                      <button
+                        type="button"
+                        className="button secondary compact"
+                        disabled={!canSend}
+                        onClick={() => {
+                          const target = parseModelCommand(message.text);
+                          if (target)
+                            void switchModel(target, true).catch(() =>
+                              setSaveError(
+                                "Could not save the switch. Try again.",
+                              ),
+                            );
+                        }}
+                      >
+                        Stop current task and switch
+                      </button>
+                    ) : null}
                     <time>{time.format(message.at)}</time>
                   </article>
                 </div>
@@ -356,7 +454,7 @@ export function ChannelScreen() {
             {state.replies.map((reply) => (
               <div className="bubble-row user" key={reply.id}>
                 <article className="bubble user">
-                  {reply.text ? <Markdown text={reply.text} /> : null}
+                  {reply.text ? <ClientText text={reply.text} /> : null}
                   {reply.fileIds?.length ? (
                     <div>
                       {reply.fileIds.length} attachment
@@ -453,6 +551,37 @@ export function ChannelScreen() {
           </svg>
         </button>
       </form>
+      {picking ? (
+        <ModelPicker
+          agentId="default"
+          chatId={null}
+          currentModel={agent?.model ?? ""}
+          currentProvider={agent?.provider ?? ""}
+          recent={[
+            ...(agent?.model && agent.provider
+              ? [{ model: agent.model, provider: agent.provider }]
+              : []),
+            ...recentSwitches(state.messages).filter(
+              (item) =>
+                item.model !== agent?.model || item.provider !== agent.provider,
+            ),
+          ]}
+          load={loadModels}
+          onSelect={(model, provider) =>
+            switchModel({ model, provider, global: switchGlobal })
+          }
+          onClose={() => setPicking(false)}
+        >
+          <label className="channel-model-scope">
+            <input
+              type="checkbox"
+              checked={switchGlobal}
+              onChange={(event) => setSwitchGlobal(event.target.checked)}
+            />
+            Also for new conversations, on all platforms
+          </label>
+        </ModelPicker>
+      ) : null}
     </div>
   );
 }
