@@ -1,5 +1,6 @@
 import type { HermesChatClient } from "@contexcgi/client";
 import type {
+  HermesChannelAgent,
   HermesChannelMessage,
   HermesChannelSendInput,
 } from "@contexcgi/protocol";
@@ -19,6 +20,8 @@ type Cursor = { storeId: string; seq: number };
 export type ChannelSnapshot = {
   availability: "checking" | "available" | "unavailable";
   connection: ChannelConnection | null;
+  /** From the latest sync; null when the bridge does not report it. */
+  agent: HermesChannelAgent | null;
   cursor: Cursor | null;
   seen: Cursor | null;
   /** The most recent messages only; loadOlder() extends the window. */
@@ -34,6 +37,7 @@ export type ChannelSnapshot = {
 export const EMPTY_CHANNEL: ChannelSnapshot = {
   availability: "checking",
   connection: null,
+  agent: null,
   cursor: null,
   seen: null,
   messages: [],
@@ -343,6 +347,7 @@ export class ChannelSync {
         : this.state.messages;
       this.publish({
         availability: "available",
+        agent: page.agent ?? null,
         cursor,
         messages:
           messages.length > this.window
@@ -382,24 +387,37 @@ export class ChannelSync {
     if (new TextEncoder().encode(text).length > CHANNEL_TEXT_BYTES) {
       throw new RangeError("This reply is over the 256 KB limit. Shorten it.");
     }
-    await this.loaded;
-    const reply: ChannelReply = {
-      id: crypto.randomUUID(),
-      text,
-      fileIds,
-      at: Date.now(),
-    };
-    await write(await this.database, (transaction) =>
-      transaction.objectStore("replies").put(reply),
-    );
-    this.publish({ replies: [...this.state.replies, reply] });
-    void this.retry(reply.id);
+    await this.save([{ text, fileIds }]);
   }
 
-  async retry(id: string) {
+  /** Save all at once; each is sent only after the previous one arrived. */
+  async enqueueInOrder(texts: string[]) {
+    await this.save(texts.map((text) => ({ text, fileIds: [] })));
+  }
+
+  private async save(items: Pick<ChannelReply, "text" | "fileIds">[]) {
+    await this.loaded;
+    const now = Date.now();
+    const replies = items.map((item, index): ChannelReply => ({
+      ...item,
+      id: crypto.randomUUID(),
+      at: now + index, // the outbox is ordered by time after a restart
+    }));
+    await write(await this.database, (transaction) => {
+      for (const reply of replies)
+        transaction.objectStore("replies").put(reply);
+    });
+    this.publish({ replies: [...this.state.replies, ...replies] });
+    void (async () => {
+      for (const { id } of replies) if (!(await this.retry(id))) return;
+    })();
+  }
+
+  /** Whether the bridge has stored the reply. */
+  async retry(id: string): Promise<boolean> {
     const connection = this.state.connection;
     const reply = this.state.replies.find((item) => item.id === id);
-    if (!connection || !reply || this.state.sending.has(id)) return;
+    if (!connection || !reply || this.state.sending.has(id)) return false;
     const { text, fileIds } = reply;
     this.publish({ sending: new Set([...this.state.sending, id]) });
     let error: string | null = null;
@@ -422,6 +440,7 @@ export class ChannelSync {
         sending: new Set([...this.state.sending].filter((item) => item !== id)),
       });
     }
+    return error === null;
   }
 
   async discard(id: string) {

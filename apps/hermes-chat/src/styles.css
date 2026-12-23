@@ -2810,6 +2810,7 @@ body {
 }
 
 .capability-filter-bar {
+  flex-shrink: 0;
   display: flex;
   gap: 6px;
   padding: 8px 14px 4px;
@@ -3043,6 +3044,32 @@ body {
 .channel-sender {
   color: var(--gold);
   font-weight: 650;
+}
+
+.channel-model {
+  min-height: 32px;
+  max-width: 150px;
+}
+
+.channel-model:disabled {
+  opacity: 0.6;
+}
+
+.channel-model-switch span,
+.model-row__provider {
+  display: block;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.channel-model-scope {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
 }
 
 .channel-items time {

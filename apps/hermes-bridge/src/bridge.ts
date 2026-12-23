@@ -174,7 +174,12 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
   });
 
   const channelStore = new ChannelStore(dataRoot, "bridge");
-  registerChannelTools(server, channelStore, fileTransferRegistry);
+  registerChannelTools(
+    server,
+    channelStore,
+    fileTransferRegistry,
+    config.hermesHome,
+  );
   const doorbell = new ChannelDoorbell(
     channelStore,
     activity,

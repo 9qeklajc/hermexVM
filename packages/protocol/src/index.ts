@@ -1344,6 +1344,15 @@ export type HermesChannelMessage = {
   at: number;
 };
 
+/** The Hermes gateway's own state for the channel conversation. */
+export type HermesChannelAgent = {
+  /** Model and provider slug of the next turn; absent when not known. */
+  model?: string;
+  provider?: string;
+  /** A turn is running, so Hermes refuses `/model` until it ends or `/stop`. */
+  busy: boolean;
+};
+
 export type HermesChannelSyncResult = {
   /** Changes when the store is recreated; the app must then sync from 0. */
   storeId: string;
@@ -1351,6 +1360,8 @@ export type HermesChannelSyncResult = {
   messages: HermesChannelMessage[];
   /** Highest seq in the store; keep syncing until the cursor reaches it. */
   latestSeq: number;
+  /** Absent when no Hermes gateway serves the channel, and on older bridges. */
+  agent?: HermesChannelAgent;
 };
 
 export type HermesChannelSendInput = {
