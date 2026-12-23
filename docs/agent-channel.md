@@ -68,6 +68,10 @@ The first start of a version with channels adds the column
 one transaction. Older versions ignore them, so old and new processes can use the
 store at the same time and a rollback needs no step. An older bridge or plugin
 treats the messages of all channels as one conversation.
+
+The app upgrades its own cache in the same way, but Android's WebView cannot open
+it with an older app version again. After an app downgrade, remove and add the
+bridge connection; the history then syncs from the store.
 Any file type is accepted, up to 256 MiB each and 20 per message. Ids are limited
 to 128 characters, `--from` to 64, file names to 255 bytes and text to 256 KiB.
 

@@ -3,7 +3,9 @@ package ai.hermex.vm;
 import android.content.Context;
 import android.content.SharedPreferences;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import okhttp3.Request;
 import okio.ByteString;
 import org.json.JSONArray;
@@ -61,14 +63,14 @@ final class ChannelState {
         }
     }
 
-    static synchronized void save(Context context, ChannelState state, String storeId, long seq) throws JSONException {
+    static synchronized void save(Context context, ChannelState state, String storeId, long seq, Map<String, Long> channels) throws JSONException {
         JSONObject json = new JSONObject().put("bridgePubkey", state.bridge).put("clientPubkey", state.client)
                 .put("conversationKey", state.keyHex).put("relays", new JSONArray(state.relays));
         SharedPreferences store = prefs(context);
         SharedPreferences.Editor transaction = store.edit().putString(CONFIG, json.toString());
         if (storeId != null) {
             ChannelReplay replay = state.replay(store);
-            replay.setSeen(storeId, seq);
+            replay.setSeen(storeId, seq, channels);
             transaction.putString(state.replayKey(), replay.serialize());
         }
         if (!transaction.commit()) throw new IllegalStateException("Could not save channel state");
@@ -91,15 +93,17 @@ final class ChannelState {
         if (!transaction.commit()) throw new IllegalStateException("Could not clear channel state");
     }
 
-    static synchronized void setSeen(Context context, String storeId, long seq) {
+    /** Returns the channels whose notification has been read. */
+    static synchronized List<String> setSeen(Context context, String storeId, long seq, Map<String, Long> channels) {
         ChannelState state = load(context);
-        if (state == null) return;
+        if (state == null) return Collections.emptyList();
         SharedPreferences store = prefs(context);
         ChannelReplay replay = state.replay(store);
-        replay.setSeen(storeId, seq);
+        replay.setSeen(storeId, seq, channels);
         if (!store.edit().putString(state.replayKey(), replay.serialize()).commit()) {
             throw new IllegalStateException("Could not save channel position");
         }
+        return replay.readNotifications();
     }
 
     interface Notify { boolean post(ChannelDoorbell bell, ChannelReplay.Alert alert); }

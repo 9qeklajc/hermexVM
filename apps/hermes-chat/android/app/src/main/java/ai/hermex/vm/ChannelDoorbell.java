@@ -8,15 +8,20 @@ import java.security.GeneralSecurityException;
 final class ChannelDoorbell {
     static final int MAX_FRAME_CHARS = 24 * 1024;
     static final long MAX_SEQ = 9_007_199_254_740_991L;
+    static final String MAIN_CHANNEL = "phone";
     private static final String SUBSCRIPTION = "hermex-channel";
+    /** After a time offline, the latest doorbell of this many channels, or fewer if some rang repeatedly. */
+    private static final int STORED_DOORBELLS = 20;
     final String storeId;
     final long seq;
+    final String channel;
     final String title;
     final String body;
 
-    private ChannelDoorbell(String storeId, long seq, String title, String body) {
+    private ChannelDoorbell(String storeId, long seq, String channel, String title, String body) {
         this.storeId = storeId;
         this.seq = seq;
+        this.channel = channel;
         this.title = title;
         this.body = body;
     }
@@ -27,7 +32,7 @@ final class ChannelDoorbell {
                     .put("kinds", new JSONArray().put(1059))
                     .put("authors", new JSONArray().put(bridge))
                     .put("#p", new JSONArray().put(client))
-                    .put("limit", 1);
+                    .put("limit", STORED_DOORBELLS);
             return new JSONArray().put("REQ").put(SUBSCRIPTION).put(filter).toString();
         } catch (JSONException e) {
             throw new IllegalStateException(e);
@@ -69,7 +74,10 @@ final class ChannelDoorbell {
             String storeId = string(content, "storeId");
             long seq = integer(content.get("seq"));
             if (!"hermex.channel".equals(content.get("type")) || !validStoreId(storeId) || seq <= 0 || seq > MAX_SEQ) return null;
-            return new ChannelDoorbell(storeId, seq, truncate(string(content, "title"), 256), truncate(string(content, "body"), 4096));
+            // Older bridges only have the main channel and do not name it.
+            String channel = content.has("channel") ? string(content, "channel") : MAIN_CHANNEL;
+            if (!validChannel(channel)) return null;
+            return new ChannelDoorbell(storeId, seq, channel, truncate(string(content, "title"), 256), truncate(string(content, "body"), 4096));
         } catch (JSONException | GeneralSecurityException | IllegalArgumentException e) {
             return null;
         }
@@ -95,6 +103,10 @@ final class ChannelDoorbell {
             }
         }
         return depth == 0 && !quoted;
+    }
+
+    static boolean validChannel(String id) {
+        return id != null && id.matches("[a-z0-9][a-z0-9-]{0,31}");
     }
 
     static boolean validStoreId(String id) {

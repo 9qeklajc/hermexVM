@@ -803,6 +803,11 @@ def test_real_cli_outbound_text_and_file(hermex, real_cli, tmp_path):
     stored, = (tmp_path / "bridge" / "channel" / "files").glob("*/0")
     assert stored.read_text() == "file body"
 
+    unknown = asyncio.run(hermex.adapter.send("garden", "hello"))
+    assert not unknown.success and "Unknown channel: garden" in unknown.error
+    assert real_cli("channel", "create", "Garden", "--purpose", "Plants").returncode == 0
+    assert asyncio.run(hermex.adapter.send("garden", "hello")).success
+
 
 def run_node(script, *args):
     return subprocess.run(

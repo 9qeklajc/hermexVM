@@ -34,11 +34,15 @@ public class ChannelPlugin extends Plugin {
         if (intent == null || !ChannelService.OPEN.equals(intent.getAction())) return;
         String bridge = intent.getStringExtra(ChannelService.BRIDGE);
         String client = intent.getStringExtra(ChannelService.CLIENT);
-        intent.setAction(null).removeExtra(ChannelService.BRIDGE);
+        String channel = intent.getStringExtra(ChannelService.CHANNEL);
+        intent.setAction(null).setData(null).removeExtra(ChannelService.BRIDGE);
         intent.removeExtra(ChannelService.CLIENT);
+        intent.removeExtra(ChannelService.CHANNEL);
         ChannelState state = ChannelState.load(getContext());
         if (state == null || !state.bridge.equals(bridge) || !state.client.equals(client)) return;
-        notifyListeners("channelTap", new JSObject().put("bridgePubkey", bridge).put("clientPubkey", client), true);
+        // Retained until the app listens, so a tap that starts the app arrives too.
+        notifyListeners("channelTap", new JSObject().put("bridgePubkey", bridge).put("clientPubkey", client)
+                .put("channel", channel), true);
     }
 
     @PluginMethod public void start(PluginCall call) {
@@ -53,7 +57,8 @@ public class ChannelPlugin extends Plugin {
                 call.reject("Channel notifications are blocked");
                 return;
             }
-            ChannelState.save(context, state, storeId, seq);
+            ChannelState.save(context, state, storeId, seq,
+                    ChannelReplay.positions(seen == null ? null : seen.optJSONObject("channels")));
             if (!ChannelService.requestStart(context)) {
                 call.reject("Android did not allow the channel service to start");
                 return;
@@ -97,7 +102,8 @@ public class ChannelPlugin extends Plugin {
             return;
         }
         try {
-            ChannelState.setSeen(getContext(), storeId, seq);
+            ChannelService.cancelAlerts(getContext(), ChannelState.setSeen(getContext(), storeId, seq,
+                    ChannelReplay.positions(call.getData().optJSONObject("channels"))));
             call.resolve();
         } catch (IllegalStateException e) {
             call.reject("Could not save channel position");
