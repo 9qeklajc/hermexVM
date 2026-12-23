@@ -3,6 +3,7 @@ import type {
   HermesChannelMessage,
 } from "@contexcgi/protocol";
 import type { ChannelReply } from "./channel";
+import { contextCommand } from "./context-care";
 
 /** A `/model` command, the only way to switch the gateway's conversation. */
 export type ModelSwitch = {
@@ -68,15 +69,20 @@ export function messagePreview({
   files,
 }: HermesChannelMessage): string {
   const target = from === "client" ? parseModelCommand(text) : undefined;
+  const care = from === "client" ? contextCommand(text) : undefined;
   const line = target
     ? `Switch to ${modelLabel(target.model)}`
-    : text
-        .slice(0, 400)
-        .replace(/```\w*|[*`]+/g, "")
-        .replace(/(^|\s)[#>|]+(?=\s)/g, " ")
-        .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-        .replace(/\s+/g, " ")
-        .trim() || files.map(({ name }) => name).join(", ");
+    : care
+      ? care === "tidy"
+        ? "Tidy up"
+        : "Start fresh"
+      : text
+          .slice(0, 400)
+          .replace(/```\w*|[*`]+/g, "")
+          .replace(/(^|\s)[#>|]+(?=\s)/g, " ")
+          .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+          .replace(/\s+/g, " ")
+          .trim() || files.map(({ name }) => name).join(", ");
   return from === "client" ? `You: ${line}` : line;
 }
 

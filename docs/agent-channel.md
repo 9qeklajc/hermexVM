@@ -111,6 +111,42 @@ the default in `config.yaml`. An entry is absent until its conversation exists;
 the app then shows "Model" without a name. While `busy`, Hermes refuses the
 switch, and the app offers to send `/stop` first.
 
+## Context
+
+The gauge next to the model button shows how full the conversation's context is.
+Its sheet can tidy up (`/compress here 3`: Hermes summarises the older messages
+and keeps the last three exchanges) or start fresh (`/new`). Like `/model`, both
+are ordinary channel messages that Hermes answers. Nothing is compressed or reset
+without a tap; Hermes' own automatic compression is unchanged.
+
+`agents[id].context` in `hermes.channel.sync` is `{used?, size?, compressAt?}` in
+tokens. A missing value is unknown, and the app then says so:
+
+- `used` is the size of the last request, from Hermes' `state.db` (read only). It
+  is missing until the next answer after compressing, a reset or a model switch.
+  Hermes keeps the old figure through a switch, so the bridge compares the current
+  model with the one that answered last (`session_model_usage`).
+- `size` is the context window of that model on that provider, and `compressAt`
+  is where Hermes compresses by itself. Both come from Hermes' own code: the
+  bridge runs a short Python of the Hermes install in the background, at most once
+  an hour per model and after a change of `config.yaml`. No model is called.
+  Hermes' generic fallback for an unknown model is left out.
+
+The gauge changes from 12 % below `compressAt` on, where Hermes itself starts to
+prepare a compression, and again at `compressAt`. The first change also shows one
+hint, which returns only after the context had room in between.
+
+While a task runs, Hermes refuses `/compress`, and the app offers to send `/stop`
+first; `/new` stops the task by itself. The divider "Agent started fresh here"
+is derived from `/new` and Hermes' confirmation (it starts with "✨"), so it is the
+same after a reload and on every device. If `approvals.destructive_slash_confirm`
+is on, Hermes asks once more in the channel, and the divider waits for the answer.
+
+Chats with an agent run in the bridge's own Hermes process and use two tools
+instead: `hermes.chat.context` and `hermes.chat.compress`. They add an estimate of
+what takes up the space, and Hermes' own rough figure (`estimated`) until the next
+answer. Starting fresh opens a new conversation there; the old one stays as it is.
+
 ## Doorbell
 
 When agent messages arrive, the bridge publishes one event per channel, for its

@@ -21,6 +21,7 @@ const sidByKey = new Map(); // session_key -> sid (real gateway reuses live sess
 const runningTurns = new Map(); // sid -> { user, assistant }
 const sessionCwds = new Map(); // sid -> selected project cwd
 const sessionModels = new Map(); // sid -> { model, provider } recorded via config.set
+const compressed = new Set(); // sids without an answer since session.compress
 
 event("gateway.ready", "");
 
@@ -112,7 +113,47 @@ rl.on("line", (line) => {
       return;
     case "session.interrupt":
       ok(id, { ok: true });
+      if (runningTurns.delete(params.session_id))
+        event("message.complete", params.session_id, { text: "Stopped." });
       return;
+    case "session.context_breakdown": {
+      const small = compressed.has(params.session_id);
+      ok(id, {
+        model: sessionModels.get(params.session_id)?.model || "claude-opus-4-8",
+        context_max: 1_000_000,
+        context_used: Number(process.env.FAKE_CONTEXT_USED || 90_000),
+        context_source: small ? "local_estimate" : "provider_usage",
+        estimated_total: small ? 31_000 : 64_000,
+        categories: [
+          { id: "system_prompt", tokens: 9_000 },
+          { id: "tool_definitions", tokens: 14_000 },
+          { id: "conversation", tokens: small ? 8_000 : 41_000 },
+        ],
+      });
+      return;
+    }
+    case "session.compress": {
+      const sid = params.session_id;
+      if (runningTurns.has(sid)) {
+        err(id, 4009, "session busy — Hermes is still replying.");
+        return;
+      }
+      setTimeout(
+        () => {
+          compressed.add(sid);
+          ok(id, {
+            status: "compressed",
+            summary: {
+              headline: "Compressed: 40 → 12 messages",
+              token_line: "Approx request size: ~64,000 → ~31,000 tokens",
+              note: null,
+            },
+          });
+        },
+        Number(process.env.FAKE_COMPRESS_MS || 20),
+      );
+      return;
+    }
     case "session.cwd.set":
       sessionCwds.set(params.session_id, params.cwd);
       ok(id, { cwd: params.cwd });
@@ -196,6 +237,7 @@ rl.on("line", (line) => {
       setTimeout(() => {
         if (runningTurns.get(sid)?.token !== token) return;
         runningTurns.delete(sid);
+        compressed.delete(sid);
         event("message.complete", sid, {
           text: "Hello world",
           usage: { calls: 1 },

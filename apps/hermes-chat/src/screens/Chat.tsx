@@ -56,6 +56,7 @@ import {
 import { Markdown } from "../components/Markdown";
 import { MediaGeneratorModal } from "../components/MediaGeneratorModal";
 import { formatBridgeMediaMarkdown } from "../components/MediaRenderer";
+import { ChatContextCare } from "../components/ContextCare";
 import { ModelPicker } from "../components/ModelPicker";
 import { ProjectPicker } from "../components/ProjectPicker";
 import { SkillPicker } from "../components/SkillPicker";
@@ -1441,6 +1442,20 @@ export function ChatScreen({
       ) : null}
       {modelChip || effortChip || cwdChip ? (
         <div className="chat-context-chips" aria-label="Conversation context">
+          {activeModel && chatIdRef.current ? (
+            <ChatContextCare
+              key={chatIdRef.current}
+              client={client}
+              agentId={agentId}
+              chatId={chatIdRef.current}
+              model={pendingModel?.model || activeModel}
+              running={running || workingExternally}
+              disabled={!canMutate}
+              onFresh={() =>
+                nav.push({ kind: "chat", agentId, agentName, chatId: null })
+              }
+            />
+          ) : null}
           {modelChip ? (
             <button
               type="button"

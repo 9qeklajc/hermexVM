@@ -75,14 +75,25 @@ it("reports no model rather than a guess", async () => {
 describe("context", () => {
   const start = "2026-12-23T14:00:00.000001";
   const seconds = Date.parse(start) / 1000;
-  function answered(model: string, provider: string, since: number, task = "") {
+  function answered(
+    model: string,
+    provider: string,
+    since: number,
+    task = "",
+    session = "s1",
+  ) {
     const db = new DatabaseSync(join(home, "state.db"));
     db.exec(
       "CREATE TABLE IF NOT EXISTS session_model_usage (session_id, model, billing_provider, task, first_seen, last_seen)",
     );
-    db.prepare(
-      "INSERT INTO session_model_usage VALUES ('s1', ?, ?, ?, ?, ?)",
-    ).run(model, provider, task, since, since + 1);
+    db.prepare("INSERT INTO session_model_usage VALUES (?, ?, ?, ?, ?, ?)").run(
+      session,
+      model,
+      provider,
+      task,
+      since,
+      since + 1,
+    );
     db.close();
   }
   const conversation = (change: object = {}) =>
@@ -141,8 +152,9 @@ describe("context", () => {
     await config("model: {default: sol, provider: openai-codex}\n");
     conversation();
     answered("opus", "custom:bridge", seconds - 60);
+    answered("sol", "openai-codex", seconds - 60, "", "s2");
     route(
-      { session_id: "s2", last_prompt_tokens: 0 },
+      { session_id: "s2", last_prompt_tokens: 9_000 },
       "agent:main:hermex:dm:other",
     );
     const windows = new ContextWindows(({ model, provider }) =>
@@ -157,7 +169,7 @@ describe("context", () => {
     }); // Reading never waits for the lookup.
     await expect
       .poll(() => readChannelAgents(home, windows).other?.context)
-      .toEqual({ size: 500_000, compressAt: 375_000 });
+      .toEqual({ used: 9_000, size: 500_000, compressAt: 375_000 });
     expect(readChannelAgents(home, windows).phone?.context).toEqual({
       used: 178_235,
       size: 1_000_000,

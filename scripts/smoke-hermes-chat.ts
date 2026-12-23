@@ -300,6 +300,14 @@ async function main(): Promise<void> {
     await followUp.result;
     console.log("✓ follow-up turn on the same chat");
 
+    const before = await client.chatContext("coder", chatId);
+    assert(before.size === 1_000_000 && !before.busy, "context read");
+    const { message } = await client.compressChat("coder", chatId);
+    assert(message.startsWith("Compressed: 40 → 12 messages"), "compressed");
+    const after = await client.chatContext("coder", chatId);
+    assert((after.used ?? 0) < (before.used ?? 0), "context got smaller");
+    console.log("✓ context read, compressed, and read again");
+
     // 4. Transcript + chat listing
     const history = await client.chatHistory("coder", "20260725_090000_aaaaaa");
     assert(history.messages.length === 2, "history read");

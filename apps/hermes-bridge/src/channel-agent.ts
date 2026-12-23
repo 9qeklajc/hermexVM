@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { HermesChannelAgent, HermesContext } from "@contexcgi/protocol";
+import type { HermesChannelAgent } from "@contexcgi/protocol";
 import { parse as parseYaml } from "yaml";
 import type { ContextWindows } from "./context-window.js";
 
@@ -113,16 +113,18 @@ export function readChannelAgents(
           };
           if (row.used !== null) {
             const used = measuredTokens(db, row, route);
-            const context: HermesContext = {
-              ...(used ? { used } : {}),
-              ...(route.model &&
-                windows?.get({
-                  home: hermesHome,
-                  model: route.model,
-                  provider: route.provider,
-                })),
-            };
-            agent.context = context;
+            // Without a figure the window would only cost a lookup.
+            agent.context =
+              used && route.model
+                ? {
+                    used,
+                    ...windows?.get({
+                      home: hermesHome,
+                      model: route.model,
+                      provider: route.provider,
+                    }),
+                  }
+                : {};
           }
           return [String(row.channel), agent];
         }),

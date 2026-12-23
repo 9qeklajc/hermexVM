@@ -17,6 +17,7 @@ import {
   formatFileSize,
 } from "../components/AttachmentChips";
 import { ChannelSheet } from "../components/ChannelSheet";
+import { ContextCare } from "../components/ContextCare";
 import { FileUploader } from "../components/FileUploader";
 import { Markdown } from "../components/Markdown";
 import { MediaRenderer } from "../components/MediaRenderer";
@@ -38,6 +39,14 @@ import {
   recentSwitches,
   type ModelSwitch,
 } from "../lib/channel-model";
+import {
+  blockedTidy,
+  contextCommand,
+  FRESH_COMMAND,
+  freshStarts,
+  TIDY_COMMAND,
+  tidyOutcomes,
+} from "../lib/context-care";
 import { channelNative, hasNativeChannel } from "../lib/channel-native";
 import { channelView, type ChannelConnection } from "../lib/channel";
 import type { FileTransferDescriptor } from "../lib/api";
@@ -215,8 +224,22 @@ function ChannelAttachment({
   );
 }
 
-/** A sent message, with a model switch in words instead of its command. */
-function ClientText({ text }: { text: string }) {
+/** A sent message, with the app's own commands in words. */
+function ClientText({ text, latest }: { text: string; latest?: boolean }) {
+  const care = contextCommand(text);
+  if (care)
+    return (
+      <div className="channel-model-switch" title={text}>
+        <strong>{care === "tidy" ? "Tidy up" : "Start fresh"}</strong>
+        <span>
+          {care === "tidy"
+            ? latest
+              ? "Waiting for Hermes. This can take a minute."
+              : "Summarise the older messages"
+            : "Forget the conversation so far"}
+        </span>
+      </div>
+    );
   const target = parseModelCommand(text);
   if (!target) return <Markdown text={text} />;
   return (
@@ -322,6 +345,9 @@ export function ChannelScreen({ id }: { id: string }) {
   }
 
   const blocked = blockedSwitch(view);
+  const tidyBlocked = blockedTidy(view);
+  const fresh = freshStarts(messages);
+  const outcomes = tidyOutcomes(messages);
 
   // The gateway serves the root profile, whose catalog the picker shows. What
   // that profile marks as current is its default, not this conversation's.
@@ -343,10 +369,14 @@ export function ChannelScreen({ id }: { id: string }) {
   }, [client, engine, id]);
 
   async function switchModel(target: ModelSwitch, stopFirst = false) {
+    await command(modelCommand(target), stopFirst);
+  }
+
+  /** Hermes answers in the channel. */
+  async function command(text: string, stopFirst = false) {
     if (!engine) return;
-    const command = modelCommand(target);
     follow.current = true;
-    await engine.enqueueInOrder(id, stopFirst ? ["/stop", command] : [command]);
+    await engine.enqueueInOrder(id, stopFirst ? ["/stop", text] : [text]);
   }
 
   return (
@@ -366,6 +396,19 @@ export function ChannelScreen({ id }: { id: string }) {
         trailing={
           state.availability === "unavailable" || archived ? null : (
             <>
+              {agent?.context ? (
+                <ContextCare
+                  context={agent.context}
+                  busy={agent.busy}
+                  disabled={!canSend}
+                  conversation={`${namespace}/${id}`}
+                  onOpen={() => void engine?.trigger()}
+                  onTidy={(stopFirst) => command(TIDY_COMMAND, stopFirst)}
+                  onFresh={() => command(FRESH_COMMAND)}
+                  freshHelp="The agent forgets this conversation. Your messages stay in the app."
+                  freshWarning="The agent forgets everything said here so far. This cannot be undone. Your messages stay in the app."
+                />
+              ) : null}
               <button
                 type="button"
                 className="model-pill channel-model"
@@ -440,19 +483,29 @@ export function ChannelScreen({ id }: { id: string }) {
             ) : null}
             {messages.map((message) => {
               const side = message.from === "agent" ? "assistant" : "user";
+              const outcome = outcomes.get(message.id);
               return (
                 <div
-                  className={`bubble-row ${side}`}
+                  className={`bubble-row ${side}${fresh.has(message.id) ? " fresh-start" : ""}`}
                   key={`${state.cursor?.storeId}:${message.seq}`}
                 >
+                  {fresh.has(message.id) ? (
+                    <div className="fresh-start-divider">
+                      Agent started fresh here
+                    </div>
+                  ) : null}
                   <article className={`bubble ${side}`}>
                     {message.from === "agent" ? (
                       <div className="channel-sender">
                         {message.sender || "Agent"}
                       </div>
                     ) : null}
+                    {outcome ? <strong>{outcome}</strong> : null}
                     {!message.text ? null : message.from === "client" ? (
-                      <ClientText text={message.text} />
+                      <ClientText
+                        text={message.text}
+                        latest={message === messages.at(-1)}
+                      />
                     ) : (
                       <Markdown text={message.text} />
                     )}
@@ -483,6 +536,20 @@ export function ChannelScreen({ id }: { id: string }) {
                         }}
                       >
                         Stop current task and switch
+                      </button>
+                    ) : null}
+                    {message.id === tidyBlocked ? (
+                      <button
+                        type="button"
+                        className="button secondary compact"
+                        disabled={!canSend}
+                        onClick={() =>
+                          void command(TIDY_COMMAND, true).catch(() =>
+                            setSaveError("Could not send this. Try again."),
+                          )
+                        }
+                      >
+                        Stop current task and tidy up
                       </button>
                     ) : null}
                     <time>{time.format(message.at)}</time>
