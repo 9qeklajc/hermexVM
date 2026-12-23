@@ -6,6 +6,7 @@ import logging
 import mimetypes
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
@@ -25,11 +26,17 @@ from gateway.platforms.send_targets import StandaloneSendPolicy, parse_nonempty
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
+try:
+    from gateway.session_ingress_burst import when_returned_inputs_durable
+except ImportError:  # Older Hermes versions do not track returned-but-uncommitted inputs.
+    when_returned_inputs_durable = None
+
 logger = logging.getLogger(__name__)
 
 _CHAT_ID = "phone"
 _CLI_TIMEOUT = 30.0
 _LISTENER_LIMIT = 4 * 1024 * 1024  # JSON escaping can expand a 300 KiB text payload.
+_RECORD_SEQ_PREFIX = re.compile(rb'^\s*\{\s*"seq"\s*:\s*([0-9]{1,16})\s*[,}]')
 _BACKOFF_INITIAL = 1.0
 _BACKOFF_MAX = 60.0
 
@@ -82,6 +89,24 @@ def _is_seq(value: object) -> bool:
     return type(value) is int and value >= 0
 
 
+async def _discard_overlong_line(reader: asyncio.StreamReader, consumed: int) -> int | None:
+    # readuntil() leaves the buffer intact. The CLI puts seq first, so keep only a small prefix.
+    prefix = await reader.readexactly(min(consumed, 128))
+    consumed -= len(prefix)
+    while True:
+        while consumed:
+            discard = min(consumed, 64 * 1024)
+            await reader.readexactly(discard)
+            consumed -= discard
+        try:
+            await reader.readuntil(b"\n")
+        except asyncio.LimitOverrunError as exc:
+            consumed = exc.consumed
+        else:
+            match = _RECORD_SEQ_PREFIX.match(prefix)
+            return int(match[1]) if match else None
+
+
 async def _send_cli(text: str, paths: list[str], *, sender: str = "hermes") -> dict:
     command = _cli_command()
     args = ["send", "-"]
@@ -131,6 +156,9 @@ class HermexAdapter(BasePlatformAdapter):
         self._listener: asyncio.Task | None = None
         self._failed_record: tuple[str, int] | None = None
         self._dispatch_failures = 0
+        self._position: tuple[str, int] | None = None  # Handed to Hermes; the saved cursor may lag behind.
+        self._unsaved_cursor: tuple[str, int] | None = None
+        self._cursor_retry: asyncio.Task | None = None
 
     @property
     def authorization_is_upstream(self) -> bool:
@@ -147,33 +175,85 @@ class HermexAdapter(BasePlatformAdapter):
         self._listener = asyncio.create_task(self._supervise_listener(_cli_command()))
         return True
 
+    async def _stop_listener(self) -> None:
+        for task in (self._listener, self._cursor_retry):
+            if task is not None:
+                task.cancel()
+                await asyncio.wait({task})  # Never raises the task's own failure into Hermes's teardown.
+        self._listener = self._cursor_retry = None
+
+    async def cancel_background_tasks(self) -> None:
+        # Hermes calls this before disconnect() and it drops held inputs, so stop reading (and checkpointing) first.
+        await self._stop_listener()
+        await super().cancel_background_tasks()
+
     async def disconnect(self) -> None:
         self._mark_disconnected()
-        if self._listener is not None:
-            self._listener.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._listener
-            self._listener = None
+        await self._stop_listener()
+        if self._unsaved_cursor is not None:
+            self._write_cursor()
+        self._position = self._unsaved_cursor = None  # A reconnect resumes from the saved cursor.
+
+    def _write_cursor(self) -> bool:
+        store_id, seq = self._unsaved_cursor
+        try:
+            atomic_json_write(self._cursor_path, {"storeId": store_id, "seq": seq}, mode=0o600, fsync_dir=True)
+        except OSError as exc:
+            logger.warning("[hermex] Could not save cursor at seq %d (%s)", seq, type(exc).__name__)
+            return False
+        self._unsaved_cursor = None
+        return True
+
+    async def _retry_cursor_write(self) -> None:
+        delay = _BACKOFF_INITIAL
+        while self._unsaved_cursor is not None:
+            await asyncio.sleep(delay + random.uniform(0, delay / 4))
+            if self._unsaved_cursor is not None:
+                self._write_cursor()
+            delay = min(delay * 2, _BACKOFF_MAX)
 
     def _save_cursor(self, store_id: str, seq: int) -> None:
-        atomic_json_write(self._cursor_path, {"storeId": store_id, "seq": seq}, mode=0o600, fsync_dir=True)
+        """Save the cursor, retrying only the write in the background if it fails."""
+        if self._position is None or self._position[0] != store_id:
+            return  # Deferred by Hermes until after a disconnect or store change.
+        self._unsaved_cursor = (store_id, seq)
+        if not self._write_cursor() and (self._cursor_retry is None or self._cursor_retry.done()):
+            self._cursor_retry = asyncio.create_task(self._retry_cursor_write())
+
+    async def _checkpoint(self, store_id: str, seq: int) -> None:
+        self._position = (store_id, seq)
+
+        async def persist() -> None:
+            self._save_cursor(store_id, seq)
+
+        if when_returned_inputs_durable is None:
+            await persist()
+        else:
+            # Hermes may run this later; keep reading so a held busy-session burst can still merge.
+            await when_returned_inputs_durable(self, persist)
 
     async def _resume_cursor(self, command: str) -> tuple[str, int]:
         status = await _cli_json(command, "status")
         store_id, latest = status.get("storeId"), status.get("latestSeq")
         if not isinstance(store_id, str) or not store_id or not _is_seq(latest):
             raise HermexCLIError("hermex status returned an invalid storeId or latestSeq")
+        if self._position is not None and self._position[0] == store_id:
+            return self._position
         try:
             cursor = json.loads(self._cursor_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            self._save_cursor(store_id, latest)
-            return store_id, latest
-        if not isinstance(cursor, dict) or not isinstance(cursor.get("storeId"), str) or not _is_seq(cursor.get("seq")):
-            raise ValueError("invalid hermex listener cursor")
-        if cursor["storeId"] != store_id:
-            self._save_cursor(store_id, 0)
-            return store_id, 0
-        return store_id, cursor["seq"]
+            cursor = None
+        else:
+            if (not isinstance(cursor, dict) or not isinstance(cursor.get("storeId"), str)
+                    or not _is_seq(cursor.get("seq"))):
+                raise ValueError("invalid hermex listener cursor")
+        if cursor is not None and cursor["storeId"] == store_id:
+            self._position = (store_id, cursor["seq"])
+        else:
+            first_run = cursor is None and self._position is None
+            self._position = (store_id, latest if first_run else 0)
+            self._save_cursor(*self._position)
+        return self._position
 
     async def _supervise_listener(self, command: str) -> None:
         delay = _BACKOFF_INITIAL
@@ -191,23 +271,33 @@ class HermexAdapter(BasePlatformAdapter):
 
     async def _listen(self, command: str, store_id: str, seq: int) -> None:
         process = await _spawn(
-            command, "listen", "--after", str(seq), stdin=asyncio.subprocess.DEVNULL,
+            command, "listen", "--store", store_id, "--after", str(seq), stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=_LISTENER_LIMIT,
         )
         try:
-            while line := await process.stdout.readline():
-                if not line.endswith(b"\n"):
-                    raise HermexCLIError("hermex listen ended with a partial JSON line")
-                record = json.loads(line)
-                next_seq = record["seq"]
-                if not _is_seq(next_seq):
-                    raise HermexCLIError("hermex listen returned an invalid seq")
-                if next_seq <= seq:
-                    continue
-                await self._dispatch_or_retry(record, store_id, next_seq)
-                self._save_cursor(store_id, next_seq)
+            while True:
+                try:
+                    line = await process.stdout.readuntil(b"\n")
+                except asyncio.LimitOverrunError as exc:
+                    next_seq = await _discard_overlong_line(process.stdout, exc.consumed)
+                    logger.warning("[hermex] Skipping oversized listen record (seq %s)",
+                                   next_seq if next_seq is not None else "unknown")
+                    if next_seq is None or next_seq <= seq:
+                        continue
+                else:
+                    record = json.loads(line)
+                    next_seq = record["seq"]
+                    if not _is_seq(next_seq):
+                        raise HermexCLIError("hermex listen returned an invalid seq")
+                    if next_seq <= seq:
+                        continue
+                    await self._dispatch_or_retry(record, store_id, next_seq)
+                await self._checkpoint(store_id, next_seq)
                 seq = next_seq
-            raise HermexCLIError(f"hermex listen ended (exit {await process.wait()})")
+        except asyncio.IncompleteReadError as exc:
+            if exc.partial:
+                raise HermexCLIError("hermex listen ended with a partial JSON line") from None
+            raise HermexCLIError(f"hermex listen ended (exit {await process.wait()})") from None
         finally:
             if process.returncode is None:
                 with suppress(ProcessLookupError):

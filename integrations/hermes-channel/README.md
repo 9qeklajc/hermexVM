@@ -16,20 +16,32 @@ For a named profile, symlink into that profile's `plugins/` directory and enable
 
 ## Inbound delivery
 
-The first run starts at the end of the channel store. Later runs resume from an atomic cursor at `<Hermes home>/plugin-data/hermes-channel/cursor.json`; if the store is recreated, the new store is read from the beginning. An event that fails dispatch three times is logged by sequence number and skipped.
+The first run starts at the end of the channel store. Later runs resume from an atomic cursor at `<Hermes home>/plugin-data/hermes-channel/cursor.json`; if the store is recreated, the new store is read from the beginning. The listener needs a `hermex` CLI that supports `listen --store`. Oversized records and events that fail dispatch three times are logged and skipped.
 
-On an abrupt gateway kill in the short gap after hand-off, Hermes can miss an agent turn; the message itself remains in the channel store and the app. Normal stops, restarts, and listener crashes resume from the checkpoint without that gap.
+The cursor moves only after a message was handed to Hermes. While a session is busy, Hermes can hold a message briefly to merge it with the next one; if Hermes reports when such messages are committed (`when_returned_inputs_durable`), the cursor waits for that, while the listener reads on. A normal stop during this time therefore replays the held messages at the next start. Older Hermes versions without that report move the cursor right after hand-off, so they can lose a held message.
+
+If the cursor cannot be saved, only the write is retried; the message is not handed over again while the gateway runs. It can be handed over again after a restart, where Hermes versions that keep a durable queue recognise its id.
+
+One gap remains: Hermes does not report on a message that starts a turn in an idle session. If the gateway stops in the instant between that hand-off and Hermes saving the message, the agent misses it. In every case the message stays in the channel store and in the app.
 
 ## Tests
 
-Run with the Hermes Agent checkout on `PYTHONPATH`, using its venv with pytest available. Use a fresh temporary home and disable Hermes dependency installation so the live install is not used:
+From the repository root, set `HERMES_AGENT` to the Hermes Agent checkout. Pytest is installed into a temporary directory, not into the Hermes venv. The tests use a fresh home and disable Hermes dependency installation. The tests using the real CLI are skipped if it has not been built (`pnpm bridge:build`); the inbound one is also skipped while the built CLI lacks `listen --store`. Pip may warn about a `packaging` version conflict; it only affects the temporary directory.
 
 ```sh
-agent=/path/to/hermes-agent
+agent=${HERMES_AGENT:?Set HERMES_AGENT to the Hermes Agent checkout}
+python="$agent/venv/bin/python"
+[ -x "$python" ] || python="$agent/.venv/bin/python"
 sandbox=$(mktemp -d)
 mkdir "$sandbox/hermes"
-HOME="$sandbox" HERMES_HOME="$sandbox/hermes" HERMES_DISABLE_LAZY_INSTALLS=1 \
-  PYTHONPATH="$agent${PYTHONPATH:+:$PYTHONPATH}" PYTHONDONTWRITEBYTECODE=1 \
-  "$agent/venv/bin/python" -m pytest -p no:cacheprovider --basetemp "$sandbox/pytest" \
-  integrations/hermes-channel/tests
+(
+  export HOME="$sandbox" HERMES_HOME="$sandbox/hermes" HERMES_DISABLE_LAZY_INSTALLS=1
+  export PYTHONDONTWRITEBYTECODE=1
+  "$python" -m pip --disable-pip-version-check install --no-cache-dir --target "$sandbox/deps" 'pytest>=8,<10' &&
+    PYTHONPATH="$agent:$sandbox/deps" "$python" -m pytest -p no:cacheprovider \
+      --basetemp "$sandbox/pytest" integrations/hermes-channel/tests
+)
+result=$?
+rm -rf "$sandbox"
+[ "$result" -eq 0 ]
 ```
