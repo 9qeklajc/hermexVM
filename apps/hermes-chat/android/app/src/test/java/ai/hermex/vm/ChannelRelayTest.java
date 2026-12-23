@@ -3,6 +3,7 @@ package ai.hermex.vm;
 import static org.junit.Assert.*;
 
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -86,6 +87,42 @@ public class ChannelRelayTest {
                 assertEquals("[\"EVENT\"]", handled.poll(5, TimeUnit.SECONDS));
                 assertEquals("[\"EOSE\",\"hermex-channel\"]", handled.poll(5, TimeUnit.SECONDS));
                 assertEquals("completed", handled.poll(5, TimeUnit.SECONDS));
+            } finally {
+                executor.submit(connection::close).get(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            executor.shutdownNow();
+            http.dispatcher().executorService().shutdownNow();
+            http.connectionPool().evictAll();
+        }
+    }
+
+    @Test public void handlesEveryStoredDoorbellOfABurst() throws Exception {
+        BlockingQueue<String> handled = new LinkedBlockingQueue<>();
+        CountDownLatch slow = new CountDownLatch(1);
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
+        OkHttpClient http = new OkHttpClient();
+        try (MockWebServer relay = new MockWebServer()) {
+            relay.enqueue(new MockResponse().withWebSocketUpgrade(new WebSocketListener() {
+                @Override public void onMessage(WebSocket socket, String text) {
+                    for (int i = 0; i < ChannelDoorbell.STORED_DOORBELLS; i++) socket.send("[" + i + "]");
+                    socket.send("[\"EOSE\",\"hermex-channel\"]");
+                }
+            }));
+            relay.start();
+            ChannelRelay connection = new ChannelRelay(http, relay.url("/").toString(), "REQ", executor, () -> 0, frame -> {
+                // Posting the first notification takes longer than receiving the rest.
+                try { slow.await(5, TimeUnit.SECONDS); } catch (InterruptedException e) { throw new IllegalStateException(e); }
+                handled.add(frame);
+            });
+            try {
+                executor.execute(connection::check);
+                Thread.sleep(500);
+                slow.countDown();
+                for (int i = 0; i < ChannelDoorbell.STORED_DOORBELLS; i++) {
+                    assertEquals("[" + i + "]", handled.poll(5, TimeUnit.SECONDS));
+                }
+                assertEquals("[\"EOSE\",\"hermex-channel\"]", handled.poll(5, TimeUnit.SECONDS));
             } finally {
                 executor.submit(connection::close).get(5, TimeUnit.SECONDS);
             }

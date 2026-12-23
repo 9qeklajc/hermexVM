@@ -233,7 +233,8 @@ export function Markdown({
     }
 
     // Heading
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    // Must match whatever ends a paragraph below, so also a lone \r in the line.
+    const heading = /^(#{1,6})\s+(.*)$/s.exec(line);
     if (heading) {
       const level = (heading[1] ?? "#").length;
       const content = renderInline(heading[2] ?? "", client);

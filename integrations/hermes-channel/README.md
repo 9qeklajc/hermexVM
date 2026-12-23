@@ -12,7 +12,7 @@ ln -s /absolute/path/to/checkout/integrations/hermes-channel ~/.hermes/plugins/h
 hermes plugins enable hermes-channel
 ```
 
-For a named profile, symlink into that profile's `plugins/` directory and enable the plugin in that profile. On the next gateway start, the plugin listens for new messages. Use `send_message` with `target="hermex:<channel id>"` or set `deliver=hermex:<channel id>` on a cron job. Without an id both go to `phone`, the main channel, or to the id in `HERMEX_HOME_CHANNEL`. An unknown or archived channel is an error. Outbound delivery writes to the store even when the gateway is down.
+For a named profile, symlink into that profile's `plugins/` directory and enable the plugin in that profile. On the next gateway start, the plugin listens for new messages. Use `send_message` with `target="hermex:<channel id>"` or set `deliver=hermex:<channel id>` on a cron job. Without an id both go to `phone`, the main channel, or to the id in `HERMEX_HOME_CHANNEL`. An unknown channel is an error; an archived one is restored. Outbound delivery writes to the store even when the gateway is down.
 
 Build the CLI before you restart the gateway with a new plugin version: channels other than `phone` need a CLI that knows `--channel`.
 
