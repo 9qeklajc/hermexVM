@@ -119,6 +119,21 @@ export function SettingsScreen() {
     <div className="screen settings-screen">
       <TopBar title="Settings" subtitle={activeBridgeName ?? undefined} back />
       <div className="settings-content">
+        <button
+          type="button"
+          className="settings-section settings-link"
+          onClick={() => nav.push({ kind: "spending" })}
+        >
+          <span className="settings-section-heading">
+            <strong>Spending</strong>
+            <span className="field-help">
+              Estimated value of your AI usage, per day and model
+            </span>
+          </span>
+          <span className="profile-model-chevron" aria-hidden>
+            ›
+          </span>
+        </button>
         {channel.availability === "available" && background !== null ? (
           <section className="settings-section">
             <label className="settings-section-heading settings-heading-row">

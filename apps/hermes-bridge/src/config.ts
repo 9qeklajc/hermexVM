@@ -108,6 +108,10 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
     env.HERMES_BRIDGE_FILE_TRANSFER_ROOT?.trim() ||
     join(homedir(), ".hermes-bridge", "files");
 
+  const piSessions =
+    env.HERMES_BRIDGE_PI_SESSIONS?.trim() ||
+    join(homedir(), ".pi", "agent", "sessions");
+
   const serviceUrl = optionalHttpUrl(
     env.HERMES_WHISPER_SERVICE_URL,
     "HERMES_WHISPER_SERVICE_URL",
@@ -169,6 +173,7 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
     agentRoot,
     dataRoot,
     fileTransferRoot,
+    piSessions,
     public: parseStrictBoolean(env, "HERMES_BRIDGE_PUBLIC", false),
     requireEncryption: parseStrictBoolean(
       env,

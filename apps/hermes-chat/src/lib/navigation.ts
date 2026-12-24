@@ -6,6 +6,7 @@ export type Screen =
   | { kind: "channel"; channel: string }
   | { kind: "agents" }
   | { kind: "settings" }
+  | { kind: "spending" }
   | {
       kind: "profile-settings";
       agentId: string;

@@ -8,6 +8,7 @@ import { ChatsScreen } from "./screens/Chats";
 import { CachedChatScreen, ChatScreen } from "./screens/Chat";
 import { SettingsScreen } from "./screens/Settings";
 import { ProfileSettingsScreen } from "./screens/ProfileSettings";
+import { SpendingScreen } from "./screens/Spending";
 import { TabBar } from "./components/TabBar";
 import { Spinner } from "./components/ui";
 import { connectionGate } from "@contexcgi/client";
@@ -24,6 +25,8 @@ function renderScreen(screen: Screen, hasClient: boolean) {
       return <ChannelScreen id={screen.channel} />;
     case "settings":
       return <SettingsScreen />;
+    case "spending":
+      return <SpendingScreen />;
     case "profile-settings":
       return (
         <ProfileSettingsScreen

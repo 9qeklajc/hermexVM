@@ -116,6 +116,7 @@ const queryCachePersistence = createQueryCachePersistence({
 
 export const queryKeys = {
   bridge: (bridgeId: string) => ["bridge", bridgeId] as const,
+  costs: (bridgeId: string) => ["bridge", bridgeId, "costs"] as const,
   agents: (bridgeId: string) => ["bridge", bridgeId, "agents"] as const,
   chats: (bridgeId: string, agentId: string) =>
     ["bridge", bridgeId, "agents", agentId, "chats"] as const,

@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { generateSecretKey, getPublicKey } from "nostr-tools";
 import { bytesToHex } from "nostr-tools/utils";
 import { startHermesBridge } from "../apps/hermes-bridge/src/bridge.js";
+import { FakeHermes } from "../apps/hermes-bridge/src/cost-fixture.js";
 import { HermesChatClient } from "../packages/client/src/index.js";
 import type {
   HermesActivityEvent,
@@ -152,6 +153,7 @@ async function main(): Promise<void> {
   }
   const fixture = fakeHermesFixture();
   const { hermesHome, dataRoot } = fixture;
+  const piSessions = join(fixture.root, "pi");
 
   const cleanup = async () => {
     relayProc?.kill("SIGTERM");
@@ -172,6 +174,7 @@ async function main(): Promise<void> {
       agentRoot: "/unused-in-smoke",
       hermesHome,
       dataRoot,
+      piSessions,
       allowedPublicKeys: [getPublicKey(clientKey), getPublicKey(watcherKey)],
       gatewayCommand: { command: process.execPath, args: [FAKE_GATEWAY] },
     });
@@ -498,6 +501,44 @@ async function main(): Promise<void> {
       "spoken text is not logged",
     );
     console.log("✓ speech output, cancelled on the bridge, text not logged");
+
+    // A channel with an agent and a model without a price, and one Pi call.
+    const now = Date.now();
+    const hermes = new FakeHermes(fixture.hermesHome);
+    hermes.prices({ openai: { "gpt-test": { input: 1, output: 10 } } });
+    hermes.session(
+      { id: "s", source: "hermex", chatId: "phone" },
+      { id: "w", parent: "s", config: { _delegate_from: "s" } },
+    );
+    hermes.usage(
+      { session: "s", input: 1_000_000, first: now },
+      { session: "w", output: 100_000, first: now },
+      { session: "w", model: "home-made", input: 5, first: now },
+    );
+    mkdirSync(piSessions);
+    const piCall = {
+      ...{ role: "assistant", model: "gpt-test", timestamp: now },
+      usage: { input: 3_000_000 },
+    };
+    writeFileSync(
+      join(piSessions, "s.jsonl"),
+      `${JSON.stringify({ type: "message", message: piCall })}\n`,
+    );
+    const value = await client.chatCosts({ channel: "phone" });
+    assert(
+      value.own.usd === 1 &&
+        value.agents.usd === 1 &&
+        value.total.unpricedTokens === 5,
+      `costs of a channel, got ${JSON.stringify(value)}`,
+    );
+    const spending = await client.costsSummary();
+    assert(
+      spending.hermes.total.usd === 2 &&
+        spending.pi?.total.usd === 3 &&
+        spending.days.length === 1,
+      `costs per day, got ${JSON.stringify(spending)}`,
+    );
+    console.log("✓ estimated costs of a channel, and per day with Pi apart");
 
     await client.close();
     await bridge.close();

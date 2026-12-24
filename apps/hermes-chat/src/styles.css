@@ -3454,6 +3454,148 @@ body {
   font-size: 20px;
 }
 
+/* Estimated value: the figure in a header, its sheet and the spending page. */
+.cost-figure {
+  position: relative;
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+/* A finger needs more room than the line has. */
+.cost-figure::after {
+  content: "";
+  position: absolute;
+  inset: -14px -6px;
+}
+
+.cost-figure:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+
+.chat-context-chips .cost-figure {
+  padding: 0 4px;
+  color: var(--muted-foreground);
+  font-size: 11.5px;
+}
+
+.topbar-subtitle:has(.channel-subtitle) {
+  overflow: visible;
+}
+
+.channel-subtitle {
+  display: flex;
+  gap: 8px;
+}
+
+.channel-subtitle > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cost-list {
+  margin: 0;
+}
+
+.cost-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+}
+
+.cost-row dt {
+  min-width: 0;
+}
+
+.cost-row dt span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.cost-row dt .field-help {
+  margin-top: 0;
+}
+
+.cost-row dd,
+.cost-days td {
+  flex-shrink: 0;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.cost-incomplete {
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--gold-soft);
+  font-size: 13px;
+}
+
+.cost-total {
+  gap: 6px;
+}
+
+.cost-total h2,
+.settings-section > h2,
+.context-sheet h3 {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.cost-days {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.cost-days :is(th, td) {
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.cost-days th {
+  font-weight: 500;
+  text-align: left;
+}
+
+.cost-days thead th {
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+}
+
+.cost-days thead th:not(:first-child) {
+  text-align: right;
+}
+
+.settings-link {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-link .settings-section-heading strong {
+  font-size: 16px;
+}
+
+.settings-link .field-help {
+  display: block;
+}
+
 .context-sheet {
   gap: 16px;
   font-size: 14px;

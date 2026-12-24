@@ -36,6 +36,7 @@ import type { RoutstrMediaConfig } from "./media.js";
 import { ActivityTracker } from "./activity.js";
 import { ChannelStore } from "./channel-store.js";
 import { registerChannelTools } from "./channel-tools.js";
+import { Costs, registerCostTools } from "./cost-tools.js";
 import { ChannelDoorbell } from "./channel-doorbell.js";
 import {
   ContextWindows,
@@ -67,6 +68,8 @@ export type HermesBridgeConfig = {
   speech?: SpeechServiceConfig;
   /** Root directory for file transfer uploads. When set, file transfer tools are registered. */
   fileTransferRoot?: string;
+  /** Pi's session files, for the spending page. Omit to leave Pi out. */
+  piSessions?: string;
   /** Optional direct routstr-rs node URL + prepaid sk- key for image/video generation. */
   routstrMedia?: RoutstrMediaConfig;
 };
@@ -202,6 +205,14 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     config.hermesHome,
     contextWindows,
   );
+  // A display must not keep the bridge from starting.
+  let costs: Costs | undefined;
+  try {
+    costs = new Costs(config.hermesHome, dataRoot, config.piSessions);
+    registerCostTools(server, costs);
+  } catch (error) {
+    console.warn("[bridge] costs are unavailable:", String(error));
+  }
   const doorbell = new ChannelDoorbell(
     channelStore,
     activity,
@@ -214,6 +225,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     await relayPool.watchDelivery(signer, publicKey);
   } catch (error) {
     doorbell.close();
+    costs?.close();
     await channelStore.close();
     await relayPool.disconnect();
     throw error;
@@ -228,6 +240,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     speech,
     close: async () => {
       doorbell.close();
+      costs?.close();
       // Drain while clients can still receive the replies to their sends.
       await channelStore.close();
       await server.close();

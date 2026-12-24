@@ -27,6 +27,7 @@ import {
   useAutoGrow,
   useVisualViewportTop,
 } from "../components/ComposerParts";
+import { ConversationCost } from "../components/Costs";
 import { ContextCare } from "../components/ContextCare";
 import { FileUploader } from "../components/FileUploader";
 import { Markdown } from "../components/Markdown";
@@ -528,13 +529,23 @@ export function ChannelScreen({ id }: { id: string }) {
       <TopBar
         title={channel?.name ?? id}
         subtitle={
-          client && agent?.busy ? (
-            <span className="working-text">working…</span>
-          ) : isMain ? (
-            "Your main conversation"
-          ) : (
-            channel?.purpose
-          )
+          <span className="channel-subtitle">
+            {state.availability === "available" ? (
+              <ConversationCost
+                target={{ channel: id }}
+                running={Boolean(agent?.busy)}
+              />
+            ) : null}
+            <span>
+              {client && agent?.busy ? (
+                <span className="working-text">working…</span>
+              ) : isMain ? (
+                "Your main conversation"
+              ) : (
+                channel?.purpose
+              )}
+            </span>
+          </span>
         }
         back
         trailing={

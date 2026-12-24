@@ -32,6 +32,8 @@ import {
   HERMES_MODELS_LIST_TOOL_NAME,
   HERMES_CHAT_COMPRESS_TOOL_NAME,
   HERMES_CHAT_CONTEXT_TOOL_NAME,
+  HERMES_COSTS_CHAT_TOOL_NAME,
+  HERMES_COSTS_SUMMARY_TOOL_NAME,
   HERMES_MODEL_SWITCH_TOOL_NAME,
   HERMES_REASONING_SET_TOOL_NAME,
   HERMES_MEDIA_GENERATE_IMAGE_TOOL_NAME,
@@ -89,6 +91,9 @@ import {
   type HermesModelOptions,
   type HermesChatCompressResult,
   type HermesChatContextResult,
+  type HermesCostsChatInput,
+  type HermesCostsChatResult,
+  type HermesCostsSummaryResult,
   type HermesModelSwitchResult,
   type HermesReasoningSetResult,
   type HermesProjectsResult,
@@ -626,6 +631,16 @@ export class HermesChatClient {
     chatId: string,
   ): Promise<HermesChatContextResult> {
     return this.call(HERMES_CHAT_CONTEXT_TOOL_NAME, { agentId, chatId });
+  }
+
+  /** Estimated value of one conversation or channel, with its agents. */
+  chatCosts(input: HermesCostsChatInput): Promise<HermesCostsChatResult> {
+    return this.call(HERMES_COSTS_CHAT_TOOL_NAME, input);
+  }
+
+  /** Estimated value of everything, per day and per model. */
+  costsSummary(): Promise<HermesCostsSummaryResult> {
+    return this.call(HERMES_COSTS_SUMMARY_TOOL_NAME);
   }
 
   /**

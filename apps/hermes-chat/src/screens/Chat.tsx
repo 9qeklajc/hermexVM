@@ -63,6 +63,7 @@ import {
   useReader,
 } from "../components/SpeechControls";
 import { formatBridgeMediaMarkdown } from "../components/MediaRenderer";
+import { ConversationCost } from "../components/Costs";
 import { ChatContextCare } from "../components/ContextCare";
 import { ModelPicker } from "../components/ModelPicker";
 import { ProjectPicker } from "../components/ProjectPicker";
@@ -1486,6 +1487,13 @@ export function ChatScreen({
               onFresh={() =>
                 nav.push({ kind: "chat", agentId, agentName, chatId: null })
               }
+            />
+          ) : null}
+          {chatIdRef.current ? (
+            <ConversationCost
+              key={`cost:${chatIdRef.current}`}
+              target={{ agentId, chatId: chatIdRef.current }}
+              running={running || workingExternally}
             />
           ) : null}
           {modelChip ? (

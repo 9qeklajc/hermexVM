@@ -749,6 +749,10 @@ export const HERMES_MODEL_SWITCH_TOOL_NAME = "hermes.model.switch";
 export const HERMES_CHAT_CONTEXT_TOOL_NAME = "hermes.chat.context";
 /** Summarise the conversation's older messages (tui_gateway session.compress). */
 export const HERMES_CHAT_COMPRESS_TOOL_NAME = "hermes.chat.compress";
+/** Estimated value of one conversation or channel, with the agents it hired. */
+export const HERMES_COSTS_CHAT_TOOL_NAME = "hermes.costs.chat";
+/** Estimated value of everything, per day and per model. */
+export const HERMES_COSTS_SUMMARY_TOOL_NAME = "hermes.costs.summary";
 /** Switch the conversation's reasoning effort (proxies config.set reasoning). */
 export const HERMES_REASONING_SET_TOOL_NAME = "hermes.reasoning.set";
 /** Generate one or more images via a configured Routstr / OpenAI-compatible node. */
@@ -770,6 +774,63 @@ export type HermesRelaysEnsureInput = { relays: string[] };
 export type HermesRelaysEnsureResult = {
   relays: string[];
   added: string[];
+};
+
+/**
+ * What some usage would cost at the public API list prices. It is not a bill:
+ * most models run on a subscription.
+ */
+export type HermesCost = {
+  /** Value of the tokens with a known price; missing if there are none. */
+  usd?: number;
+  tokens: number;
+  /** Tokens of models without a known price. `usd` is then incomplete. */
+  unpricedTokens?: number;
+};
+export type HermesModelCost = HermesCost & {
+  /** Empty if the source did not record it. */
+  model: string;
+};
+export type HermesCostsChatInput =
+  { agentId: string; chatId: string } | { channel: string };
+export type HermesCostsChatResult = {
+  total: HermesCost;
+  /** The conversation itself. */
+  own: HermesCost;
+  /** Everything it hired, including the agents of its agents. */
+  agents: HermesCost & { count: number };
+  /** Most valuable first. */
+  models: HermesModelCost[];
+  /** Part of it was recorded without telling new and cached input apart. */
+  rough?: boolean;
+};
+export type HermesCostsDay = {
+  /** YYYY-MM-DD in `timeZone`. */
+  day: string;
+  hermes?: HermesCost;
+  pi?: HermesCost;
+};
+export type HermesCostsSource = {
+  total: HermesCost;
+  /** Usage that is known, but not on which day it happened. */
+  undated?: HermesCost;
+  models: HermesModelCost[];
+};
+export type HermesCostsSummaryResult = {
+  hermes: HermesCostsSource;
+  /** Pi coding sessions; missing if the bridge does not read any. */
+  pi?: HermesCostsSource & {
+    /** The first read of the session files is still under way. */
+    loading?: boolean;
+  };
+  /** Newest first; days without usage are left out. */
+  days: HermesCostsDay[];
+  /** There are more days than listed; the totals include them. */
+  olderDays?: boolean;
+  /** First day (YYYY-MM-DD) from which Hermes usage is recorded daily. */
+  recordedSince: string;
+  timeZone: string;
+  rough?: boolean;
 };
 
 /** One Hermes profile, presented as a chattable agent ("contact"). */
