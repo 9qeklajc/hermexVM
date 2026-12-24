@@ -3553,6 +3553,10 @@ body {
   font-weight: 650;
 }
 
+.context-sheet h3 {
+  margin-bottom: 4px;
+}
+
 .cost-days {
   width: 100%;
   border-collapse: collapse;
