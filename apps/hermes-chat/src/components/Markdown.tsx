@@ -1,5 +1,6 @@
-import { createElement, Fragment, type ReactNode } from "react";
+import { createElement, Fragment, memo, type ReactNode } from "react";
 import type { HermesChatClient } from "../lib/api";
+import { CodeBlock, InlineCode } from "./Copy";
 import { classifyMediaUrl, MediaRenderer } from "./MediaRenderer";
 
 // A small, dependency-free Markdown renderer. Renders to React elements (never
@@ -26,11 +27,7 @@ function renderInline(
     if (m.index > last) nodes.push(text.slice(last, m.index));
     const tok = m[0];
     if (tok.startsWith("`")) {
-      nodes.push(
-        <code key={nextKey()} className="md-code">
-          {tok.slice(1, -1)}
-        </code>,
-      );
+      nodes.push(<InlineCode key={nextKey()} code={tok.slice(1, -1)} />);
     } else if (tok.startsWith("![")) {
       const inner = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(tok);
       if (inner) {
@@ -137,7 +134,9 @@ function renderLinesWithBreaks(
   return out;
 }
 
-export function Markdown({
+// Every render makes new keys, so unchanged text must not render again: it would
+// end a text selection and the "Copied" note.
+export const Markdown = memo(function Markdown({
   text,
   className,
   client,
@@ -178,11 +177,7 @@ export function Markdown({
       i++;
       while (i < lines.length && !/^```/.test(at(i))) code.push(at(i++));
       i++; // closing fence
-      blocks.push(
-        <pre key={nextKey()} className="md-pre">
-          <code>{code.join("\n")}</code>
-        </pre>,
-      );
+      blocks.push(<CodeBlock key={nextKey()} code={code.join("\n")} />);
       continue;
     }
 
@@ -313,4 +308,4 @@ export function Markdown({
       {blocks}
     </div>
   );
-}
+});

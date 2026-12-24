@@ -1,9 +1,14 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { Markdown } from "./components/Markdown";
 import {
   classifyMediaUrl,
   formatBridgeMediaMarkdown,
 } from "./components/MediaRenderer";
+
+const render = (text: string) =>
+  renderToStaticMarkup(createElement(Markdown, { text }));
 
 describe("media url classification and formatting", () => {
   it("classifies hermex-file image and video refs", () => {
@@ -49,12 +54,12 @@ describe("media url classification and formatting", () => {
   });
 
   it("renders a heading that contains a lone carriage return", () => {
-    expect(Markdown({ text: "# Build\rdone" })).toBeTruthy();
+    expect(render("# Build\rdone")).toContain("Build");
   });
 
   it("shows a malformed media reference as text", () => {
     const text = "![x](hermex-file://%zz.png)";
     expect(classifyMediaUrl("hermex-file://%zz.png")).toBeNull();
-    expect(() => Markdown({ text })).not.toThrow();
+    expect(render(text)).toContain("%zz.png");
   });
 });

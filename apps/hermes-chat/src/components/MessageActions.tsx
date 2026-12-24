@@ -16,8 +16,18 @@ export function MessageActions({
   onClose: () => void;
   children: ReactNode;
 }) {
+  // Letting go after the long press that opened this can count as a click here.
+  const pressed = useRef(false);
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onPointerDown={() => {
+        pressed.current = true;
+      }}
+      onClick={() => {
+        if (pressed.current) onClose();
+      }}
+    >
       <div
         className="message-actions"
         role="dialog"

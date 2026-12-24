@@ -81,6 +81,7 @@ import {
   useAutoGrow,
   useVisualViewportTop,
 } from "../components/ComposerParts";
+import { SelectTextSheet } from "../components/Copy";
 import { MessageActions, useMessagePress } from "../components/MessageActions";
 import {
   HandoffComposer,
@@ -298,6 +299,7 @@ export function ChatScreen({
   // Bumped when a local turn stream stalls, so the effect below re-attaches
   // to the (possibly still running) turn on the bridge.
   const [reattachTick, setReattachTick] = useState(0);
+  const [selecting, setSelecting] = useState<string | null>(null);
   const [selectedMessage, setSelectedMessage] =
     useState<SelectableMessage | null>(null);
   const [handoffSeed, setHandoffSeed] = useState<HandoffSeed | null>(null);
@@ -1705,7 +1707,19 @@ export function ChatScreen({
           <button type="button" onClick={() => void copySelected()}>
             Copy
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelecting(selectedMessage.text);
+              setSelectedMessage(null);
+            }}
+          >
+            Select text
+          </button>
         </MessageActions>
+      ) : null}
+      {selecting !== null ? (
+        <SelectTextSheet text={selecting} onClose={() => setSelecting(null)} />
       ) : null}
       {canMutate && handoffSeed && chatIdRef.current ? (
         <HandoffComposer

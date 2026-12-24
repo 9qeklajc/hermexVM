@@ -32,6 +32,7 @@ import { ContextCare } from "../components/ContextCare";
 import { FileUploader } from "../components/FileUploader";
 import { Markdown } from "../components/Markdown";
 import { MediaRenderer } from "../components/MediaRenderer";
+import { SelectTextSheet } from "../components/Copy";
 import { MessageActions, useMessagePress } from "../components/MessageActions";
 import { ModelPicker } from "../components/ModelPicker";
 import {
@@ -357,6 +358,7 @@ export function ChannelScreen({ id }: { id: string }) {
   useAutoGrow(composer, text);
   const visualViewportTop = useVisualViewportTop();
   const [selected, setSelected] = useState<ReplyTarget | null>(null);
+  const [selecting, setSelecting] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -905,7 +907,19 @@ export function ChannelScreen({ id }: { id: string }) {
           <button type="button" onClick={() => void copySelected()}>
             Copy
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelecting(selected.text);
+              setSelected(null);
+            }}
+          >
+            Select text
+          </button>
         </MessageActions>
+      ) : null}
+      {selecting !== null ? (
+        <SelectTextSheet text={selecting} onClose={() => setSelecting(null)} />
       ) : null}
       {editing && engine && channel ? (
         <ChannelSheet
