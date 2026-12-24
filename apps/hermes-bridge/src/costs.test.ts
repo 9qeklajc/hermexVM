@@ -239,10 +239,10 @@ describe("prices", () => {
     };
     hermes.usage({ ...row, input: M });
     const before = chat({ channel: "phone" });
-    expect(before).toMatchObject({ total: { usd: 5 }, rough: true });
+    expect(before).toMatchObject({ total: { usd: 8 }, rough: true });
     hermes.usage({ ...row, input: M, cacheWrite: 2 * M });
     const after = chat({ channel: "phone" });
-    expect(after.total.usd).toBe(15);
+    expect(after.total.usd).toBe(24);
     expect(after.rough).toBeUndefined();
   });
 });

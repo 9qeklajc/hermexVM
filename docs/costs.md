@@ -11,7 +11,9 @@ nothing extra. Settings → Spending has everything per day and per model.
   `estimated_cost_usd` is not used.
 - **Prices:** Hermes' copy of the models.dev list (`models_dev_cache.json`): the
   maker's price, else OpenRouter's. Today's prices apply to old usage too. Surcharges
-  for very long requests and for Claude's one-hour cache are not in the estimate.
+  for very long requests are not in the estimate. Text that Claude saves is priced at
+  the one-hour rate, twice the input price, because Claude Code saves nearly all of it
+  that way; the list only has the five-minute rate.
 - **No known price:** the tokens are shown without an amount, and the total gets a
   "+" and a note. They never count as 0.
 - **Pi:** the session files under `~/.pi/agent/sessions`

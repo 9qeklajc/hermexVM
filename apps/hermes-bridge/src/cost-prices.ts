@@ -45,7 +45,10 @@ const plain = (model: string) =>
     .replace(/^.*\//, "")
     .replace(/[._]/g, "-");
 
-function priceOf(cost?: Record<string, unknown>): Price | undefined {
+function priceOf(
+  model: string,
+  cost?: Record<string, unknown>,
+): Price | undefined {
   const rate = (name: string) => {
     const value = cost?.[name];
     return typeof value === "number" && value >= 0 ? value : undefined;
@@ -58,7 +61,11 @@ function priceOf(cost?: Record<string, unknown>): Price | undefined {
     output,
     // Without a price of its own, cached text costs as much as other input.
     cacheRead: rate("cache_read") ?? input,
-    cacheWrite: rate("cache_write") ?? input,
+    // The list only has Claude's five-minute rate. Claude Code, which both
+    // bridges use, keeps text for an hour, at twice the price of input.
+    cacheWrite: model.startsWith("claude-")
+      ? 2 * input
+      : (rate("cache_write") ?? input),
   };
 }
 
@@ -80,7 +87,7 @@ export class PriceList {
         for (const [name, model] of Object.entries(catalog[id]?.models ?? {}))
           entries.set(plain(name), {
             name: name.replace(/^.*\//, ""),
-            price: priceOf(model.cost),
+            price: priceOf(plain(name), model.cost),
           });
         providers.set(id, entries);
       }

@@ -30,6 +30,7 @@ function Total({
       <strong className="context-headline">
         {formatCost(source.total, loading)}
       </strong>
+      <p className="field-help">All usage recorded so far, estimated</p>
       {loading ? (
         <p className="field-help" role="status">
           Still reading the session files…
