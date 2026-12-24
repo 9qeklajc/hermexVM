@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { App } from "@capacitor/app";
-import { channelNative, hasNativeChannel } from "../lib/channel-native";
 import { onMicrophoneClaim } from "../lib/microphone";
+import { holdScreen } from "../lib/screen";
 import {
   hasWakeWord,
   saveWakeSettings,
@@ -89,11 +89,7 @@ export function useWake(
 
   const keep = screenOn && status === "listening";
   useEffect(() => {
-    if (!keep || !hasNativeChannel) return;
-    const set = (on: boolean) =>
-      void channelNative.keepScreenOn({ on }).catch(() => {});
-    set(true);
-    return () => set(false);
+    if (keep) return holdScreen();
   }, [keep]);
   return status;
 }

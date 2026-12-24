@@ -9,9 +9,9 @@ import {
 import { App } from "@capacitor/app";
 import { Preferences } from "@capacitor/preferences";
 import type { HermesChatClient } from "@contexcgi/client";
-import { channelNative, hasNativeChannel } from "../lib/channel-native";
 import type { ChannelSync } from "../lib/channel";
 import type { ChatViewState } from "../lib/chat";
+import { holdScreen } from "../lib/screen";
 import { getSpeechOutput } from "../lib/speech";
 import {
   heardText,
@@ -260,11 +260,7 @@ function TalkControl({
 
   const awake = isLive(state.phase);
   useEffect(() => {
-    if (!awake || !hasNativeChannel) return;
-    const keep = (on: boolean) =>
-      void channelNative.keepScreenOn({ on }).catch(() => {});
-    keep(true);
-    return () => keep(false);
+    if (awake) return holdScreen();
   }, [awake]);
 
   /** Go on with an earlier message, or listen; `heard` asks one question. */
