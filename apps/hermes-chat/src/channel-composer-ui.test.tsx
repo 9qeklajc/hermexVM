@@ -54,7 +54,11 @@ const show = (change: Partial<ChannelSnapshot> = {}) => {
     cursor: { storeId: "s", seq: 3 },
     ...change,
   } satisfies ChannelSnapshot;
-  return renderToStaticMarkup(<ChannelScreen id="phone" />);
+  return renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelScreen id="phone" />
+    </QueryClientProvider>,
+  );
 };
 const draftKey = channelVoiceKey("bridge", "phone");
 const sendButton = (html: string) =>
