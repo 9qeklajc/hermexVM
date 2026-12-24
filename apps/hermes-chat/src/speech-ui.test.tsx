@@ -24,6 +24,14 @@ vi.mock("./lib/speech", async () => ({
   speakableText: (await import("./lib/speechText")).speakableText,
 }));
 
+const screenHolders = vi.hoisted(() => ({ count: 0 }));
+vi.mock("./lib/screen", () => ({
+  holdScreen: () => {
+    screenHolders.count++;
+    return () => void screenHolders.count--;
+  },
+}));
+
 let root: Root;
 let box: HTMLElement;
 let finish: (result: SpeakResult) => void;
@@ -165,18 +173,120 @@ it("does not read the history of a channel that is opened", async () => {
   expect(spoken()).toEqual([]);
 });
 
-it("stops in the background and does not read what arrived there", async () => {
+it("reads on while the screen is off, but not what arrives there", async () => {
   await show();
   await receive(3, "First");
   await setHidden(true);
-  expect(speech.stop).toHaveBeenCalledTimes(1);
+  expect(speech.stop).not.toHaveBeenCalled();
   await receive(4, "In the background");
+  await act(async () => finish("done"));
   await setHidden(false);
   await receive(5, "Delivered on return");
   expect(spoken()).toEqual(["First"]);
   vi.advanceTimersByTime(5_000);
   await receive(6, "Live");
   expect(spoken()).toEqual(["First", "Live"]);
+});
+
+/** The phone says that the sentence at this character begins. */
+const place = (at: number) =>
+  act(async () => speech.speak.mock.lastCall![1].onPlace(at));
+const REPLY = "One is here. Two is here. Three is here.";
+
+it("continues where a call or another player ended the reading", async () => {
+  await show();
+  await receive(3, REPLY);
+  await receive(4, "The next reply");
+  await place(REPLY.indexOf("Two"));
+  await setHidden(true);
+  await act(async () => finish("stopped"));
+  await setHidden(false);
+  expect(box.textContent).toContain("Reading stopped");
+  expect(spoken()).toHaveLength(1);
+  await act(async () => button("Continue reading")!.click());
+  expect(speech.speak.mock.lastCall![0]).toBe(REPLY);
+  expect(speech.speak.mock.lastCall![1]).toMatchObject({
+    from: REPLY.indexOf("Two"),
+  });
+  // What waited behind it is not lost either.
+  await act(async () => finish("done"));
+  expect(spoken().at(-1)).toBe("The next reply");
+  await act(async () => finish("done"));
+  expect(button("Continue reading")).toBeUndefined();
+});
+
+it("keeps the place after Stop, after leaving and after a restart", async () => {
+  await show();
+  await receive(3, REPLY);
+  await place(REPLY.indexOf("Three"));
+  await act(async () => button("Stop")!.click());
+  expect(button("Continue reading")).toBeTruthy();
+  await act(async () => root.unmount());
+  root = createRoot(box);
+  await show({}, "other");
+  expect(button("Continue reading")).toBeUndefined();
+  await show();
+  await act(async () => button("Start over")!.click());
+  expect(speech.speak.mock.lastCall![1]).toMatchObject({ from: 0 });
+  await place(REPLY.indexOf("Two"));
+  await act(async () => button("Stop")!.click());
+  await act(async () =>
+    box.querySelector<HTMLElement>("[aria-label^='Do not']")!.click(),
+  );
+  expect(button("Continue reading")).toBeUndefined();
+});
+
+it("offers to continue at the message itself", async () => {
+  const Message = () => {
+    const reader = useReader("main");
+    return <SpeechAction reader={reader} text={REPLY} close={() => {}} />;
+  };
+  await act(async () => root.render(<Message />));
+  await act(async () => button("Read aloud")!.click());
+  await place(REPLY.indexOf("Two"));
+  await act(async () => button("Stop reading")!.click());
+  expect(button("Read from the start")).toBeTruthy();
+  await act(async () => button("Continue reading")!.click());
+  expect(speech.speak.mock.lastCall![1]).toMatchObject({
+    from: REPLY.indexOf("Two"),
+  });
+});
+
+it("keeps the screen on while it reads, and lets it go in a pause", async () => {
+  let paused = false;
+  let tell = () => {};
+  Object.assign(speech, {
+    pause: vi.fn(),
+    resume: vi.fn(),
+    isPaused: () => paused,
+    onPaused: (listener: () => void) => {
+      tell = listener;
+      return () => {};
+    },
+  });
+  const pause = (now: boolean) =>
+    act(async () => {
+      paused = now;
+      tell();
+    });
+  await show();
+  expect(screenHolders.count).toBe(0);
+  await receive(3, REPLY);
+  expect(screenHolders.count).toBe(1);
+  await act(async () => button("Pause")!.click());
+  expect(speech).toHaveProperty("pause.mock.calls.length", 1);
+  await pause(true);
+  expect(screenHolders.count).toBe(0);
+  expect(box.textContent).toContain("Paused");
+  await act(async () => button("Continue reading")!.click());
+  expect(speech).toHaveProperty("resume.mock.calls.length", 1);
+  // As after a short call, when the phone goes on by itself.
+  await pause(false);
+  expect(screenHolders.count).toBe(1);
+  await act(async () => finish("done"));
+  expect(screenHolders.count).toBe(0);
+  for (const name of ["pause", "resume", "isPaused", "onPaused"])
+    delete (speech as Record<string, unknown>)[name];
 });
 
 it("keeps quiet while Talk or a recording runs", async () => {

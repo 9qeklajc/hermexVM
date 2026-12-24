@@ -1,6 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { HermesChannelMessage } from "@contexcgi/protocol";
 import type { ChannelSnapshot } from "../lib/channel";
+import {
+  dismissReading,
+  forgetReading,
+  interruptedReading,
+  offeredReading,
+  readAloud,
+  recoverReading,
+  useOfferedReading,
+} from "../lib/reading";
+import { holdScreen } from "../lib/screen";
 import {
   getSpeechOutput,
   speakableText,
@@ -45,10 +61,19 @@ async function whyNot(lang: Language): Promise<string> {
 
 export type Reader = ReturnType<typeof useReader>;
 
-/** Reads replies aloud while its screen shows `scope`, and stops with it. */
-export function useReader(scope: string) {
+const watchPause = (listener: () => void) =>
+  speech.onPaused?.(listener) ?? (() => {});
+const isPaused = () => speech.isPaused?.() ?? false;
+
+/**
+ * Reads replies aloud for the screen that shows `scope`, and stops with it. It
+ * goes on while the phone's screen is off. Without a scope nothing is kept.
+ */
+export function useReader(scope: string | null) {
   const [reading, setReading] = useState(false);
   const [error, setError] = useState("");
+  const paused = useSyncExternalStore(watchPause, isPaused, isPaused);
+  const offered = useOfferedReading(scope);
   const mounted = useRef(false);
   const visibleSince = useRef(0);
   const queue = useRef<Job[]>([]);
@@ -67,9 +92,9 @@ export function useReader(scope: string) {
 
   useEffect(() => {
     mounted.current = true;
+    void recoverReading();
     const visibility = () => {
-      if (document.hidden) stop();
-      else visibleSince.current = Date.now();
+      if (!document.hidden) visibleSince.current = Date.now();
     };
     document.addEventListener("visibilitychange", visibility);
     return () => {
@@ -79,32 +104,92 @@ export function useReader(scope: string) {
     };
   }, [scope, stop]);
 
-  const play = useCallback(async (job: Job) => {
-    const own = (run.current = ++runs.current);
-    queue.current = [];
-    setError("");
-    setReading(true);
-    for (let next: Job | undefined = job; next; next = queue.current.shift()) {
-      const result = await speech.speak(next.text, { lang: next.lang });
-      const problem = result === "error" ? await whyNot(next.lang) : "";
-      if (run.current !== own) return;
-      if (problem) setError(problem);
-      if (result === "stopped") break;
-    }
-    run.current = 0;
-    queue.current = [];
-    setReading(false);
-  }, []);
+  const awake = reading && !paused;
+  useEffect(() => {
+    if (awake) return holdScreen();
+  }, [awake]);
+
+  const play = useCallback(
+    async (job: Job, from = 0) => {
+      const own = (run.current = ++runs.current);
+      setError("");
+      setReading(true);
+      let interrupted = false;
+      for (
+        let next: Job | undefined = job;
+        next;
+        next = queue.current.shift()
+      ) {
+        const { text, lang } = next;
+        const result = await (scope === null
+          ? speech.speak(text, { lang })
+          : readAloud(speech, { scope, text, lang }, next === job ? from : 0));
+        const problem = result === "error" ? await whyNot(lang) : "";
+        if (run.current !== own) return;
+        if (problem) {
+          setError(problem);
+          const saved = scope !== null && offeredReading(scope);
+          if (saved && !saved.at) forgetReading(saved.id);
+        }
+        interrupted = result === "stopped";
+        if (interrupted) break;
+      }
+      run.current = 0;
+      // What waited is read after the rest of the one that was interrupted.
+      if (!interrupted) queue.current = [];
+      setReading(false);
+    },
+    [scope],
+  );
 
   /** Read this now, instead of what is being read. */
   const read = useCallback(
     (markdown: string, lang?: Language) => {
       const text = speakableText(markdown);
       if (!mounted.current || document.hidden) return;
+      queue.current = [];
       if (!text) setError("There is nothing to read aloud in this message.");
       else void play({ text, lang: lang ?? replyLanguage(text) });
     },
     [play],
+  );
+
+  /** Go on with what was interrupted, or with this message. */
+  const resume = useCallback(
+    (markdown?: string) => {
+      if (!mounted.current || document.hidden || scope === null) return;
+      if (run.current) return void speech.resume?.();
+      const saved =
+        markdown === undefined
+          ? offeredReading(scope)
+          : interruptedReading(scope, speakableText(markdown));
+      if (!saved) return;
+      const { text, at } = saved;
+      const lang = (saved.lang as Language) ?? replyLanguage(text);
+      void play({ text, lang }, at < text.length ? at : 0);
+    },
+    [play, scope],
+  );
+
+  const restart = useCallback(() => {
+    const saved = scope === null ? undefined : offeredReading(scope);
+    if (saved) read(saved.text, saved.lang as Language);
+  }, [read, scope]);
+
+  const pause = useCallback(() => void speech.pause?.(), []);
+
+  const dismiss = useCallback(() => {
+    queue.current = [];
+    const saved = scope === null ? undefined : offeredReading(scope);
+    if (saved) dismissReading(saved.id);
+  }, [scope]);
+
+  /** Whether this message was read in part. */
+  const wasInterrupted = useCallback(
+    (markdown: string) =>
+      scope !== null &&
+      Boolean(interruptedReading(scope, speakableText(markdown))),
+    [scope],
   );
 
   /** Read a reply that just arrived, after the current one, if the user wants. */
@@ -122,12 +207,18 @@ export function useReader(scope: string) {
       if (!text) return;
       const job = { text, lang: replyLanguage(text) };
       if (run.current) queue.current.push(job);
-      else void play(job);
+      else {
+        queue.current = [];
+        void play(job);
+      }
     },
     [play],
   );
 
-  return { reading, error, read, readNew, stop };
+  return {
+    ...{ reading, paused, error, offered: reading ? undefined : offered },
+    ...{ read, readNew, stop, pause, resume, restart, dismiss, wasInterrupted },
+  };
 }
 
 /**
@@ -168,18 +259,53 @@ export function useNewReplies(
   }, [live, client, cursor, viewed, channel, messages, onReply]);
 }
 
+const Small = ({ label, onClick }: { label: string; onClick: () => void }) => (
+  <button type="button" className="button secondary compact" onClick={onClick}>
+    {label}
+  </button>
+);
+
 export function SpeechStatus({ reader }: { reader: Reader }) {
-  if (!reader.reading && !reader.error) return null;
+  const { reading, paused, error, offered } = reader;
+  if (!reading && !error && !offered) return null;
   return (
     <div className="speech-status" role="status">
-      <span>{reader.error || "Reading aloud…"}</span>
-      <button
-        type="button"
-        className="button secondary compact"
-        onClick={reader.stop}
-      >
-        {reader.reading ? "Stop" : "Dismiss"}
-      </button>
+      <span>
+        {error ||
+          (!reading ? "Reading stopped" : paused ? "Paused" : "Reading aloud…")}
+      </span>
+      <div className="speech-status-actions">
+        {error ? (
+          <Small
+            label={reading ? "Stop" : "Dismiss"}
+            onClick={() => reader.stop()}
+          />
+        ) : reading ? (
+          <>
+            {paused ? (
+              <Small label="Continue reading" onClick={() => reader.resume()} />
+            ) : speech.pause ? (
+              <Small label="Pause" onClick={reader.pause} />
+            ) : null}
+            <Small label="Stop" onClick={reader.stop} />
+          </>
+        ) : (
+          <>
+            <Small label="Continue reading" onClick={() => reader.resume()} />
+            {offered!.at > 0 ? (
+              <Small label="Start over" onClick={reader.restart} />
+            ) : null}
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Do not continue reading"
+              onClick={reader.dismiss}
+            >
+              ×
+            </button>
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -194,17 +320,25 @@ export function SpeechAction({
   text: string;
   close: () => void;
 }) {
-  return (
+  const item = (label: string, action: () => void) => (
     <button
       type="button"
       onClick={() => {
         close();
-        if (reader.reading) reader.stop();
-        else reader.read(text);
+        action();
       }}
     >
-      {reader.reading ? "Stop reading" : "Read aloud"}
+      {label}
     </button>
+  );
+  if (reader.reading) return item("Stop reading", reader.stop);
+  if (!reader.wasInterrupted(text))
+    return item("Read aloud", () => reader.read(text));
+  return (
+    <>
+      {item("Continue reading", () => reader.resume(text))}
+      {item("Read from the start", () => reader.read(text))}
+    </>
   );
 }
 
@@ -212,7 +346,7 @@ export function VoiceSettings() {
   const [settings, setSettings] = useState(preferences);
   const [voices, setVoices] = useState<SpeechVoice[] | null>(null);
   const [lang, setLang] = useState<Language>(() => replyLanguage(""));
-  const reader = useReader("settings");
+  const reader = useReader(null);
   const update = (change: Partial<typeof settings>) => {
     const next = { ...settings, ...change };
     savePreferences(next);
@@ -252,7 +386,10 @@ export function VoiceSettings() {
       <label className="settings-section-heading settings-heading-row">
         <div>
           <h2>Read new replies aloud</h2>
-          <p>Only in the conversation that is open on the screen.</p>
+          <p>
+            Only in the conversation that is open. A reply that has begun is
+            read to its end, also when the screen turns off.
+          </p>
         </div>
         <input
           className="channel-notification-switch"

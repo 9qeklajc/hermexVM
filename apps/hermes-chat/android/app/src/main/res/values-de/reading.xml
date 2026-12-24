@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="reading_title">Vorlesen</string>
+    <string name="reading_running">Eine Antwort wird vorgelesen</string>
+    <string name="reading_paused">Angehalten</string>
+    <string name="reading_pause">Anhalten</string>
+    <string name="reading_resume">Weiterlesen</string>
+    <string name="reading_stop">Beenden</string>
+    <string name="reading_channel">Vorlesen</string>
+</resources>

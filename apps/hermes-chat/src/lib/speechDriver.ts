@@ -1,5 +1,14 @@
-import { Capacitor, registerPlugin } from "@capacitor/core";
-import type { SpeechOutput, SpeechVoice, SpeakResult } from "./speech";
+import {
+  Capacitor,
+  registerPlugin,
+  type PluginListenerHandle,
+} from "@capacitor/core";
+import type {
+  SpeakOptions,
+  SpeechOutput,
+  SpeechVoice,
+  SpeakResult,
+} from "./speech";
 import { speechPieces, type SpeechPiece } from "./speechPieces";
 import {
   SERVER_LIMIT_MS,
@@ -11,26 +20,61 @@ import { replyLanguage } from "./speechText";
 
 /**
  * A reply in several parts keeps audio focus from the first part until stop().
- * If a call or another app takes the focus in between, `next` is "stopped".
+ * If a call or another app takes the focus in between, `next` is "stopped";
+ * only a reading that was opened pauses instead.
  */
 type Part = "first" | "next";
+/** Where a part belongs in the text of the reading, see openReading. */
+type Place = { at?: number; end?: number; again?: boolean };
 const native = registerPlugin<{
   listVoices(): Promise<{ voices: SpeechVoice[] }>;
-  speak(o: {
-    text: string;
-    voiceId: string;
-    rate: number;
-    allowNetwork: boolean;
-    /** Missing when this is all there is to say. */
-    part?: Part;
-  }): Promise<{ result: SpeakResult }>;
-  /** Resolves when the audio has been heard to its end. */
-  play(o: {
-    audio: string;
-    rate: number;
-    part: Part;
-  }): Promise<{ result: SpeakResult }>;
+  /** Heard in the order of the calls; each resolves when it has been heard. */
+  speak(
+    o: Place & {
+      text: string;
+      voiceId: string;
+      rate: number;
+      allowNetwork: boolean;
+      /** Missing when this is all there is to say. */
+      part?: Part;
+    },
+  ): Promise<{ result: SpeakResult }>;
+  play(
+    o: Place & {
+      audio: string;
+      rate: number;
+      part: Part;
+    },
+  ): Promise<{ result: SpeakResult }>;
   stop(): Promise<void>;
+  /**
+   * What follows may be read to its end while the screen is off. Only allowed
+   * while the app is on the screen.
+   */
+  openReading(o: {
+    id: string;
+    text: string;
+    /** Where sentences start; reading starts at the first one. */
+    cuts: number[];
+    rate: number;
+  }): Promise<void>;
+  /** Reads the rest if Android freezes this page before it is handed over. */
+  restVoice(o: {
+    id: string;
+    voiceId: string;
+    allowNetwork: boolean;
+  }): Promise<void>;
+  pause(): Promise<void>;
+  resume(): Promise<void>;
+  lastPlace(): Promise<{ id: string; at: number; done: boolean }>;
+  addListener(
+    event: "place",
+    listener: (place: { id: string; at: number }) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    event: "reading",
+    listener: (event: { state: "playing" | "paused" | "ended" }) => void,
+  ): Promise<PluginListenerHandle>;
 }>("SpeechOutput");
 const android = () => Capacitor.getPlatform() === "android";
 const synth = () => globalThis.speechSynthesis;
@@ -105,6 +149,34 @@ export function selectVoice(voices: SpeechVoice[], lang: string, id?: string) {
   return offline[0];
 }
 
+let paused = false;
+const pauseListeners = new Set<() => void>();
+function setPaused(now: boolean) {
+  if (now === paused) return;
+  paused = now;
+  for (const listener of pauseListeners) listener();
+}
+/** The reading that runs now. */
+let reading: { id: string; onPlace?: (at: number) => void } | undefined;
+let listening = false;
+function listenToPhone() {
+  if (listening) return;
+  listening = true;
+  void native
+    .addListener("place", ({ id, at }) => {
+      if (reading?.id === id) reading.onPlace?.(at);
+    })
+    .catch(() => {});
+  void native
+    .addListener("reading", ({ state }) => setPaused(state === "paused"))
+    .catch(() => {});
+}
+
+/** How far the last reading came, also if the app was closed during it. */
+export async function lastPlace() {
+  return android() ? native.lastPlace().catch(() => null) : null;
+}
+
 let generation = 0;
 let cancelPending: (() => void) | undefined;
 let browserAudio: HTMLAudioElement | undefined;
@@ -114,6 +186,8 @@ async function stop() {
   cancelPending = undefined;
   browserAudio?.pause();
   browserAudio = undefined;
+  reading = undefined;
+  setPaused(false);
   if (android()) await native.stop().catch(() => {});
   else synth()?.cancel();
 }
@@ -145,37 +219,90 @@ function playAudioInBrowser(audio: string, rate: number) {
   });
 }
 
-type Options = { lang: string; voiceId?: string; rate?: number };
-/** Requested ahead, so that one piece follows the other without a gap. */
+type Options = SpeakOptions & { lang: string };
+/** Requested at the same time. */
 const AHEAD = 2;
+/**
+ * So many parts wait on the phone while the app is on the screen, enough for
+ * about a minute. Without the screen all are fetched at once: after some
+ * minutes Android freezes this page.
+ */
+const READY = 8;
 
-/** `null` if the audio does not arrive in time or at all. */
-function inTime(audio: Promise<string>, ms: number): Promise<string | null> {
+/**
+ * `null` if the audio does not arrive within `ms` after it is `due`, nothing if
+ * there is `trouble` before.
+ */
+function inTime(
+  audio: Promise<string>,
+  due: Promise<unknown>,
+  ms: number,
+  trouble: Promise<undefined>,
+): Promise<string | null | undefined> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      serverWasLate();
-      resolve(null);
-    }, ms);
-    const settle = (value: string | null) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const settle = (value: string | null | undefined) => {
+      settled = true;
       clearTimeout(timer);
       resolve(value);
     };
     audio.then(settle, () => settle(null));
+    void trouble.then(settle);
+    void due.then(() => {
+      if (settled) return;
+      timer = setTimeout(() => {
+        serverWasLate();
+        settle(null);
+      }, ms);
+    });
   });
+}
+
+type Sound = () => Promise<SpeakResult>;
+type Taken = SpeechPiece & {
+  audio: Promise<string> | null;
+  /** Its place in the text, and where its sentence starts. */
+  at: number;
+  end: number;
+  sentence: number;
+  /** The beginning of its sentence, spoken before it. */
+  before: string;
+};
+
+/** Where the sentences of `text` start from `from` on. */
+function sentenceStarts(text: string, from: number): number[] {
+  const starts = [from];
+  let at = from;
+  for (const piece of speechPieces(text.slice(from))) {
+    const start = text.indexOf(piece.text, at);
+    at = start + piece.text.length;
+    const next = text.slice(at).search(/\S/);
+    if (piece.ends && next >= 0) starts.push(at + next);
+  }
+  return starts;
 }
 
 /**
  * Speaks one reply. `pieces` says what, once it is known whose voice reads it.
- * Playback of a piece starts while the next ones are fetched. If the server
- * fails, the phone's voice reads the rest, from the start of the sentence.
+ * The parts are fetched and handed to the phone ahead, which plays them one
+ * after the other. If the server fails, the phone's voice reads the rest, from
+ * the start of the sentence.
  */
 function speakReply(
   pieces: (
     server: boolean,
   ) => Iterable<SpeechPiece> | AsyncIterable<SpeechPiece>,
-  { lang, voiceId, rate: wantedRate }: Options,
-  /** The phone's voice gets the whole reply in one piece. */
-  whole = false,
+  {
+    lang,
+    voiceId,
+    rate: wantedRate,
+    id: readingId,
+    from = 0,
+    onPlace,
+  }: Options,
+  /** All of it; the phone's voice then gets it in one piece. */
+  whole?: string,
 ): Promise<SpeakResult> {
   const stopping = stop();
   const turn = generation;
@@ -186,10 +313,14 @@ function speakReply(
       resolve("stopped");
     };
   });
-  const over = () => turn !== generation || document.hidden;
+  /** Only this may go on without the screen, and only if it began on it. */
+  const lasting = readingId !== undefined && whole !== undefined;
+  const over = () => turn !== generation || (!lasting && document.hidden);
 
   const play = async (): Promise<SpeakResult> => {
+    if (document.hidden) return "stopped";
     await stopping;
+    if (over()) return "stopped";
     const saved = preferences();
     const id = voiceId ?? saved.voices[languageOf(lang)];
     const rate = speed(wantedRate ?? saved.rate);
@@ -197,6 +328,26 @@ function speakReply(
     const phone = phoneVoices();
     phone.catch(() => {});
     const onPhone = async () => selectVoice(await phone, lang, id);
+    if (lasting) {
+      reading = { id: readingId, onPlace };
+      if (android()) {
+        listenToPhone();
+        const cuts = sentenceStarts(whole, from);
+        const plan = { id: readingId, text: whole, cuts, rate };
+        // Refused only if the screen went off just now; then no part is heard.
+        void native.openReading(plan).catch(() => {});
+        void onPhone()
+          .then(
+            (voice) =>
+              voice &&
+              native.restVoice({
+                ...{ id: readingId, voiceId: voice.id },
+                allowNetwork: id === voice.id,
+              }),
+          )
+          .catch(() => {});
+      }
+    }
     const find = async () => {
       const server = await serverVoices();
       const voice = server.length && selectVoice(server, lang, id);
@@ -212,26 +363,14 @@ function speakReply(
     let limit = SERVER_LIMIT_MS - (Date.now() - asked);
     if (over()) return "stopped";
 
-    const phoneVoice = async (text: string, part?: Part) => {
-      const voice = await onPhone();
-      if (over()) return "stopped";
-      if (!voice || !text.trim()) return "error";
-      if (!android()) return playInBrowser(text, voice, rate);
-      const { result } = await native.speak({
-        text,
-        rate,
-        voiceId: voice.id,
-        allowNetwork: id === voice.id,
-        ...(part && { part }),
-      });
-      return result;
-    };
-
     async function* take() {
       yield* pieces(Boolean(server));
     }
     const source = take();
-    const next = async () => {
+    let cursor = from;
+    let sentence = from;
+    let before = "";
+    const next = async (): Promise<Taken | null> => {
       const { value } = await source.next();
       if (!value) return null;
       const audio =
@@ -239,46 +378,152 @@ function speakReply(
           ? serverAudio(value.text, server, abort.signal)
           : null;
       audio?.catch(() => {});
-      return { ...value, audio };
+      const at =
+        whole === undefined ? cursor : whole.indexOf(value.text, cursor);
+      cursor = at + value.text.length;
+      if (!before) sentence = at;
+      const taken = { ...value, audio, at, end: cursor, sentence, before };
+      before = value.ends ? "" : `${before} ${value.text}`.trim();
+      return taken;
     };
-    const queue = [next()];
-    let started = false;
-    let sentence = "";
-    const single = whole && !server;
+    const all: Promise<Taken | null>[] = [];
+    const request = (index: number) => {
+      while (all.length <= index) all.push(next());
+      return all[index]!;
+    };
+    const single = whole !== undefined && !server;
     let result = "done" as SpeakResult;
-    const speakAll = async () => {
-      while (result === "done") {
-        while (queue.length <= AHEAD) queue.push(next());
-        const piece = await queue.shift()!;
-        if (over() || !piece) return;
-        const part: Part = started ? "next" : "first";
-        result = "error";
-        if (server) {
-          const audio = piece.audio && (await inTime(piece.audio, limit));
-          if (over()) return;
+    let started = false;
+    /** Grows when the parts that were handed over have to be replaced. */
+    let run = 0;
+    /** The first part that could not be played. */
+    let broken = -1;
+    let halted = false;
+    let waiting = 0;
+    /** When the part handed over last has been heard. */
+    let last: Promise<unknown> = Promise.resolve();
+    let alarm!: (nothing: undefined) => void;
+    let trouble!: Promise<undefined>;
+    const watch = () => (trouble = new Promise((resolve) => (alarm = resolve)));
+    watch();
+    let news = () => {};
+    const ended = new AbortController();
+    document.addEventListener("visibilitychange", () => news(), {
+      signal: ended.signal,
+    });
+
+    const handOver = (piece: Taken, index: number, sound: Sound) => {
+      const [due, own] = [last, run];
+      const fits = () => own === run && broken < 0 && !halted && !over();
+      started = true;
+      waiting++;
+      void due.then(() => {
+        if (lasting && fits()) onPlace?.(piece.sentence);
+      });
+      // The phone keeps the order itself.
+      const heard = android()
+        ? sound()
+        : due.then(() => (fits() ? sound() : "stopped"));
+      last = heard
+        .catch(() => "error" as const)
+        .then((how) => {
+          if (own !== run) return;
+          waiting--;
+          news();
+          if (how === "done" || broken >= 0 || halted) return;
+          if (how === "error") broken = index;
+          else halted = true;
+          alarm(undefined);
+        });
+    };
+
+    const speakAll = async (): Promise<SpeakResult> => {
+      /** The phone begins a sentence again; two voices in one sound broken. */
+      let restart = false;
+      let again = false;
+      for (let index = 0; ;) {
+        if (over() || halted) return "stopped";
+        if (broken >= 0) {
+          if (!server) return "error";
+          [index, broken, waiting] = [broken, -1, 0];
+          [restart, again, server] = [true, true, undefined];
+          run++;
+          last = Promise.resolve();
+          abort.abort();
+          watch();
+        }
+        void request(index + AHEAD);
+        const piece = await Promise.race([request(index), trouble]);
+        if (piece === undefined) continue;
+        if (!piece) {
+          await last;
+          if (over() || halted || broken >= 0) continue;
+          return "done";
+        }
+        while (waiting >= READY && !document.hidden && !halted && broken < 0)
+          await new Promise<void>((resolve) => (news = resolve));
+        let audio: string | null = null;
+        if (server && piece.audio) {
+          const got = await inTime(piece.audio, last, limit, trouble);
+          if (got === undefined) continue;
           limit = SERVER_LIMIT_MS;
-          if (audio)
-            result = android()
-              ? await native.play({ audio, rate, part }).then(
-                  (played) => played.result,
-                  () => "error" as const,
-                )
-              : await playAudioInBrowser(audio, rate);
-          if (result === "error") {
-            // The phone reads on. Two voices in one sentence sound broken, so it
-            // begins this sentence again.
-            server = undefined;
-            abort.abort();
-            result = await phoneVoice(`${sentence} ${piece.text}`.trim(), part);
+          audio = got;
+        }
+        if (server && !audio) {
+          server = undefined;
+          abort.abort();
+          restart = true;
+        }
+        const voice = audio
+          ? undefined
+          : await onPhone().catch(() => undefined);
+        if (over() || halted || broken >= 0) continue;
+        const text = restart
+          ? `${piece.before} ${piece.text}`.trim()
+          : piece.text;
+        const order = {
+          ...(!single && { part: (started ? "next" : "first") as Part }),
+          ...(again && { again }),
+          ...(lasting && {
+            ...{ at: restart ? piece.sentence : piece.at, end: piece.end },
+          }),
+        };
+        if (audio) {
+          const sound = audio;
+          const part = started ? "next" : "first";
+          handOver(piece, index, () =>
+            android()
+              ? native
+                  .play({ ...order, audio: sound, rate, part })
+                  .then((played) => played.result)
+              : playAudioInBrowser(sound, rate),
+          );
+        } else {
+          if (!voice || !text.trim()) {
+            await last;
+            if (!halted) started = true;
+            return halted ? "stopped" : "error";
           }
-        } else result = await phoneVoice(piece.text, single ? undefined : part);
-        started = true;
-        sentence = piece.ends ? "" : `${sentence} ${piece.text}`.trim();
+          handOver(piece, index, () =>
+            android()
+              ? native
+                  .speak({
+                    ...order,
+                    ...{ text, rate, voiceId: voice.id },
+                    allowNetwork: id === voice.id,
+                  })
+                  .then((spoken) => spoken.result)
+              : playInBrowser(text, voice, rate),
+          );
+        }
+        restart = again = false;
+        index++;
       }
     };
     try {
-      await speakAll();
+      result = await speakAll();
     } finally {
+      ended.abort();
       void source.return().catch(() => {});
     }
     if (over()) return "stopped" as const;
@@ -323,13 +568,36 @@ const driver: SpeechOutput = {
     }
   },
   stop,
-  speak: (text, options = {}) =>
-    speakReply(
+  speak: (text, options = {}) => {
+    const rest = text.slice(options.from ?? 0);
+    return speakReply(
       (server) =>
-        server ? speechPieces(text) : text.trim() ? [{ text, ends: true }] : [],
+        server
+          ? speechPieces(rest)
+          : rest.trim()
+            ? [{ text: rest, ends: true }]
+            : [],
       { ...options, lang: options.lang ?? replyLanguage(text) },
-      true,
-    ),
+      text,
+    );
+  },
+  pause: async () => {
+    if (android()) return native.pause().catch(() => {});
+    browserAudio?.pause();
+    synth()?.pause();
+    setPaused(true);
+  },
+  resume: async () => {
+    if (android()) return native.resume().catch(() => {});
+    void browserAudio?.play().catch(() => {});
+    synth()?.resume();
+    setPaused(false);
+  },
+  isPaused: () => paused,
+  onPaused: (listener) => {
+    pauseListeners.add(listener);
+    return () => void pauseListeners.delete(listener);
+  },
 };
 export function getSpeechOutput(): SpeechOutput {
   return driver;

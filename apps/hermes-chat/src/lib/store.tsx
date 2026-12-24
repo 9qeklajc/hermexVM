@@ -47,6 +47,7 @@ import {
   saveQueryCache,
 } from "./query";
 import { isCurrentTransport, shouldRunActivityStream } from "./mobile-state";
+import { clearReadings } from "./reading";
 import { clearSpeechCache, setSpeechServer } from "./speechServer";
 import { useConnectionResume } from "./use-connection-resume";
 import {
@@ -833,6 +834,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ]);
     clearUiRouteCache();
     clearSpeechCache();
+    clearReadings();
     setConnections(null);
     setConfig(null);
     setStack([{ kind: "connect" }]);

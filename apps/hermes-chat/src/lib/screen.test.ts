@@ -1,7 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { holdScreen } from "./screen";
 
-const flag = vi.hoisted(() => vi.fn(async (_: { on: boolean }) => {}));
+const flag = vi.hoisted(() =>
+  vi.fn<(options: { on: boolean }) => Promise<void>>(async () => {}),
+);
 vi.mock("./channel-native", () => ({
   hasNativeChannel: true,
   channelNative: { keepScreenOn: flag },

@@ -19,6 +19,11 @@ const phone = vi.hoisted(() => ({
   speak: vi.fn(),
   play: vi.fn(),
   stop: vi.fn(),
+  openReading: vi.fn(),
+  restVoice: vi.fn(),
+  pause: vi.fn(),
+  resume: vi.fn(),
+  addListener: vi.fn(),
 }));
 vi.mock("@capacitor/core", () => ({
   Capacitor: { getPlatform: () => "android" },
@@ -38,6 +43,8 @@ let heard: string[];
 /** Ends the playback that runs now. */
 let finish: ((result: SpeakResult) => void) | undefined;
 let manual: boolean;
+/** Tells the page something, as the plugin does. */
+const tell: Record<string, (event: unknown) => void> = {};
 const parts = () => phone.play.mock.calls.map(([o]) => (o as Played).part);
 
 type Audio = { contentBase64: string; durationSeconds: number };
@@ -67,13 +74,29 @@ beforeEach(() => {
     removeItem: (key: string) => stored.delete(key),
   });
   heard = [];
-  finish = undefined;
   manual = false;
+  // The phone plays what it is given one after the other, and answers all of it
+  // when it is stopped. After an error it wants the rest again.
+  type Sound = { what: string; end: (result: SpeakResult) => void };
+  const waiting: Sound[] = [];
+  let current: Sound | undefined;
+  const advance = () => {
+    current = waiting.shift();
+    if (!current) return;
+    heard.push(current.what);
+    if (!manual) finish!("done");
+  };
+  finish = (result) => {
+    const sound = current;
+    current = undefined;
+    sound?.end(result);
+    if (result === "done") return advance();
+    for (const { end } of waiting.splice(0)) end(result);
+  };
   const sound = (what: string) =>
     new Promise<{ result: SpeakResult }>((resolve) => {
-      heard.push(what);
-      if (manual) finish = (result) => resolve({ result });
-      else resolve({ result: "done" });
+      waiting.push({ what, end: (result) => resolve({ result }) });
+      if (!current) advance();
     });
   phone.play.mockImplementation(({ audio }: Played) =>
     sound(`server:${/\((.*)\)/.exec(audio!)![1]}`),
@@ -81,6 +104,13 @@ beforeEach(() => {
   phone.speak.mockImplementation(({ text }: Played) => sound(`phone:${text}`));
   // The plugin answers the running call before it answers stop().
   phone.stop.mockImplementation(async () => finish?.("stopped"));
+  phone.addListener.mockImplementation(
+    async (event: string, listener: (event: unknown) => void) => {
+      tell[event] = listener;
+    },
+  );
+  for (const command of [phone.openReading, phone.restVoice, phone.resume])
+    command.mockResolvedValue(undefined);
   phone.listVoices.mockResolvedValue({
     voices: ["de-DE", "en-US", "nl-NL"].map((lang) => ({
       ...{ id: `phone-${lang}`, name: lang, lang, offline: true },
@@ -216,7 +246,8 @@ describe("stop and interruption", () => {
     finish!("done");
     expect(await second).toBe("done");
     expect(heard).toEqual([`server:${A}`, "server:Das ist die neue Antwort."]);
-    expect(parts()).toEqual(["first", "first"]);
+    // The first reply was handed over ahead, and nothing of it is heard later.
+    expect(parts()).toEqual(["first", "next", "next", "first"]);
   });
 
   it("a phone call ends the whole reply, also for the phone's voice", async () => {
@@ -254,6 +285,139 @@ describe("stop and interruption", () => {
     ).rejects.toThrow("enough");
     expect(order).toEqual(["silence", "microphone"]);
     expect(await speaking).toBe("stopped");
+  });
+});
+
+describe("a reading that goes on while the screen is off", () => {
+  let hidden = false;
+  const setHidden = (value: boolean) => {
+    hidden = value;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  const placed: number[] = [];
+  const read = (text = DE, from = 0) =>
+    speech.speak(text, {
+      ...{ id: "r1", from },
+      onPlace: (at) => void placed.push(at),
+    });
+  beforeEach(() => {
+    placed.length = 0;
+    hidden = false;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hidden,
+    });
+    manual = true;
+  });
+  afterEach(() => void (hidden = false));
+
+  it("reads to the end and tells where each sentence starts", async () => {
+    const reading = read();
+    await vi.waitFor(() => expect(phone.play).toHaveBeenCalledTimes(3));
+    expect(phone.openReading).toHaveBeenCalledWith({
+      ...{ id: "r1", text: DE, rate: 1 },
+      cuts: [0, DE.indexOf(B), DE.indexOf(C)],
+    });
+    expect(phone.restVoice).toHaveBeenCalledWith({
+      ...{ id: "r1", voiceId: "phone-de-DE", allowNetwork: false },
+    });
+    expect(phone.play.mock.calls[1]![0]).toMatchObject({
+      ...{ part: "next", at: DE.indexOf(B), end: DE.indexOf(B) + B.length },
+    });
+    setHidden(true);
+    finish!("done");
+    finish!("done");
+    finish!("done");
+    expect(await reading).toBe("done");
+    expect(heard).toEqual([A, B, C].map((text) => `server:${text}`));
+    expect(placed).toEqual([0, DE.indexOf(B), DE.indexOf(C)]);
+  });
+
+  it("continues in the middle", async () => {
+    manual = false;
+    expect(await read(DE, DE.indexOf(B))).toBe("done");
+    expect(heard).toEqual([`server:${B}`, `server:${C}`]);
+    expect(phone.openReading.mock.lastCall![0].cuts[0]).toBe(DE.indexOf(B));
+    expect(placed).toEqual([DE.indexOf(B), DE.indexOf(C)]);
+  });
+
+  it("hands everything over as soon as the screen is off", async () => {
+    const long = Array.from(
+      { length: 30 },
+      (_, index) => `Das ist der Satz mit der Nummer ${index} hier.`,
+    ).join(" ");
+    const reading = read(long);
+    await vi.waitFor(() => expect(phone.play).toHaveBeenCalledTimes(8));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(phone.play).toHaveBeenCalledTimes(8);
+    setHidden(true);
+    await vi.waitFor(() => expect(phone.play).toHaveBeenCalledTimes(30));
+    await speech.stop();
+    expect(await reading).toBe("stopped");
+  });
+
+  it("does not begin without the screen, and phrases end with it", async () => {
+    setHidden(true);
+    expect(await read()).toBe("stopped");
+    expect(phone.openReading).not.toHaveBeenCalled();
+    setHidden(false);
+    const phrase = speech.speak(DE);
+    await vi.waitFor(() => expect(heard).toHaveLength(1));
+    setHidden(true);
+    finish!("stopped"); // The plugin does this when the app leaves the screen.
+    expect(await phrase).toBe("stopped");
+  });
+
+  it("goes on with the phone's voice when the connection is gone", async () => {
+    server.synthesizeSpeech.mockImplementation(async ({ text }) => {
+      if (text !== A) throw new Error("offline");
+      return audioOf(text);
+    });
+    const reading = read();
+    await vi.waitFor(() => expect(heard).toHaveLength(1));
+    setHidden(true);
+    await vi.waitFor(() => expect(phone.speak).toHaveBeenCalledTimes(2));
+    for (let count = 0; count < 3; count++) finish!("done");
+    expect(await reading).toBe("done");
+    expect(heard).toEqual([`server:${A}`, `phone:${B}`, `phone:${C}`]);
+  });
+
+  it("replaces what cannot be played, once and from its sentence", async () => {
+    const reading = read();
+    await vi.waitFor(() => expect(phone.play).toHaveBeenCalledTimes(3));
+    finish!("done");
+    finish!("error");
+    await vi.waitFor(() => expect(phone.speak).toHaveBeenCalledTimes(2));
+    expect(phone.speak.mock.calls[0]![0]).toMatchObject({
+      ...{ again: true, at: DE.indexOf(B), text: B },
+    });
+    finish!("done");
+    finish!("done");
+    expect(await reading).toBe("done");
+    expect(heard.slice(2)).toEqual([`phone:${B}`, `phone:${C}`]);
+  });
+
+  it("knows the places of the phone's voice, and when the phone pauses", async () => {
+    savePreferences({ auto: false, rate: 1, voices: { de: "phone-de-DE" } });
+    const reading = read();
+    await vi.waitFor(() => expect(heard).toEqual([`phone:${DE}`]));
+    tell["place"]!({ id: "other", at: 1 });
+    tell["place"]!({ id: "r1", at: DE.indexOf(B) });
+    expect(placed).toEqual([0, DE.indexOf(B)]);
+    const changes = vi.fn();
+    const forget = speech.onPaused!(changes);
+    tell["reading"]!({ state: "paused" });
+    expect(speech.isPaused!()).toBe(true);
+    await speech.resume!();
+    expect(phone.resume).toHaveBeenCalled();
+    tell["reading"]!({ state: "playing" });
+    expect(speech.isPaused!()).toBe(false);
+    expect(changes).toHaveBeenCalledTimes(2);
+    forget();
+    // Stop in the notification.
+    finish!("stopped");
+    tell["reading"]!({ state: "ended" });
+    expect(await reading).toBe("stopped");
   });
 });
 

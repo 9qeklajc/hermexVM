@@ -55,6 +55,20 @@ describe("Android app manifest", () => {
     );
   });
 
+  it("may read aloud, but never record, while it is not on the screen", () => {
+    expect(manifest).toContain(
+      "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+    );
+    expect(manifest).toContain("android.permission.WAKE_LOCK");
+    const reading = /<service\s+android:name="\.ReadingService"[^>]*>/.exec(
+      manifest,
+    )![0];
+    expect(reading).toContain('android:exported="false"');
+    expect(reading).toContain('foregroundServiceType="mediaPlayback"');
+    expect(manifest).not.toContain("FOREGROUND_SERVICE_MICROPHONE");
+    expect(manifest).not.toMatch(/foregroundServiceType="[^"]*microphone/);
+  });
+
   it("resizes the WebView for the soft keyboard instead of panning away the header", () => {
     expect(manifest).toContain('android:windowSoftInputMode="adjustResize"');
   });

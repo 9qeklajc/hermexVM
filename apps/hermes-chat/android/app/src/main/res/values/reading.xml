@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="reading_title">Reading aloud</string>
+    <string name="reading_running">Reading a reply aloud</string>
+    <string name="reading_paused">Paused</string>
+    <string name="reading_pause">Pause</string>
+    <string name="reading_resume">Continue</string>
+    <string name="reading_stop">Stop</string>
+    <string name="reading_channel">Reading aloud</string>
+</resources>

@@ -1337,6 +1337,15 @@ body {
   font-size: 13px;
 }
 
+.speech-status-actions {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .settings-version {
   margin: 0;
   color: var(--muted-foreground);
