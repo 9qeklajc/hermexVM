@@ -13,7 +13,7 @@ const NOISE_WINDOW_MS = 3_000;
 const MIN_SOUND_MS = 80;
 const MIN_SPEECH_MS = 250;
 /** Longer than a pause for thought between two words. */
-const END_SILENCE_MS = 1_300;
+const END_SILENCE_MS = 2_500;
 const NO_SPEECH_MS = 15_000;
 
 /** Decides from the loudness alone when someone has spoken and stopped. */
@@ -22,6 +22,7 @@ export class EndOfSpeech {
   private recent: { at: number; rms: number }[] = [];
   private spoken = 0;
   private quiet = 0;
+  private audible = 0;
   private sound = { ms: 0, sum: 0 };
 
   /** Speech was heard. Steady noise counts only until the window absorbs it. */
@@ -40,9 +41,11 @@ export class EndOfSpeech {
     this.recent.push({ at: this.now, rms });
     while (this.recent[0]!.at < this.now - NOISE_WINDOW_MS) this.recent.shift();
     const noise = Math.min(...this.recent.map((frame) => frame.rms));
+    // Speech must be clear to begin, but its soft words and endings keep it going.
+    this.audible = rms > Math.max(0.005, noise * 2) ? this.audible + ms : 0;
+    this.quiet = this.audible >= MIN_SOUND_MS ? 0 : this.quiet + ms;
     if (rms > Math.max(0.01, noise * 3)) {
       this.sound = { ms: this.sound.ms + ms, sum: this.sound.sum + rms * ms };
-      this.quiet = this.sound.ms >= MIN_SOUND_MS ? 0 : this.quiet + ms;
       return false;
     }
     const { ms: length, sum } = this.sound;
@@ -51,7 +54,6 @@ export class EndOfSpeech {
     if (length >= MIN_SOUND_MS && rms < (sum / length) * 0.6)
       this.spoken += length;
     this.sound = { ms: 0, sum: 0 };
-    this.quiet += ms;
     return this.heard && this.quiet >= END_SILENCE_MS;
   }
 }

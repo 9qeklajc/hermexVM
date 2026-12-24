@@ -29,12 +29,28 @@ describe("EndOfSpeech", () => {
       const detector = new EndOfSpeech();
       expect(feed(detector, () => noise, 1_000)).toBeNull();
       expect(feed(detector, speech(noise, noise * 6 + 0.05), 4_000)).toBeNull();
-      expect(feed(detector, () => noise, 900)).toBeNull(); // a pause for thought
+      expect(feed(detector, () => noise, 2_200)).toBeNull(); // a pause for thought
       expect(feed(detector, speech(noise, noise * 6 + 0.05), 2_000)).toBeNull();
-      expect(feed(detector, () => noise, 3_000)).toBeLessThan(1_600);
+      expect(feed(detector, () => noise, 4_000)).toBeLessThan(2_800);
       expect(detector.heard).toBe(true);
     },
   );
+
+  it("keeps recording while someone goes on softly", () => {
+    const detector = new EndOfSpeech();
+    feed(detector, () => 0.002, 1_000);
+    expect(feed(detector, speech(0.002, 0.05), 2_000)).toBeNull();
+    expect(feed(detector, speech(0.002, 0.007), 6_000)).toBeNull();
+    expect(feed(detector, () => 0.002, 4_000)).toBeLessThan(2_800);
+  });
+
+  it("ends in a room with uneven noise", () => {
+    const detector = new EndOfSpeech();
+    const room = (ms: number) => 0.02 + 0.012 * Math.abs(Math.sin(ms));
+    feed(detector, room, 1_000);
+    expect(feed(detector, speech(0.02, 0.2), 3_000)).toBeNull();
+    expect(feed(detector, room, 5_000)).not.toBeNull();
+  });
 
   it("hears speech that starts at once", () => {
     const detector = new EndOfSpeech();

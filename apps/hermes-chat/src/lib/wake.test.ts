@@ -80,7 +80,7 @@ it("waits for the name, records one question and waits again", async () => {
   t.sound(2_000, 0.001); // A pause after the name does not end it.
   t.sound(1_000);
   expect(t.native.take).not.toHaveBeenCalled();
-  t.sound(1_500, 0.001);
+  t.sound(2_800, 0.001);
   await settle();
   expect((await clip).mimeType).toBe("audio/aac");
   expect((await clip).blob.size).toBe(2);

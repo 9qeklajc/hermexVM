@@ -298,7 +298,7 @@ const askByName = async (transcript: string) => {
   client.transcribeAudio.mockResolvedValueOnce({ transcript });
   await act(async () => wake.listeners["heard"]!({ floor: 0.002 }));
   await act(async () => {
-    for (const level of [...Array(20).fill(0.2), ...Array(40).fill(0.001)])
+    for (const level of [...Array(20).fill(0.2), ...Array(70).fill(0.001)])
       wake.listeners["level"]!({ levels: [level] });
   });
   await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
