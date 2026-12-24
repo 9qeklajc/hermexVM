@@ -42,7 +42,8 @@ import {
   useReader,
 } from "../components/SpeechControls";
 import { RequestCard } from "../components/RequestCard";
-import { ChannelTalk } from "../components/TalkControl";
+import { ChannelTalk, talkKey } from "../components/TalkControl";
+import { WaitingSpeech } from "../components/Waiting";
 import { EmptyState, Spinner, TopBar } from "../components/ui";
 import { VoiceRecorder } from "../components/VoiceRecorder";
 import { useChannel } from "../lib/channel-context";
@@ -344,6 +345,7 @@ export function ChannelScreen({ id }: { id: string }) {
   const view = channelView(state, id);
   const { channel, agent, messages, replies } = view;
   const reader = useReader(`${namespace}:${id}`);
+  const talkScope = `${namespace}/channel/`;
   useNewReplies(state, id, active && Boolean(client), reader.readNew);
   const isMain = id === HERMES_MAIN_CHANNEL_ID;
   const online = Boolean(
@@ -789,6 +791,7 @@ export function ChannelScreen({ id }: { id: string }) {
           </div>
         )}
       </div>
+      <WaitingSpeech conversation={talkKey(talkScope, id)} />
       <SpeechStatus reader={reader} />
       {replyTarget && !archived ? (
         <ReplyPreview
@@ -873,6 +876,7 @@ export function ChannelScreen({ id }: { id: string }) {
           {connected && engine && channel ? (
             <ChannelTalk
               client={connected}
+              scope={talkScope}
               engine={engine}
               channel={id}
               online={online}

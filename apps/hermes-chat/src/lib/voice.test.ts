@@ -222,6 +222,40 @@ describe("startVoiceRecording", () => {
     expect(stream.track.stopped).toBe(true);
   });
 
+  it("turns the microphone off at once when the app leaves the screen, and keeps the sound", async () => {
+    const { stream } = installFakeBrowser();
+    const page = Object.assign(new EventTarget(), { hidden: false });
+    vi.stubGlobal("document", page);
+    const onStop = vi.fn();
+    await startVoiceRecording({ onStop, onError: vi.fn() });
+    const recorder = FakeMediaRecorder.instances[0]!;
+    // A real recorder reports its sound a moment later.
+    const { onstop } = recorder;
+    recorder.onstop = null;
+    page.hidden = true;
+    page.dispatchEvent(new Event("visibilitychange"));
+    expect(stream.track.stopped).toBe(true);
+    page.dispatchEvent(new Event("visibilitychange"));
+    expect(onStop).not.toHaveBeenCalled();
+    recorder.emitData(new Blob(["words"]));
+    onstop!();
+    expect(onStop).toHaveBeenCalledTimes(1);
+    expect(onStop.mock.calls[0]![0].blob.size).toBe(5);
+  });
+
+  it("does not start while the app is not on the screen", async () => {
+    const { stream } = installFakeBrowser();
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), { hidden: true }),
+    );
+    await expect(
+      startVoiceRecording({ onStop: vi.fn(), onError: vi.fn() }),
+    ).rejects.toThrow("not on the screen");
+    expect(stream.track.stopped).toBe(true);
+    expect(FakeMediaRecorder.instances).toHaveLength(0);
+  });
+
   it("calling stop() twice only finalizes once", async () => {
     installFakeBrowser();
     const onStop = vi.fn();

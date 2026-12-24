@@ -80,6 +80,8 @@ export type VoiceRecorderResult = {
   blob: Blob;
   mimeType: string;
   durationMs: number;
+  /** It ended before the user had finished. */
+  cut?: boolean;
 };
 
 export type VoiceRecorderCallbacks = {
@@ -90,9 +92,13 @@ export type VoiceRecorderCallbacks = {
 export type VoiceRecorderHandle = {
   /** Finish recording and emit onStop with whatever was captured. */
   stop: () => void;
+  /** Like stop(), but the microphone is off before this returns. */
+  stopNow: () => void;
   /** Finish recording and emit nothing — the caller is discarding it. */
   cancel: () => void;
 };
+
+const isHidden = () => globalThis.document?.hidden === true;
 
 /**
  * Starts recording from the microphone. Auto-stops at `maxDurationMs`
@@ -145,6 +151,7 @@ export async function startVoiceRecording(
   let recorder: MediaRecorder;
   try {
     opts.signal?.throwIfAborted();
+    if (isHidden()) throw new Error("The app is not on the screen.");
     opts.onStream?.(stream);
     recorder = new MediaRecorder(stream, { mimeType });
   } catch (cause) {
@@ -166,6 +173,7 @@ export async function startVoiceRecording(
     if (settled) return;
     settled = true;
     opts.signal?.removeEventListener("abort", cancel);
+    globalThis.document?.removeEventListener?.("visibilitychange", hidden);
     if (timer) clearTimeout(timer);
     stopTracks();
     emit();
@@ -202,7 +210,9 @@ export async function startVoiceRecording(
     track.addEventListener?.("ended", () => requestStop(), { once: true });
   }
 
+  let stopping = false;
   const requestStop = () => {
+    if (stopping) return; // Its sound comes with onstop.
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -224,7 +234,16 @@ export async function startVoiceRecording(
       });
       return;
     }
+    stopping = true;
     recorder.stop();
+  };
+  const stopNow = () => {
+    requestStop();
+    stopTracks();
+  };
+  // Nothing is recorded while the app is not on the screen.
+  const hidden = () => {
+    if (isHidden()) stopNow();
   };
 
   const cancel = () => {
@@ -242,8 +261,10 @@ export async function startVoiceRecording(
   timer = setTimeout(requestStop, opts.maxDurationMs ?? MAX_RECORDING_MS);
 
   opts.signal?.addEventListener("abort", cancel, { once: true });
+  globalThis.document?.addEventListener?.("visibilitychange", hidden);
   return {
     stop: requestStop,
+    stopNow,
     cancel,
   };
 }

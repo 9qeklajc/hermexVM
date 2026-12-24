@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,13 +15,30 @@ import type { ChatViewState } from "../lib/chat";
 import { holdScreen } from "../lib/screen";
 import { getSpeechOutput } from "../lib/speech";
 import {
-  heardText,
+  dismissReading,
+  forgetReading,
+  offeredReading,
+  readAloud,
+} from "../lib/reading";
+import {
+  addRecording,
+  addSpoken,
+  claimSpoken,
+  deliverSpoken,
+  holdSpoken,
+  moveSpoken,
+  recogniseSpoken,
+  removeSpoken,
+  spokenIn,
+  SpokenQueue,
+  type Spoken,
+} from "../lib/talk-outbox";
+import {
   idleTalk,
   isLive,
   TalkError,
   TalkSession,
   type TalkAsk,
-  type TalkJob,
   type TalkPhase,
   type QuestionStep,
   type TalkIO,
@@ -41,6 +59,12 @@ import { LANGUAGE_STORAGE_KEY } from "./VoiceRecorder";
 import { useWake, WakeNotice } from "./Wake";
 import "./talk.css";
 
+const speech = getSpeechOutput();
+const watchPause = (listener: () => void) =>
+  speech.onPaused?.(listener) ?? (() => {});
+const isPaused = () => speech.isPaused?.() ?? false;
+const readingScope = (key: string) => `talk:${key}`;
+
 const en = {
   open: "Talk hands-free",
   unavailable: "Talk is not available right now",
@@ -51,9 +75,19 @@ const en = {
   more: "Say something else",
   resend: "Send again",
   resume: "Go on",
+  continueAnswer: "Continue the answer",
+  startOver: "Read it from the start",
+  speakNow: "Speak",
+  sendKept: "Send the recording",
+  goOn: "Go on speaking",
+  resting:
+    "Talk paused because the app was not on the screen. The microphone is off.",
+  cutOff:
+    "The microphone was turned off while you were speaking. What you had said is kept. Nothing was sent.",
+  unread: "The last answer was not read to its end.",
   discard: "Do not send",
   working: "Hermes is working. What you say now is sent when it is done.",
-  held: "Not sent yet: Hermes finishes its task first. If you close Talk, the message waits here until you open Talk again.",
+  held: "Not sent yet: Hermes finishes its task first. You can close Talk; the message then waits in the conversation and is sent afterwards.",
   uploading: (percent: number) => `Sending the recording… ${percent}%`,
   slowUpload: "The connection is slow. Your recording is still being sent.",
   slow: "This takes longer than usual.",
@@ -71,6 +105,10 @@ const en = {
     waiting: "Hermes is working…",
     speaking: "Hermes is speaking",
     question: "Hermes asks you",
+    resting: "Talk is paused",
+    kept: "Your recording was cut off",
+    ready: "The answer is here",
+    unread: "Continue the answer?",
     paused: "A tap is needed",
     error: "Talk stopped",
   } satisfies Record<TalkPhase, string>,
@@ -117,9 +155,19 @@ const de: typeof en = {
   more: "Noch etwas sagen",
   resend: "Erneut senden",
   resume: "Weitermachen",
+  continueAnswer: "Antwort weiterlesen",
+  startOver: "Von vorn vorlesen",
+  speakNow: "Sprechen",
+  sendKept: "Aufnahme senden",
+  goOn: "Weitersprechen",
+  resting:
+    "Das Gespräch macht Pause, weil die App nicht auf dem Bildschirm war. Das Mikrofon ist aus.",
+  cutOff:
+    "Das Mikrofon ging aus, während du gesprochen hast. Das Gesagte ist noch da. Es wurde nichts gesendet.",
+  unread: "Die letzte Antwort wurde nicht zu Ende vorgelesen.",
   discard: "Nicht senden",
   working: "Hermes arbeitet gerade. Was du jetzt sagst, wird danach gesendet.",
-  held: "Noch nicht gesendet: Hermes beendet erst seine Aufgabe. Schließt du das Gespräch, wartet die Nachricht hier, bis du es wieder öffnest.",
+  held: "Noch nicht gesendet: Hermes beendet erst seine Aufgabe. Du kannst das Gespräch schließen; die Nachricht wartet dann im Verlauf und wird danach gesendet.",
   uploading: (percent) => `Aufnahme wird gesendet… ${percent} %`,
   slowUpload: "Die Verbindung ist langsam. Deine Aufnahme wird noch gesendet.",
   slow: "Das dauert länger als sonst.",
@@ -137,6 +185,10 @@ const de: typeof en = {
     waiting: "Hermes arbeitet…",
     speaking: "Hermes spricht",
     question: "Hermes fragt dich",
+    resting: "Gespräch macht Pause",
+    kept: "Deine Aufnahme wurde abgebrochen",
+    ready: "Die Antwort ist da",
+    unread: "Antwort weiterlesen?",
     paused: "Bitte antippen",
     error: "Gespräch angehalten",
   },
@@ -175,14 +227,23 @@ const de: typeof en = {
   },
 };
 
-/** Messages without an answer yet, by conversation; they outlive the panel. */
-type Jobs = Map<string, TalkJob>;
+/** The last message that Hermes has, by conversation; Talk can read its answer. */
+type Jobs = Map<string, Spoken>;
 export const chatJobs: Jobs = new Map();
 const channelJobs = new WeakMap<ChannelSync, Jobs>();
-const NEW_CHAT = "new";
+/** An answer that came without the panel is no longer news after this time. */
+const NEWS_MS = 10 * 60_000;
+
+/** Where the messages of this conversation wait; null is a new conversation. */
+export const talkKey = (scope: string, conversation: string | null) =>
+  `${scope}${conversation ?? "new"}`;
+
+/** What was recorded; an answer to a question of Hermes is not kept. */
+type Take = { message: Spoken } | { clip: VoiceRecorderResult };
 
 function TalkControl({
   client,
+  scope = "",
   conversation,
   jobs,
   online,
@@ -194,6 +255,8 @@ function TalkControl({
   onStopTask,
 }: {
   client: HermesChatClient;
+  /** Tells the conversations of several bridges and agents apart. */
+  scope?: string;
   /** null until a new conversation has its id. */
   conversation: string | null;
   jobs: Jobs;
@@ -212,128 +275,254 @@ function TalkControl({
   const german = navigator.language.toLowerCase().startsWith("de");
   const t = german ? de : en;
   const dialog = useRef<HTMLDialogElement>(null);
-  const session = useRef<TalkSession<VoiceRecorderResult> | null>(null);
+  const session = useRef<TalkSession<Take> | null>(null);
+  const queue = useRef<SpokenQueue | null>(null);
+  /** The message that the open panel takes care of. */
+  const mine = useRef<Spoken | null>(null);
+  /** Ends a recording at once, but keeps it. */
+  const cut = useRef(new AbortController());
+  const away = useRef(false);
   const [state, setState] = useState(idleTalk);
   const maxDurationMs = useRef<number | null>(null);
-  const current = useRef({ client, ask, request, answer });
-  current.current = { client, ask, request, answer };
+  const current = useRef({ client, online, ask, request, answer });
+  current.current = { client, online, ask, request, answer };
   const open = request();
   const waitsFor = open === "tap" ? open : (open?.id ?? null);
 
-  const close = useCallback(() => {
-    session.current?.stop();
-    session.current = null;
-    dialog.current?.close();
+  const opened = useRef(conversation);
+  const key = useCallback(() => talkKey(scope, opened.current), [scope]);
+  const claim = useCallback((message: Spoken | null) => {
+    if (mine.current && mine.current !== message)
+      claimSpoken(mine.current, false);
+    mine.current = message;
+    if (message) claimSpoken(message, true);
   }, []);
 
-  // Leaving the conversation or the app releases the microphone at once.
+  // What was said is still sent; only the microphone and the voice stop.
+  const close = useCallback(() => {
+    const last = session.current;
+    session.current = null;
+    cut.current.abort();
+    last?.stop();
+    setState((now) => (now.phase === "idle" ? now : { ...now, phase: "idle" }));
+    claim(null);
+    dialog.current?.close();
+  }, [claim]);
+
+  // The microphone stops at once when the app leaves the screen. The rest goes
+  // on, and the same panel is there when the user comes back.
   useEffect(() => {
-    const hidden = () => {
-      if (document.hidden) close();
+    const show = (visible: boolean) => {
+      if (away.current !== visible) return;
+      away.current = !visible;
+      if (visible) return session.current?.show();
+      cut.current.abort();
+      session.current?.hide();
     };
-    document.addEventListener("visibilitychange", hidden);
+    const visibility = () => show(!document.hidden);
+    document.addEventListener("visibilitychange", visibility);
     window.addEventListener("pagehide", close);
-    const app = App.addListener("appStateChange", ({ isActive }) => {
-      if (!isActive) close();
-    });
+    const app = App.addListener("appStateChange", ({ isActive }) =>
+      show(isActive && !document.hidden),
+    );
     return () => {
       close();
-      document.removeEventListener("visibilitychange", hidden);
+      document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("pagehide", close);
       void app.then((listener) => listener.remove()).catch(() => {});
     };
   }, [close]);
 
-  const opened = useRef(conversation);
-  useEffect(() => {
-    if (opened.current !== null && opened.current !== conversation) close();
-    const job = jobs.get(NEW_CHAT);
-    if (opened.current === null && conversation !== null && job)
-      jobs.set(conversation, job);
-    jobs.delete(NEW_CHAT);
+  // Before anything else runs: what is said here must not go out there.
+  useLayoutEffect(() => {
+    const unnamed = talkKey(scope, null);
+    if (opened.current !== null && opened.current !== conversation) {
+      close();
+      queue.current?.leave();
+    }
+    if (opened.current === null && conversation !== null) {
+      const named = talkKey(scope, conversation);
+      const job = jobs.get(unnamed);
+      if (job) jobs.set(named, job);
+      moveSpoken(unnamed, named);
+    }
+    jobs.delete(unnamed);
     opened.current = conversation;
-  }, [close, conversation, jobs]);
+  }, [close, conversation, jobs, scope]);
+
+  const transcribe = useCallback(
+    async (
+      clip: VoiceRecorderResult,
+      signal: AbortSignal,
+      uploaded?: (percent: number) => void,
+      spoken?: "de" | "en",
+    ) => {
+      const [contentBase64, { value }] = await Promise.all([
+        blobToBase64(clip.blob),
+        Preferences.get({ key: LANGUAGE_STORAGE_KEY }).catch(() => ({
+          value: null,
+        })),
+      ]);
+      signal.throwIfAborted();
+      const { transcript } = await current.current.client.transcribeAudio(
+        {
+          contentBase64,
+          mimeType: clip.mimeType,
+          durationMs: clip.durationMs,
+          language:
+            value === "de" || value === "en" ? value : (spoken ?? "auto"),
+        },
+        {
+          signal,
+          onProgress: ({ phase, percent }) =>
+            uploaded?.(phase === "uploading" ? Math.floor(percent) : 100),
+        },
+      );
+      return transcript;
+    },
+    [],
+  );
+
+  // Sends what waits here, also while the panel is closed.
+  useEffect(() => {
+    // Whatever waited for a new conversation was meant for another one.
+    if (opened.current === null)
+      for (const message of spokenIn(key()))
+        if (!message.hold) holdSpoken(message, "elsewhere");
+    const sender = new SpokenQueue({
+      conversation: key,
+      ready: () => current.current.online,
+      recognise: transcribe,
+      withoutName: questionAfterName,
+      ask: (message, turn) => current.current.ask(message, turn),
+      arrived: (message) => jobs.set(key(), message),
+    });
+    queue.current = sender;
+    return () => sender.stop();
+  }, [jobs, key, transcribe]);
+
   useEffect(() => session.current?.setOnline(online), [online]);
   useEffect(() => {
     if (waitsFor !== null) session.current?.requested();
   }, [waitsFor]);
 
-  const awake = isLive(state.phase);
+  const paused = useSyncExternalStore(watchPause, isPaused, isPaused);
+  const awake = isLive(state.phase) && !paused;
   useEffect(() => {
     if (awake) return holdScreen();
   }, [awake]);
 
-  /** Go on with an earlier message, or listen; `heard` asks one question. */
-  function start(speakNew = false, heard?: HeardName) {
+  /**
+   * Go on with what is unfinished here, or listen. `heard` asks one question;
+   * `more` is a recording that was cut off and goes on.
+   */
+  function start(speakNew = false, heard?: HeardName, more?: Spoken) {
     if (document.hidden) return;
+    away.current = false;
     session.current?.stop();
-    const key = () => opened.current ?? NEW_CHAT;
-    const job = jobs.get(key()) ?? null;
+    claim(more ?? null);
+    const waiting = spokenIn(key());
+    const kept = waiting.filter(({ hold }) => hold === "asked").at(-1);
+    const unsent = waiting.filter(({ hold }) => !hold).at(-1);
+    const last = jobs.get(key());
+    const sent =
+      last && (!last.answered || Date.now() - last.answered < NEWS_MS)
+        ? last
+        : undefined;
+    const unread = offeredReading(readingScope(key()));
+    const job = speakNew ? null : unsent?.transcript ? unsent : (sent ?? null);
     // The recording after the name is the question only; an answer to something
     // Hermes asks meanwhile is recorded as usual.
     let name = heard;
-    let named: VoiceRecorderResult | undefined;
-    const talk = new TalkSession<VoiceRecorderResult>(
+    const talk: TalkSession<Take> = new TalkSession<Take>(
       {
-        speech: getSpeechOutput(),
+        speech,
         language: german ? "de" : "en",
         once: Boolean(heard),
-        record: async (signal, opened, limit = Infinity) => {
+        visible: () => !away.current && !document.hidden,
+        record: async (signal, opened, limit) => {
+          const ending = (cut.current = new AbortController());
+          const named = Boolean(name);
+          let clip: VoiceRecorderResult;
           if (name) {
             const { record } = name;
             name = undefined;
-            return (named = await record(signal, opened));
-          }
-          if (maxDurationMs.current === null) {
-            const caps =
-              await current.current.client.transcriptionCapabilities();
-            if (!caps.available) throw new TalkError("noTranscription");
-            maxDurationMs.current = caps.maxDurationSeconds * 1000;
-          }
-          return recordUtterance(
-            signal,
-            Math.min(maxDurationMs.current, limit),
-            opened,
-          );
-        },
-        transcribe: async (clip, signal, uploaded, spoken) => {
-          const [contentBase64, { value }] = await Promise.all([
-            blobToBase64(clip.blob),
-            Preferences.get({ key: LANGUAGE_STORAGE_KEY }).catch(() => ({
-              value: null,
-            })),
-          ]);
-          signal.throwIfAborted();
-          const { transcript } = await current.current.client.transcribeAudio(
-            {
-              contentBase64,
-              mimeType: clip.mimeType,
-              durationMs: clip.durationMs,
-              language:
-                value === "de" || value === "en" ? value : (spoken ?? "auto"),
-            },
-            {
+            clip = await record(signal, opened, ending.signal);
+          } else {
+            if (maxDurationMs.current === null) {
+              const caps =
+                await current.current.client.transcriptionCapabilities();
+              if (!caps.available) throw new TalkError("noTranscription");
+              maxDurationMs.current = caps.maxDurationSeconds * 1000;
+            }
+            signal.throwIfAborted();
+            clip = await recordUtterance(
               signal,
-              onProgress: ({ phase, percent }) =>
-                uploaded(phase === "uploading" ? Math.floor(percent) : 100),
-            },
-          );
-          if (clip !== named) return transcript;
-          const question = questionAfterName(transcript);
-          if (!heardText(question)) throw new TalkError("noQuestion");
-          return question;
+              Math.min(maxDurationMs.current, limit ?? Infinity),
+              opened,
+              ending.signal,
+            );
+          }
+          // Only an answer to a question has a limit of its own.
+          if (limit !== undefined) {
+            if (clip.cut) throw new Error("Stopped");
+            return { clip };
+          }
+          const cutOff = clip.cut || signal.aborted;
+          const hold = cutOff ? ("asked" as const) : undefined;
+          let message = more;
+          more = undefined;
+          if (message) {
+            addRecording(message, clip);
+            holdSpoken(message, hold);
+          } else message = addSpoken(key(), clip, { hold, named });
+          if (session.current === talk) {
+            claim(message);
+            if (cutOff) talk.kept({ message });
+          }
+          if (cutOff) throw new Error("Stopped");
+          return { message };
         },
-        ask: (message, turn) => current.current.ask(message, turn),
+        transcribe: async (take, signal, uploaded, spoken) =>
+          "message" in take
+            ? recogniseSpoken(
+                take.message,
+                (clip) => transcribe(clip, signal, uploaded, spoken),
+                questionAfterName,
+              )
+            : transcribe(take.clip, signal, uploaded, spoken),
+        job: () => mine.current!,
+        ask: async (job, turn) => {
+          const message = job as Spoken;
+          const asking = current.current.ask;
+          if (!message.sent)
+            await queue.current?.turn(message, turn.signal, turn.held);
+          return deliverSpoken(message, asking, turn, () =>
+            jobs.set(key(), message),
+          );
+        },
         request: () => current.current.request(),
         answer: (id, value) => current.current.answer(id, value),
         keep: (message) => {
-          if (message) jobs.set(key(), message);
-          else jobs.delete(key());
+          if (!message) jobs.delete(key());
+        },
+        read: (text, again) => {
+          const scope = readingScope(key());
+          const saved = again ? undefined : offeredReading(scope);
+          return readAloud(speech, { scope, text }, saved?.at);
         },
       },
       (next) => {
         if (session.current !== talk) return;
         setState(next);
+        const nothing =
+          next.problem === "noQuestion" || next.problem === "silence";
+        // The user is told so; there is nothing in it to send.
+        const empty = mine.current;
+        if (nothing && empty && !empty.transcript && empty !== more) {
+          claim(null);
+          removeSpoken(empty);
+        }
         // After one question, or none, the phone waits for the name again.
         if (heard && (next.phase === "idle" || next.problem === "noQuestion"))
           close();
@@ -345,15 +534,33 @@ function TalkControl({
     if (request()) {
       name = undefined;
       heard?.cancel();
+      if (job && job === unsent) claim(unsent);
       talk.startRequest();
-    } else if (job && !speakNew) talk.resume();
+    } else if (speakNew) talk.start();
+    else if (unread) talk.offer(unread.text);
+    else if (kept) {
+      claim(kept);
+      talk.kept({ message: kept });
+    } else if (unsent) {
+      claim(unsent);
+      if (unsent.transcript) talk.resume();
+      else talk.recognise({ message: unsent });
+    } else if (sent) talk.resume();
     else talk.start();
     talk.setOnline(online);
   }
 
   function discard() {
+    const message = mine.current;
     close();
-    jobs.delete(conversation ?? NEW_CHAT);
+    if (message) removeSpoken(message);
+  }
+
+  /** The user has heard enough of this answer. */
+  function interrupt() {
+    session.current?.interrupt();
+    const unread = offeredReading(readingScope(key()));
+    if (unread) forgetReading(unread.id);
   }
 
   const { phase, problem } = state;
@@ -365,9 +572,12 @@ function TalkControl({
   const unavailable = occupied || !online;
   const uploading =
     phase === "transcribing" && state.percent !== null && state.percent < 100;
-  const waiting = jobs.get(conversation ?? NEW_CHAT);
-  const resumable = Boolean(waiting);
-  const unsent = waiting?.sent === false;
+  const unsent = mine.current !== null && !mine.current.sent;
+  const resumable =
+    mine.current?.delivered === false || jobs.has(talkKey(scope, conversation));
+  /** An answer that was not read to its end. */
+  const unread =
+    phase === "unread" || (phase === "error" && problem === "speech");
   return (
     <>
       <WakeNotice status={wake} />
@@ -411,6 +621,9 @@ function TalkControl({
           <p role="status">{uploading ? t.slowUpload : t.slow}</p>
         ) : null}
         {phase === "paused" ? <p>{t.tap}</p> : null}
+        {phase === "resting" ? <p>{t.resting}</p> : null}
+        {phase === "kept" ? <p>{t.cutOff}</p> : null}
+        {phase === "unread" ? <p>{t.unread}</p> : null}
         {phase === "question" && state.question ? (
           <>
             <p className="talk-step" data-open={state.open}>
@@ -449,13 +662,77 @@ function TalkControl({
             </>
           )}
         </dl>
-        {phase === "speaking" ? (
+        {phase === "speaking" && paused ? (
           <button
             type="button"
             className="button primary"
-            onClick={() => session.current?.interrupt()}
+            onClick={() => void speech.resume?.()}
+          >
+            {t.continueAnswer}
+          </button>
+        ) : null}
+        {phase === "speaking" ? (
+          <button
+            type="button"
+            className={`button ${paused ? "secondary" : "primary"}`}
+            onClick={interrupt}
           >
             {t.interrupt}
+          </button>
+        ) : null}
+        {unread ? (
+          <>
+            <button
+              type="button"
+              className="button primary"
+              onClick={() => session.current?.read()}
+            >
+              {t.continueAnswer}
+            </button>
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => session.current?.read(true)}
+            >
+              {t.startOver}
+            </button>
+          </>
+        ) : null}
+        {phase === "kept" ? (
+          <>
+            <button
+              type="button"
+              className="button primary"
+              disabled={!online}
+              onClick={() => {
+                if (mine.current) holdSpoken(mine.current, undefined);
+                session.current?.retry();
+              }}
+            >
+              {t.sendKept}
+            </button>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={unavailable}
+              onClick={() => start(true, undefined, mine.current ?? undefined)}
+            >
+              {t.goOn}
+            </button>
+          </>
+        ) : null}
+        {phase === "resting" || phase === "unread" ? (
+          <button
+            type="button"
+            className={`button ${phase === "resting" ? "primary" : "secondary"}`}
+            disabled={unavailable}
+            onClick={() => {
+              const read = offeredReading(readingScope(key()));
+              if (read) dismissReading(read.id);
+              start(!request());
+            }}
+          >
+            {t.speakNow}
           </button>
         ) : null}
         {phase === "error" && state.retry ? (
@@ -468,7 +745,7 @@ function TalkControl({
             {t.resend}
           </button>
         ) : null}
-        {phase === "error" && !state.retry && resumable ? (
+        {phase === "error" && !state.retry && resumable && !unread ? (
           <button
             type="button"
             className="button primary"
@@ -481,14 +758,14 @@ function TalkControl({
         {phase === "error" || phase === "holding" || phase === "waiting" ? (
           <button
             type="button"
-            className={`button ${phase === "error" && !state.retry && !resumable ? "primary" : "secondary"}`}
+            className={`button ${phase === "error" && !state.retry && !resumable && !unread ? "primary" : "secondary"}`}
             disabled={unavailable}
             onClick={() => start(true)}
           >
             {phase === "error" ? t.again : t.more}
           </button>
         ) : null}
-        {unsent && (phase === "holding" || phase === "error") ? (
+        {unsent && ["holding", "kept", "error"].includes(phase) ? (
           <button type="button" className="button danger" onClick={discard}>
             {t.discard}
           </button>
@@ -531,6 +808,7 @@ export function ChatTalk({
   ...props
 }: {
   client: HermesChatClient;
+  scope?: string;
   conversation: string | null;
   chat: ChatViewState;
   online: boolean;
@@ -576,6 +854,7 @@ export function ChannelTalk({
   ...props
 }: {
   client: HermesChatClient;
+  scope?: string;
   engine: ChannelSync;
   channel: string;
   online: boolean;

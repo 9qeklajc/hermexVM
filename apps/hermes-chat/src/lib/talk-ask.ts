@@ -303,7 +303,7 @@ export function askChannel(
     }
   };
 
-  return async (job, { signal, held, accepted }) => {
+  return async (job, { signal, held, accepted, stored }) => {
     if (!job.sent) {
       await untilIdle(signal, held);
       job.sent = true;
@@ -312,6 +312,7 @@ export function askChannel(
     }
     const delivery = job.delivery as ChannelDelivery;
     const id = await delivery.id;
+    stored?.(); // The outbox of the channel sends it from now on.
     let quiet = 0;
     let during = 0;
     let known = 0;

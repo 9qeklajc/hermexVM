@@ -81,6 +81,7 @@ describe("recordUtterance", () => {
       durationMs: 1,
     }),
   );
+  const stopNow = vi.fn(() => stop());
   let microphone: AbortSignal;
   const track = new EventTarget();
   const opened = vi.fn();
@@ -104,17 +105,17 @@ describe("recordUtterance", () => {
       callbacks = given;
       microphone = opts!.signal!;
       opts!.onStream!({ getAudioTracks: () => [track] } as never);
-      return { stop, cancel: vi.fn() };
+      return { stop, stopNow, cancel: vi.fn() };
     });
   });
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
-  const start = (signal = new AbortController().signal) => {
+  const start = (signal = new AbortController().signal, cut?: AbortSignal) => {
     const result = { value: "pending" };
-    recordUtterance(signal, 60_000, opened).then(
-      () => (result.value = "clip"),
+    recordUtterance(signal, 60_000, opened, cut).then(
+      (clip) => (result.value = clip.cut ? "cut clip" : "clip"),
       (cause: Error) => (result.value = cause.message),
     );
     return result;
@@ -155,6 +156,30 @@ describe("recordUtterance", () => {
       expect(microphone.aborted).toBe(true);
     },
   );
+
+  it("keeps what was said when it is cut off, with the microphone off at once", async () => {
+    const [control, cut] = [new AbortController(), new AbortController()];
+    const result = start(control.signal, cut.signal);
+    await say(0.001, 400);
+    await say(0.2, 600);
+    cut.abort();
+    expect(stopNow).toHaveBeenCalledTimes(1);
+    control.abort(); // Talk closes at the same moment.
+    await say(0.001, 5_000);
+    expect(result.value).toBe("cut clip");
+    expect(microphone.aborted).toBe(true);
+  });
+
+  it("keeps nothing if nothing was said before", async () => {
+    const cut = new AbortController();
+    const result = start(undefined, cut.signal);
+    await say(0.001, 400);
+    cut.abort();
+    expect(microphone.aborted).toBe(true);
+    await say(0.001, 400);
+    expect(result.value).toBe("Stopped");
+    expect(stopNow).not.toHaveBeenCalled();
+  });
 
   it("releases the microphone when Talk is left", async () => {
     const control = new AbortController();

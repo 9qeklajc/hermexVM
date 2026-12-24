@@ -1,5 +1,5 @@
 import type { HermesChannelAnswer } from "@contexcgi/protocol";
-import { speakableText, type SpeechOutput } from "./speech";
+import { speakableText, type SpeakResult, type SpeechOutput } from "./speech";
 import {
   askAloud,
   sayings,
@@ -19,6 +19,14 @@ export type TalkPhase =
   | "speaking"
   /** Hermes asks something that may be answered by voice. */
   | "question"
+  /** The app left the screen; only a tap opens the microphone again. */
+  | "resting"
+  /** The recording was cut off; the user decides about it. */
+  | "kept"
+  /** The answer came while the app was not on the screen. */
+  | "ready"
+  /** An earlier answer was not read to its end. */
+  | "unread"
   | "paused"
   | "error";
 
@@ -65,7 +73,17 @@ export type TalkState = {
 
 export type TalkEvent =
   /** Listen, or go on at a later phase of an earlier turn. */
-  | { type: "start"; phase?: "sending" | "paused"; transcript?: string }
+  | {
+      type: "start";
+      phase?: "transcribing" | "sending" | "paused" | "unread";
+      transcript?: string;
+      answer?: string;
+    }
+  /** Recording or a question ends, because the app leaves the screen. */
+  | { type: "rest" }
+  | { type: "kept" }
+  /** Read the answer, or go on with it. */
+  | { type: "read" }
   /** Recognise the kept recording again. */
   | { type: "retry" }
   | { type: "stop" }
@@ -103,7 +121,7 @@ export const idleTalk: TalkState = {
 };
 
 export const isLive = (phase: TalkPhase) =>
-  phase !== "idle" && phase !== "paused" && phase !== "error";
+  !["idle", "resting", "kept", "unread", "paused", "error"].includes(phase);
 
 /**
  * The whole conversation loop. An event that does not fit the current turn and
@@ -118,10 +136,26 @@ export function reduceTalk(state: TalkState, event: TalkEvent): TalkState {
           ...idleTalk,
           phase: event.phase ?? "listening",
           transcript: event.transcript ?? "",
+          answer: event.answer ?? "",
           turn: state.turn + 1,
         };
+  if (event.type === "rest")
+    return phase === "listening" || phase === "question"
+      ? { ...state, phase: "resting", open: false, question: null }
+      : state;
+  if (event.type === "kept")
+    return phase === "listening" || phase === "resting" || phase === "idle"
+      ? { ...idleTalk, phase: "kept", turn: state.turn + 1 }
+      : state;
+  if (event.type === "read")
+    return ["ready", "unread", "error"].includes(phase) && state.answer
+      ? {
+          ...state,
+          ...{ phase: "speaking", problem: null, turn: state.turn + 1 },
+        }
+      : state;
   if (event.type === "retry")
-    return phase === "error" && state.retry
+    return (phase === "error" && state.retry) || phase === "kept"
       ? { ...idleTalk, phase: "transcribing", turn: state.turn + 1 }
       : state;
   if (event.type === "stop")
@@ -274,6 +308,9 @@ const LIMIT_MS: Partial<Record<TalkPhase, number>> = {
   waiting: 20 * 60_000,
 };
 
+const limitOf = (phase: TalkPhase, answer: string) =>
+  phase === "speaking" ? 60_000 + answer.length * 150 : LIMIT_MS[phase];
+
 /** How often Talk looks whether the question it reads is still open. */
 const QUESTION_POLL_MS = 500;
 /** An answer is short; a television does not stop. */
@@ -326,6 +363,8 @@ export type TalkTurn = {
   held: () => void;
   /** Hermes has the message. */
   accepted: () => void;
+  /** It is saved elsewhere and will reach Hermes for sure. */
+  stored?: () => void;
 };
 
 /**
@@ -362,6 +401,12 @@ export type TalkIO<Clip> = {
   answer?: (id: string, answer: HermesChannelAnswer) => Promise<boolean>;
   /** Keep the message for when Talk opens again; null when it is done. */
   keep?: (job: TalkJob | null) => void;
+  /** Whether the app is on the screen. Else no microphone and no new speech. */
+  visible?: () => boolean;
+  /** The message with these words, if it is kept somewhere already. */
+  job?: (transcript: string) => TalkJob;
+  /** Read an answer and keep its place; `again` begins at its start. */
+  read?: (text: string, again: boolean) => Promise<SpeakResult>;
   /** Stop after the answer instead of listening again. */
   once?: boolean;
   ask: TalkAsk;
@@ -380,6 +425,10 @@ export class TalkSession<Clip> {
   private note: Promise<unknown> = Promise.resolve();
   private clip?: Clip;
   private resuming = false;
+  private online = true;
+  /** Recognising failed because the app was not on the screen. */
+  private tryAgain = false;
+  private fromStart = true;
   /** Questions that were answered here, or that need a tap after all. */
   private readonly settled = new Map<string, "answered" | "tap">();
 
@@ -422,6 +471,50 @@ export class TalkSession<Clip> {
   /** Recognise the last recording again; nothing of it was sent. */
   retry = () => this.dispatch({ type: "retry" });
   stop = () => this.dispatch({ type: "stop" });
+
+  private visible = () => this.io.visible?.() ?? true;
+  /**
+   * The app leaves the screen. Only the microphone stops; what is recognised,
+   * sent, answered or read goes on as far as Android lets it.
+   */
+  hide = () => {
+    // Android stops the time of this page, but not that of Hermes.
+    for (const timer of [this.limit, this.offline, this.slow])
+      clearTimeout(timer);
+    this.dispatch({ type: "rest" });
+  };
+  show = () => {
+    const { phase, answer } = this.state;
+    const limit = limitOf(phase, answer);
+    if (limit) this.limitPhase(limit);
+    if (!this.online) this.setOnline(false);
+    if (phase === "ready") this.read();
+    this.recogniseAgain();
+  };
+  private recogniseAgain() {
+    if (!this.tryAgain || !this.online || !this.visible()) return;
+    this.tryAgain = false;
+    this.retry();
+  }
+  /** Offer the recording that was cut off. */
+  kept = (clip: Clip) => {
+    this.dispatch({ type: "kept" });
+    if (this.state.phase === "kept") this.clip = clip;
+  };
+  /** Recognise a recording from before. */
+  recognise = (clip: Clip) => {
+    this.clip = clip;
+    this.dispatch({ type: "start", phase: "transcribing" });
+  };
+  /** Offer an answer that was not read to its end. */
+  offer = (answer: string) =>
+    this.dispatch({ type: "start", phase: "unread", answer });
+  /** Read the answer; `again` begins at its start. */
+  read = (again = false) => {
+    this.fromStart = again || this.state.phase === "ready";
+    this.dispatch({ type: "read" });
+    this.fromStart = true;
+  };
   pause = () => this.dispatch({ type: "pause" });
   interrupt = () =>
     this.dispatch({ type: "interrupted", turn: this.state.turn });
@@ -429,8 +522,10 @@ export class TalkSession<Clip> {
     this.dispatch({ type: "fail", turn: this.state.turn, problem });
 
   setOnline(online: boolean) {
+    this.online = online;
     clearTimeout(this.offline);
-    if (!online)
+    if (online) this.recogniseAgain();
+    else if (this.visible())
       this.offline = setTimeout(() => this.fail("offline"), OFFLINE_GRACE_MS);
   }
 
@@ -442,15 +537,19 @@ export class TalkSession<Clip> {
   private limitPhase(ms: number) {
     const { turn } = this.state;
     clearTimeout(this.limit);
+    if (!this.visible()) return;
     this.limit = setTimeout(
-      () => this.dispatch({ type: "fail", turn, problem: "timeout" }),
+      () =>
+        this.io.speech.isPaused?.()
+          ? this.limitPhase(ms)
+          : this.dispatch({ type: "fail", turn, problem: "timeout" }),
       ms,
     );
   }
 
   private dispatch(event: TalkEvent) {
     const before = this.state;
-    const next = reduceTalk(before, event);
+    const next = this.inBackground(before, reduceTalk(before, event));
     if (next === before) return;
     this.state = next;
     if (next.phase === before.phase && next.turn === before.turn)
@@ -465,8 +564,18 @@ export class TalkSession<Clip> {
       this.turn.abort();
       this.turn = new AbortController();
     }
+    this.tryAgain = next.phase === "error" && next.retry && !this.visible();
     this.changed(next);
     this.enter(next);
+  }
+
+  /** Nothing here ever opens the microphone while the app is not visible. */
+  private inBackground(before: TalkState, next: TalkState): TalkState {
+    if (next === before || next.phase === before.phase || this.visible())
+      return next;
+    if (next.phase === "listening" || next.phase === "question")
+      return { ...next, phase: "resting", open: false, question: null };
+    return next.phase === "speaking" ? { ...next, phase: "ready" } : next;
   }
 
   /** A failure while recording or asking does not concern an earlier message. */
@@ -595,10 +704,7 @@ export class TalkSession<Clip> {
     const { speech } = this.io;
     const { signal } = this.turn;
     const lang = talkLanguage(state.transcript, this.io.language);
-    const limit =
-      phase === "speaking"
-        ? 60_000 + state.answer.length * 150
-        : LIMIT_MS[phase];
+    const limit = limitOf(phase, state.answer);
     if (limit) this.limitPhase(limit);
     const run = (problem: TalkProblem, work: () => Promise<void>) =>
       void work().catch((cause: unknown) => {
@@ -619,6 +725,7 @@ export class TalkSession<Clip> {
           await speech.stop();
           if (!(await speech.isAvailable())) throw new TalkError("noVoice");
           if (signal.aborted) return;
+          if (!this.visible()) return this.dispatch({ type: "rest" });
           const recorded = await this.io.record(signal, () =>
             this.dispatch({ type: "opened", turn }),
           );
@@ -653,7 +760,8 @@ export class TalkSession<Clip> {
           if (!job || !this.resuming) {
             const { transcript } = state;
             const earlier = job && !job.sent ? `${job.transcript}\n` : "";
-            job = { transcript: earlier + transcript, sent: false };
+            const words = earlier + transcript;
+            job = this.io.job?.(words) ?? { transcript: words, sent: false };
             this.setJob(job);
           }
           const text = await this.io.ask(job, {
@@ -671,17 +779,20 @@ export class TalkSession<Clip> {
           this.note = speech.speak(SPOKEN[lang][note], { lang }).catch(noop);
         }, WORKING_NOTE_MS);
         return;
-      case "speaking":
+      case "speaking": {
+        const again = this.fromStart;
         return run("speech", async () => {
           // Without `lang`: the answer may be in another language.
           const text = speakableText(state.answer);
-          const result = text ? await speech.speak(text) : "done";
+          const read = this.io.read ?? ((text) => speech.speak(text));
+          const result = text ? await read(text, again) : "done";
           // "stopped" here is a call or another app that took the speaker.
           if (result !== "done") throw new TalkError("speech");
           this.dispatch(
             this.io.once ? { type: "stop" } : { type: "spoken", turn },
           );
         });
+      }
       case "question":
         return run("speech", () => this.ask(state.question!, turn, signal));
       case "paused":

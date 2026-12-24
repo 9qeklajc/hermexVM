@@ -14,6 +14,9 @@
 - Replies can be read aloud with a natural voice for German and English from an optional speech service on the bridge's machine. The phone's voice takes over when the service is missing or slow. See `integrations/hermes-speech`.
 - Copying is easier: code blocks have a copy button, a tap copies short code such as paths and keys, and holding a message offers “Select text” to copy a part of it.
 - Channels and chats show what they would cost at public API prices, including the agents they hired. A tap shows the parts and models. Settings → Spending has the totals per day and model, with Pi coding sessions apart. These are estimates, not bills; usage without a known price or day is marked. The bridge needs the update too and records days from then on. See `docs/costs.md`.
+- Reading aloud keeps the screen on, and goes on when the screen turns off or another app opens, with a notification to pause or stop it. After a call, a stop or a restart of the app, “Continue reading” goes on at the sentence where it ended.
+- Talk stays open when the screen turns off, and reads an answer that arrived meanwhile when you are back. The microphone is still never open in the background; a recording that was cut off is kept and offered.
+- Fixed: messages spoken while Hermes works are sent also after Talk is closed, in order and each once. Until then they are listed above the composer and can be deleted there.
 
 ## [0.1.4]
 

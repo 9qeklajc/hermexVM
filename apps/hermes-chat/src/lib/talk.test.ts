@@ -109,6 +109,7 @@ function setup({ once = false, job = null as TalkJob | null } = {}) {
   let upload!: (percent: number) => void;
   let microphone = false;
   let speaker = false;
+  let visible = true;
   const speech = {
     isAvailable: vi.fn(async () => true),
     listVoices: async () => [],
@@ -128,6 +129,7 @@ function setup({ once = false, job = null as TalkJob | null } = {}) {
   const io = {
     speech,
     once,
+    visible: () => visible,
     keep: vi.fn<(job: TalkJob | null) => void>(),
     language: "en" as const,
     record: vi.fn((signal: AbortSignal, opened: () => void) => {
@@ -175,9 +177,15 @@ function setup({ once = false, job = null as TalkJob | null } = {}) {
     expect(talk.state.phase).toBe(phase);
   };
   const live = () => microphone;
+  const setVisible = (now: boolean) => {
+    visible = now;
+    if (now) talk.show();
+    else talk.hide();
+  };
   return {
     talk,
     io,
+    setVisible,
     speech,
     records,
     texts,
@@ -644,6 +652,94 @@ describe("a question of Hermes", () => {
     await settle();
     expect(t.talk.state.phase).toBe("paused");
     expect(t.io.record).not.toHaveBeenCalled();
+  });
+});
+
+describe("while the app is not on the screen", () => {
+  const question = spokenQuestion({
+    ...{ id: "q1", body: "Is the meeting on Monday?", freeText: true },
+    choices: [],
+  })!;
+
+  it.each(LIVE)("never opens the microphone (%s)", async (phase) => {
+    const t = setup();
+    await t.until(phase === "holding" ? "sending" : phase);
+    if (phase === "holding") t.answers[0]!.turn.held();
+    const recorded = t.io.record.mock.calls.length;
+    t.setVisible(false);
+    await settle();
+    expect(t.live()).toBe(false);
+    for (const step of [
+      () => t.records[0]?.resolve("clip"),
+      () => t.texts[0]?.resolve("hello"),
+      () => t.answers[0]?.turn.accepted(),
+      () => t.answers[0]?.resolve("Hi there."),
+      () => t.spoken.at(-1)?.end("done"),
+    ]) {
+      step();
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+    }
+    expect(t.io.record).toHaveBeenCalledTimes(recorded);
+    expect(t.live()).toBe(false);
+    expect(t.io.ask.mock.calls.length).toBe(phase === "listening" ? 0 : 1);
+    expect(t.talk.state.phase).toBe(
+      phase === "listening" || phase === "speaking" ? "resting" : "ready",
+    );
+    // Coming back alone does not open it either.
+    t.setVisible(true);
+    await settle();
+    expect(t.io.record).toHaveBeenCalledTimes(recorded);
+    t.talk.stop();
+  });
+
+  it("neither asks a question nor listens to an answer", async () => {
+    const t = setup();
+    await t.until("waiting");
+    t.setVisible(false);
+    t.io.request.mockReturnValue(question);
+    t.talk.requested();
+    await settle();
+    expect(t.talk.state.phase).toBe("resting");
+    expect(t.spoken).toEqual([]);
+
+    const during = setup();
+    during.io.request.mockReturnValue(question);
+    during.talk.startRequest();
+    await settle();
+    during.spoken[0]!.end("done");
+    await settle();
+    expect(during.live()).toBe(true);
+    during.setVisible(false);
+    expect(during.live()).toBe(false);
+    during.records[0]!.resolve("yes");
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(during.io.answer).not.toHaveBeenCalled();
+    expect(during.talk.state.phase).toBe("resting");
+  });
+
+  it("does not count the time towards its limits", async () => {
+    const t = setup();
+    await t.until("waiting");
+    t.setVisible(false);
+    t.talk.setOnline(false);
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+    t.talk.setOnline(true);
+    t.setVisible(true);
+    expect(t.talk.state.phase).toBe("waiting");
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(t.talk.state.problem).toBe("timeout");
+  });
+
+  it("does not take a pause during a call for a reading that hangs", async () => {
+    const t = setup();
+    let paused = true;
+    Object.assign(t.speech, { isPaused: () => paused });
+    await t.until("speaking");
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(t.talk.state.phase).toBe("speaking");
+    paused = false;
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(t.talk.state.problem).toBe("timeout");
   });
 });
 

@@ -16,6 +16,8 @@ const MIN_SPEECH_MS = 250;
 const END_SILENCE_MS = 2_500;
 const NO_SPEECH_MS = 15_000;
 
+const isHidden = () => globalThis.document?.hidden === true;
+
 /** Decides from the loudness alone when someone has spoken and stopped. */
 export class EndOfSpeech {
   private now = 0;
@@ -58,11 +60,16 @@ export class EndOfSpeech {
   }
 }
 
-/** Record one utterance; rejects without speech, and on every abort. */
+/**
+ * Record one utterance; rejects without speech, and on every abort. `cut`, a
+ * call or another app that takes the microphone ends it at once, but keeps what
+ * was said.
+ */
 export function recordUtterance(
   signal: AbortSignal,
   maxDurationMs: number,
   opened: () => void,
+  cut?: AbortSignal,
 ): Promise<VoiceRecorderResult> {
   return new Promise((resolve, reject) => {
     const speech = new EndOfSpeech();
@@ -73,6 +80,7 @@ export function recordUtterance(
     const release = () => {
       clearInterval(timer);
       signal.removeEventListener("abort", stopped);
+      cut?.removeEventListener("abort", cutOff);
       void context?.close().catch(() => {});
       context = undefined;
       recording.abort(); // releases the microphone, also while it still opens
@@ -86,15 +94,26 @@ export function recordUtterance(
       );
     };
     const stopped = () => fail(new Error("Stopped"));
-    if (signal.aborted) return stopped();
+    let early = false;
+    const endEarly = (cause: Error) => {
+      if (early) return;
+      if (!handle || !speech.heard) return fail(cause);
+      early = true;
+      clearInterval(timer);
+      signal.removeEventListener("abort", stopped);
+      handle.stopNow();
+    };
+    const cutOff = () => endEarly(new Error("Stopped"));
+    if (signal.aborted || cut?.aborted) return stopped();
     signal.addEventListener("abort", stopped, { once: true });
+    cut?.addEventListener("abort", cutOff, { once: true });
 
     const watch = (stream: MediaStream) => {
       for (const track of stream.getAudioTracks())
         for (const event of ["mute", "ended"])
           track.addEventListener(
             event,
-            () => fail(new TalkError("microphone")),
+            () => endEarly(new TalkError("microphone")),
             { once: true, signal: recording.signal },
           );
       context = new AudioContext();
@@ -131,7 +150,8 @@ export function recordUtterance(
           if (!speech.heard || !clip.blob.size)
             return fail(new TalkError("silence"));
           release();
-          resolve(clip);
+          // voice.ts ends it too when the app leaves the screen.
+          resolve(early || isHidden() ? { ...clip, cut: true } : clip);
         },
       },
       { signal: recording.signal, onStream: watch, maxDurationMs },

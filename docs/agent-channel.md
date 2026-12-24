@@ -194,9 +194,22 @@ reply carries its quote as plain text, exactly as in the agent chat:
 ### Talk
 
 Talk is a hands-free loop in the app: listen, transcribe on the bridge, send,
-wait, read the answer aloud with the phone's voice, listen again. It works only
-while the conversation is on the screen. Every spoken message starts with `🎙️`, so
-the agent and other devices can see that it was spoken.
+wait, read the answer aloud with the phone's voice, listen again. Every spoken
+message starts with `🎙️`, so the agent and other devices can see that it was spoken.
+
+The microphone is open only while the app is on the screen. When the screen turns
+off or another app opens, recording stops at once and what was said is kept; the
+user decides whether to send it or to go on speaking. An answer that is being read
+is read to its end by a foreground service (`ReadingService`), whose notification
+never shows its text. After that Talk rests until a tap. An answer that arrives
+meanwhile is read when the app is visible again.
+
+A finished recording belongs to its conversation, not to the panel
+(`talk-outbox.ts`). Closing the panel does not cancel it: messages are recognised
+and sent in order, one turn after the other, while their conversation is open. They
+are listed above the composer, where each can be deleted, and survive a restart of
+the app. If the app ended while a message left, nobody knows whether it arrived, so
+it is sent again only on request.
 
 A channel message does not say whether it is a final answer, a remark in the
 middle of a turn or a request for approval. Talk therefore relies on `busy`: it

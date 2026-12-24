@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { applyEvent, emptyChat, type ChatViewState } from "../lib/chat";
 import { recordUtterance } from "../lib/talk-record";
+import { clearSpoken } from "../lib/talk-outbox";
 import { chatJobs, ChatTalk } from "./TalkControl";
 
 const speech = vi.hoisted(() => ({
@@ -129,6 +130,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount());
   chatJobs.clear();
+  clearSpoken();
   vi.unstubAllGlobals();
 });
 const speak = async () => {

@@ -150,6 +150,28 @@ it("releases the microphone in the background and when it is left", async () => 
   expect(t.live()).toBe(false);
 });
 
+it.each(["the phone ends it", "Talk is left"])(
+  "keeps what was said after the name when %s",
+  async (how) => {
+    const t = setup();
+    t.wake.setWanted(true);
+    await settle();
+    t.emit("heard");
+    const [left, cut] = [new AbortController(), new AbortController()];
+    const clip = t.questions[0]!.record(left.signal, () => {}, cut.signal);
+    t.sound(400, 0.001);
+    t.sound(1_000);
+    if (how === "Talk is left") {
+      cut.abort();
+      left.abort();
+    } else t.emit("ended");
+    await settle();
+    expect(await clip).toMatchObject({ cut: true, durationMs: 900 });
+    expect(t.native.take).toHaveBeenCalledTimes(1);
+    t.done();
+  },
+);
+
 it("drops the question when Talk is closed or does not take it over", async () => {
   const t = setup();
   t.wake.setWanted(true);

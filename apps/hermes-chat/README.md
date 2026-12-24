@@ -14,6 +14,8 @@ The successful connection is stored on-device with Capacitor Preferences. Use **
 
 The app keeps an app-private TanStack Query cache so saved screens can render while the bridge reconnects. Cached data is scoped to one bridge profile and may include agent details, chat lists, transcript messages, and tool output. It expires after 24 hours and is cleared when all bridges are removed with **Remove all bridges from this device**.
 
+The same action also clears the last replies that were read aloud in part, with the place where each stopped (kept for 24 hours), and the messages and recordings from Talk that are not sent yet (kept until they are sent or deleted).
+
 ## Development
 
 ```bash

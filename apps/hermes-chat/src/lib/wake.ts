@@ -90,6 +90,8 @@ export type HeardName = {
   record: (
     signal: AbortSignal,
     opened: () => void,
+    /** Ends it at once, but keeps what was said. */
+    cut?: AbortSignal,
   ) => Promise<VoiceRecorderResult>;
   /** Drop it and wait for the name again. */
   cancel: () => void;
@@ -193,7 +195,7 @@ export class WakeListener {
   }
 
   private onEnded() {
-    if (this.question) return this.question.fail(new TalkError("microphone"));
+    if (this.question) return this.question.end();
     if (this.status !== "listening") return;
     this.set("waiting");
     clearTimeout(this.retry);
@@ -221,17 +223,25 @@ class Question implements HeardName {
     this.speech.sample(floor, LEVEL_MS);
   }
 
-  record = (signal: AbortSignal, opened: () => void) =>
+  record = (signal: AbortSignal, opened: () => void, cut?: AbortSignal) =>
     new Promise<VoiceRecorderResult>((resolve, reject) => {
       clearTimeout(this.takeOver);
       if (this.over) return reject(this.early ?? new Error("Stopped"));
       this.settle = { resolve, reject };
       if (signal.aborted) return this.cancel();
       signal.addEventListener("abort", this.cancel, { once: true });
+      cut?.addEventListener("abort", this.end, { once: true });
       opened();
     });
 
   cancel = () => this.fail(new Error("Stopped"));
+
+  /** The microphone is gone; the phone still has what was said. */
+  end = () => {
+    if (this.over) return;
+    if (this.speech.heard) void this.finish(true);
+    else this.fail(new TalkError("microphone"));
+  };
 
   levels(levels: number[]) {
     for (const level of levels) {
@@ -260,7 +270,7 @@ class Question implements HeardName {
       });
   }
 
-  private async finish() {
+  private async finish(cut = false) {
     this.over = true;
     clearTimeout(this.takeOver);
     try {
@@ -269,7 +279,8 @@ class Question implements HeardName {
         char.charCodeAt(0),
       );
       const blob = new Blob([bytes], { type: mimeType });
-      this.settle?.resolve({ blob, mimeType, durationMs });
+      const clip = { blob, mimeType, durationMs };
+      this.settle?.resolve(cut ? { ...clip, cut } : clip);
     } catch {
       this.early = new TalkError("microphone");
       this.settle?.reject(this.early);

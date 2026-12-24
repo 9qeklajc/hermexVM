@@ -70,7 +70,8 @@ import { ProjectPicker } from "../components/ProjectPicker";
 import { ChatApproval, ClarifyCard } from "../components/RequestCard";
 import { SkillPicker } from "../components/SkillPicker";
 import { Avatar, EmptyState, Spinner, TopBar } from "../components/ui";
-import { ChatTalk } from "../components/TalkControl";
+import { ChatTalk, talkKey } from "../components/TalkControl";
+import { WaitingSpeech } from "../components/Waiting";
 import { VoiceRecorder } from "../components/VoiceRecorder";
 import { FileUploader } from "../components/FileUploader";
 import { AttachmentChips } from "../components/AttachmentChips";
@@ -213,6 +214,7 @@ export function ChatScreen({
   const nav = useNav();
   const reader = useReader(`${activeBridgeId}:${agentId}:${initialChatId}`);
   const { readNew } = reader;
+  const talkScope = `${activeBridgeId}/${agentId}/`;
   const canMutate = canUseRetainedTransport(true, transportReplacing);
   const queryClient = useQueryClient();
   const [chat, setChat] = useState<ChatViewState | null>(() => {
@@ -1621,6 +1623,7 @@ export function ChatScreen({
           ))}
         </div>
       ) : null}
+      <WaitingSpeech conversation={talkKey(talkScope, chatIdRef.current)} />
       <SpeechStatus reader={reader} />
       <div className="composer">
         <div className="composer-field">
@@ -1651,9 +1654,8 @@ export function ChatScreen({
         {chat ? (
           <ChatTalk
             client={client}
-            conversation={
-              chatIdRef.current ? `${agentId}/${chatIdRef.current}` : null
-            }
+            scope={talkScope}
+            conversation={chatIdRef.current}
             chat={chat}
             online={canMutate}
             busy={running || workingExternally || sendQueue.length > 0}
