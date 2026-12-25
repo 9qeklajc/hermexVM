@@ -1,4 +1,6 @@
 import { sha256 as createSha256 } from "@noble/hashes/sha2.js";
+import { hexToBytes } from "@noble/hashes/utils.js";
+import { getPublicKey } from "nostr-tools";
 import { Client } from "@contextvm/mcp-sdk/client/index.js";
 import type { RequestOptions } from "@contextvm/mcp-sdk/shared/protocol.js";
 import {
@@ -51,6 +53,7 @@ import {
   HERMES_TRANSCRIPTION_CANCEL_TOOL_NAME,
   HERMES_TRANSCRIPTION_CAPABILITIES_TOOL_NAME,
   HERMES_TRANSCRIPTION_CHUNK_TOOL_NAME,
+  HERMES_DIRECT_OPEN_TOOL_NAME,
   FILE_TRANSFER_DELETE_TOOL_NAME,
   FILE_TRANSFER_DOWNLOAD_RANGE_TOOL_NAME,
   FILE_TRANSFER_DOWNLOAD_TOOL_NAME,
@@ -96,6 +99,8 @@ import {
   type HermesCostsSummaryResult,
   type HermesModelSwitchResult,
   type HermesReasoningSetResult,
+  type HermesDirectOpenResult,
+  type HermesDirectTarget,
   type HermesProjectsResult,
   type HermesRelaysEnsureResult,
   type HermesSendResult,
@@ -121,6 +126,12 @@ import {
   type ListFileTransfersRequest,
   type ListFileTransfersResult,
 } from "@contexcgi/protocol";
+import {
+  DirectPath,
+  DirectRoute,
+  type HermesDirectPort,
+  type HermesTransferRoute,
+} from "./direct.js";
 import { normalizePrivateKey, normalizePublicKey } from "./index.js";
 
 export type HermesChatClientConfig = {
@@ -130,6 +141,8 @@ export type HermesChatClientConfig = {
   discoveryRelays?: string[];
   fallbackRelays?: string[];
   encryption?: EncryptionMode;
+  /** Lets files take a direct path; without it everything uses ContextVM. */
+  direct?: HermesDirectPort;
 };
 
 /** Random-access byte source for bounded-memory, resumable uploads. */
@@ -152,6 +165,7 @@ type UploadProgressCallback = (progress: {
   uploadedChunks: number;
   totalChunks: number;
   percent: number;
+  route?: HermesTransferRoute;
 }) => void;
 
 /** A structured, retryable-aware failure from `hermes.transcription.transcribe`. */
@@ -195,10 +209,16 @@ const RELAY_PING_FREQUENCY_MS = 2_147_400_000;
 // overhead is included (24000 bytes + a few hundred bytes of framing).
 const TRANSCRIBE_CHUNK_SIZE = 24_000;
 
+/** One direct upload request: about 1 MiB with the bridge's 22 KiB chunks. */
+const DIRECT_UPLOAD_CHUNKS = 46;
+/** Asking for the direct path must not hold a transfer up. */
+const DIRECT_OPEN_TIMEOUT_MS = 5_000;
+
 /** Coarse progress for the recorder UI (upload %, then transcribing). */
 export type HermesTranscribeProgress = {
   phase: "uploading" | "transcribing";
   percent: number;
+  route?: HermesTransferRoute;
 };
 
 function generateUploadId(): string {
@@ -240,6 +260,7 @@ export class HermesChatClient {
   private reconnecting: Promise<void> | null = null;
   /** Set by an explicit close(), after which this client never reconnects. */
   private closed = false;
+  private readonly directPath?: DirectPath;
   private readonly historyRequests = new Map<
     string,
     Promise<HermesChatHistoryResult>
@@ -247,6 +268,7 @@ export class HermesChatClient {
 
   constructor(config: HermesChatClientConfig) {
     this.config = config;
+    if (config.direct) this.directPath = new DirectPath(config.direct);
     const { mcpClient, transport } = this.createConnection(config);
     this.mcpClient = mcpClient;
     this.transport = transport;
@@ -731,6 +753,46 @@ export class HermesChatClient {
     );
   }
 
+  /** Names this connection's files on the device. */
+  get identity(): { bridgePubkey: string; clientPubkey: string } {
+    return {
+      bridgePubkey: normalizePublicKey(this.config.serverPubkey),
+      clientPubkey: getPublicKey(
+        hexToBytes(normalizePrivateKey(this.config.privateKey)),
+      ),
+    };
+  }
+
+  /** Chooses the route for one transfer; undefined without a direct path. */
+  directRoute(target: HermesDirectTarget): DirectRoute | undefined {
+    if (!this.directPath) return undefined;
+    return new DirectRoute(this.directPath, async () => {
+      const { ticket } = await this.call<HermesDirectOpenResult>(
+        HERMES_DIRECT_OPEN_TOOL_NAME,
+        { target },
+        { timeout: DIRECT_OPEN_TIMEOUT_MS },
+      );
+      return ticket;
+    });
+  }
+
+  /** Reads one slice of a transferable file, like `readChannelFile`. */
+  async readFile(input: {
+    id: string;
+    offsetBytes: number;
+    lengthBytes: number;
+  }): Promise<HermesChannelFileRangeResult> {
+    const page = await this.callWithRetry<DownloadFileTransferRangeResult>(
+      FILE_TRANSFER_DOWNLOAD_RANGE_TOOL_NAME,
+      { ...input, encoding: "base64" },
+    );
+    return {
+      offsetBytes: page.offsetBytes,
+      sizeBytes: page.file.sizeBytes,
+      contentBase64: page.contentBase64,
+    };
+  }
+
   /** Fetch file metadata from the bridge's FileTransferRegistry. */
   async getFile(id: string): Promise<FileTransferDescriptor> {
     const result = await this.call<GetFileTransferResult>(
@@ -996,6 +1058,7 @@ export class HermesChatClient {
         opts.onProgress?.({
           phase: "uploading",
           percent: p.percent,
+          route: p.route,
         }),
       { signal: opts.signal },
     );
@@ -1300,15 +1363,47 @@ export class HermesChatClient {
 
     opts.onUploadInitialized?.({ ...init, sha256 });
     const { uploadId, chunkSizeBytes, totalChunks } = init;
+    const route = this.directRoute({ kind: "upload", uploadId });
     try {
-      for (let index = 0; index < totalChunks; index++) {
+      let index = 0;
+      while (index < totalChunks) {
         throwIfUploadAborted(opts.signal);
-        if (!received.has(index)) {
-          const start = index * chunkSizeBytes;
-          const slice = await input.source.read(
-            start,
-            Math.min(start + chunkSizeBytes, input.source.sizeBytes),
-          );
+        if (received.has(index)) {
+          index++;
+          continue;
+        }
+        const start = index * chunkSizeBytes;
+        const ticket = await route?.next(input.source.sizeBytes - start);
+        let end = index + 1;
+        if (ticket)
+          while (
+            end < totalChunks &&
+            end - index < DIRECT_UPLOAD_CHUNKS &&
+            !received.has(end)
+          )
+            end++;
+        const slice = await input.source.read(
+          start,
+          Math.min(end * chunkSizeBytes, input.source.sizeBytes),
+        );
+        if (ticket) {
+          try {
+            await this.config.direct!.send(ticket, index, slice, opts.signal);
+            route!.worked();
+          } catch {
+            throwIfUploadAborted(opts.signal);
+            route!.failed();
+            // Some of it may have arrived; go on after that.
+            const status =
+              await this.callWithRetry<FileTransferUploadStatusResult>(
+                FILE_TRANSFER_UPLOAD_STATUS_TOOL_NAME,
+                { uploadId },
+                requestOptions,
+              );
+            received = new Set(status.receivedChunkIndices);
+            continue;
+          }
+        } else {
           await this.callWithRetry(
             FILE_TRANSFER_UPLOAD_CHUNK_TOOL_NAME,
             {
@@ -1319,13 +1414,14 @@ export class HermesChatClient {
             },
             requestOptions,
           );
-          received.add(index);
         }
+        for (; index < end; index++) received.add(index);
         onProgress?.({
           phase: "uploading",
           uploadedChunks: received.size,
           totalChunks,
           percent: (received.size / totalChunks) * 100,
+          route: ticket ? "fips" : "contextvm",
         });
       }
       onProgress?.({

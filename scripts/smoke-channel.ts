@@ -1,7 +1,7 @@
 /** End-to-end channel smoke. Owns an isolated loopback nak relay and restarts it. */
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -18,7 +18,9 @@ import {
   type NostrEvent,
 } from "nostr-tools";
 import { HermesChatClient } from "../packages/client/src/hermes.js";
+import type { HermesDirectPort } from "../packages/client/src/direct.js";
 import type {
+  HermesDirectTicket,
   HermesChannelDoorbell,
   HermesChannelFile,
   HermesChannelMessage,
@@ -136,6 +138,31 @@ async function checksum(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
+/** What the app's native code does, but on loopback: there is no mesh here. */
+async function direct(
+  { ticket, secret }: HermesDirectTicket,
+  port: number,
+  method: string,
+  path: string,
+  body?: Uint8Array,
+): Promise<Buffer> {
+  const nonce = randomBytes(16).toString("hex");
+  const sign = (text: string) =>
+    createHmac("sha256", Buffer.from(secret, "hex")).update(text).digest("hex");
+  const mac = sign(`${method}\n${path}\n${nonce}`);
+  const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+    method,
+    body: body && Buffer.from(body),
+    headers: { authorization: `Hermex ${ticket}:${nonce}:${mac}` },
+  });
+  assert(response.ok, `direct ${method} ${response.status}`);
+  assert.equal(
+    response.headers.get("x-hermex-proof"),
+    sign(`answer\n${nonce}`),
+  );
+  return Buffer.from(await response.arrayBuffer());
+}
+
 async function main(): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "hermex-smoke-channel-"));
   const port = await freePort();
@@ -152,10 +179,26 @@ async function main(): Promise<void> {
     HERMES_BRIDGE_RELAYS: url,
     HERMES_BRIDGE_DATA_ROOT: join(root, "data"),
   };
+  const directPort = await freePort();
+  const path: HermesDirectPort = {
+    mode: () => "contextvm",
+    network: async () => "loopback",
+    probe: async (ticket) =>
+      void (await direct(ticket, directPort, "GET", "/v1/hello")),
+    send: async (ticket, first, bytes) =>
+      void (await direct(
+        ticket,
+        directPort,
+        "PUT",
+        `/v1/chunks?from=${first}`,
+        bytes,
+      )),
+  };
   const client = new HermesChatClient({
     privateKey: Buffer.from(phoneKey).toString("hex"),
     serverPubkey: bridgePubkey,
     relays: [url],
+    direct: path,
   });
   let connected = false;
   let relay: Running | undefined;
@@ -199,6 +242,8 @@ async function main(): Promise<void> {
       HERMES_BRIDGE_FILE_TRANSFER_ROOT: join(root, "uploads"),
       HERMES_BRIDGE_PRIVATE_KEY: Buffer.from(privateKey).toString("hex"),
       CONTEXCGI_ALLOWED_NPUBS: phonePubkey,
+      HERMES_BRIDGE_DIRECT_ADDRESS: `[fd00::1]:${directPort}`,
+      HERMES_BRIDGE_DIRECT_LISTEN: `127.0.0.1:${directPort}`,
     });
     await until("bridge online", () =>
       bridge?.stdout().includes("Hermes bridge ONLINE") ? true : undefined,
@@ -309,6 +354,37 @@ async function main(): Promise<void> {
     console.log(
       "✓ bridge-down send survived restart; streamed and checked 12 MiB and a different same-named attachment",
     );
+
+    path.mode = () => "fips";
+    const ticket = await within(
+      "direct ticket",
+      client
+        .directRoute({
+          kind: "channel",
+          messageId: attachmentMessage.id,
+          index: 0,
+        })!
+        .next(1),
+    );
+    assert.equal(ticket?.host, "fd00::1");
+    const received = await direct(ticket, directPort, "GET", "/v1/file?from=9");
+    assert(received.equals((await readFile(paths[0]!)).subarray(9)));
+    const large = randomBytes(3 * 1024 * 1024);
+    const routes = new Set<string | undefined>();
+    const stored = await within(
+      "direct upload",
+      client.uploadFile({ filename: "large.bin", data: large }, (state) => {
+        if (state.phase === "uploading") routes.add(state.route);
+      }),
+    );
+    assert.equal(
+      stored.sha256,
+      createHash("sha256").update(large).digest("hex"),
+    );
+    assert.deepEqual([...routes], ["fips"]);
+    await client.deleteFile(stored.id);
+    path.mode = () => "contextvm";
+    console.log("✓ 12 MiB down and 3 MiB up over the direct path");
 
     activity = await within("activity stream", client.streamActivity());
     const events = activity.events[Symbol.asyncIterator]();

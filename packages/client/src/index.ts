@@ -883,6 +883,13 @@ export type {
 } from "@contexcgi/protocol";
 
 export {
+  DirectUnavailableError,
+  type DirectRoute,
+  type HermesDirectPort,
+  type HermesTransferMode,
+  type HermesTransferRoute,
+} from "./direct.js";
+export {
   HermesChatClient,
   HermesSpeechError,
   HermesTranscriptionError,
