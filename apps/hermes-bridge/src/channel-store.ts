@@ -978,6 +978,20 @@ export class ChannelStore {
     );
   }
 
+  /** Where one attachment is stored; the path is for this process only. */
+  attachment(
+    messageId: string,
+    index: number,
+  ): { path: string; sizeBytes: number } {
+    const row = this.row(messageId);
+    const file = row && messageFromRow(row).files[index];
+    if (!row?.fileDir || !file) throw new Error("Channel attachment not found");
+    return {
+      path: join(this.filesRoot, row.fileDir, String(index)),
+      sizeBytes: file.sizeBytes,
+    };
+  }
+
   async readFile(
     messageId: string,
     index: number,
@@ -985,8 +999,6 @@ export class ChannelStore {
     lengthBytes: number,
   ): Promise<HermesChannelFileRangeResult> {
     if (
-      !Number.isSafeInteger(index) ||
-      index < 0 ||
       !Number.isSafeInteger(offsetBytes) ||
       offsetBytes < 0 ||
       !Number.isSafeInteger(lengthBytes) ||
@@ -994,9 +1006,7 @@ export class ChannelStore {
     ) {
       throw new Error("Invalid channel file range");
     }
-    const row = this.row(messageId);
-    const file = row && messageFromRow(row).files[index];
-    if (!row?.fileDir || !file) throw new Error("Channel attachment not found");
+    const file = this.attachment(messageId, index);
     if (offsetBytes > file.sizeBytes)
       throw new Error("Channel file offset is past the end");
     const length = Math.min(
@@ -1007,10 +1017,7 @@ export class ChannelStore {
     const buffer = Buffer.alloc(length);
     if (!length)
       return { offsetBytes, sizeBytes: file.sizeBytes, contentBase64: "" };
-    const handle = await open(
-      join(this.filesRoot, row.fileDir, String(index)),
-      "r",
-    );
+    const handle = await open(file.path, "r");
     try {
       let read = 0;
       while (read < length) {

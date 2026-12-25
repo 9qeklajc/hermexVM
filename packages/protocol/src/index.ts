@@ -319,6 +319,30 @@ export type DownloadFileTransferRangeResult = {
   sha256: string;
 };
 
+/**
+ * Asks for a direct HTTP path to one file or upload, over a private mesh. Only
+ * bridges with that path configured have the tool.
+ */
+export const HERMES_DIRECT_OPEN_TOOL_NAME = "hermes.direct.open";
+
+export type HermesDirectTarget =
+  | { kind: "channel"; messageId: string; index: number }
+  | { kind: "file"; id: FileTransferId }
+  | { kind: "upload"; uploadId: FileTransferUploadId };
+
+/** Opens exactly one target. The secret signs requests and is never sent. */
+export type HermesDirectTicket = {
+  /** An IPv6 address in fd00::/8. */
+  host: string;
+  port: number;
+  ticket: string;
+  secret: string;
+  expiresInMs: number;
+};
+
+/** Null while the bridge cannot listen, for example without its mesh. */
+export type HermesDirectOpenResult = { ticket: HermesDirectTicket | null };
+
 export type DeleteFileTransferRequest = { id: FileTransferId };
 
 export type DeleteFileTransferResult = {

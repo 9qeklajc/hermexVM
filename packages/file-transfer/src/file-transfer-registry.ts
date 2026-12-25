@@ -321,12 +321,13 @@ export class FileTransferRegistry {
   async createReadStream(
     id: string,
     highWaterMark: number,
+    start = 0,
   ): Promise<ReadStream> {
     const file = await this.get(id);
     if (!file) throw new Error(`File not found: ${id}`);
     const path = await this.resolveExistingPath(file.id);
     if (!path) throw new Error(`File not found: ${id}`);
-    return createReadStream(path, { highWaterMark });
+    return createReadStream(path, { highWaterMark, start });
   }
 
   async delete(id: string): Promise<boolean> {
@@ -470,13 +471,29 @@ export class FileTransferRegistry {
     };
   }
 
-  /** Persist one bounded chunk. Duplicate indices are idempotent. */
-  async uploadChunk(
-    input: {
+  uploadChunk(
+    {
+      contentBase64,
+      ...input
+    }: {
       uploadId: FileTransferUploadId;
       index: number;
       totalChunks: number;
       contentBase64: string;
+    },
+    clientKey?: string,
+  ): Promise<{ receivedChunks: number; totalChunks: number }> {
+    const content = Buffer.from(contentBase64, "base64");
+    return this.storeChunk({ ...input, content }, clientKey);
+  }
+
+  /** Persist one bounded chunk. Duplicate indices are idempotent. */
+  async storeChunk(
+    input: {
+      uploadId: FileTransferUploadId;
+      index: number;
+      totalChunks: number;
+      content: Buffer;
     },
     clientKey?: string,
   ): Promise<{ receivedChunks: number; totalChunks: number }> {
@@ -493,7 +510,7 @@ export class FileTransferRegistry {
         totalChunks: pending.totalChunks,
       };
     }
-    const bytes = Buffer.from(input.contentBase64, "base64");
+    const bytes = input.content;
     const expectedLen = Math.min(
       pending.chunkSizeBytes,
       pending.sizeBytes - input.index * pending.chunkSizeBytes,

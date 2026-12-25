@@ -14,7 +14,7 @@ import { readChannelAgents } from "./channel-agent.js";
 import type { ChannelStore } from "./channel-store.js";
 import type { ContextWindows } from "./context-window.js";
 
-function requireClientPubkey(extra: {
+export function requireClientPubkey(extra: {
   _meta?: Record<string, unknown>;
 }): string {
   const key = extra._meta?.clientPubkey;

@@ -27,6 +27,7 @@ import {
   HERMES_PROJECTS_LIST_TOOL_NAME,
   HERMES_SESSION_CWD_SET_TOOL_NAME,
   HERMES_SKILLS_LIST_TOOL_NAME,
+  HERMES_DIRECT_OPEN_TOOL_NAME,
   HERMES_SPEECH_SYNTHESIZE_TOOL_NAME,
   HERMES_TRANSCRIBE_AUDIO_TOOL_NAME,
   HERMES_TRANSCRIBE_FILE_TOOL_NAME,
@@ -254,8 +255,12 @@ function shortPk(pk: unknown): string {
 }
 
 function briefArgs(name: string, args: unknown): string {
-  // The text of a spoken reply does not belong in a log.
-  if (name === HERMES_SPEECH_SYNTHESIZE_TOOL_NAME) return "<not logged>";
+  // The text of a spoken reply and file names do not belong in a log.
+  if (
+    name === HERMES_SPEECH_SYNTHESIZE_TOOL_NAME ||
+    name === HERMES_DIRECT_OPEN_TOOL_NAME
+  )
+    return "<not logged>";
   try {
     const json = JSON.stringify(args ?? {});
     return json.length > 200 ? `${json.slice(0, 200)}…` : json;

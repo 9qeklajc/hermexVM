@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseBridgeAllowlist } from "@contexcgi/bridge-auth";
 import { bridgeDataRoot } from "./data-root.js";
+import { parseDirectConfig } from "./direct.js";
 import type { WhisperTranscriptionConfig } from "./transcription.js";
 
 function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
@@ -166,6 +167,21 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
     throw new Error("HERMES_ROUTSTR_API_KEY requires HERMES_ROUTSTR_NODE_URL");
   }
 
+  const requireEncryption = parseStrictBoolean(
+    env,
+    "HERMES_BRIDGE_REQUIRE_ENCRYPTION",
+    true,
+  );
+  const direct = parseDirectConfig(
+    env.HERMES_BRIDGE_DIRECT_ADDRESS,
+    env.HERMES_BRIDGE_DIRECT_LISTEN,
+  );
+  // Relays would see the secrets of direct tickets.
+  if (direct && !requireEncryption)
+    throw new Error(
+      "HERMES_BRIDGE_DIRECT_ADDRESS requires HERMES_BRIDGE_REQUIRE_ENCRYPTION=true",
+    );
+
   return {
     privateKey: requireBridgePrivateKey(env),
     relays: parseRelayUrls(requireEnv(env, "HERMES_BRIDGE_RELAYS")),
@@ -175,11 +191,8 @@ export function loadBridgeRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
     fileTransferRoot,
     piSessions,
     public: parseStrictBoolean(env, "HERMES_BRIDGE_PUBLIC", false),
-    requireEncryption: parseStrictBoolean(
-      env,
-      "HERMES_BRIDGE_REQUIRE_ENCRYPTION",
-      true,
-    ),
+    requireEncryption,
+    direct,
     allowedPublicKeys: parseBridgeAllowlist(env.CONTEXCGI_ALLOWED_NPUBS),
     transcription,
     speech: {

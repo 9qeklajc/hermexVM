@@ -21,6 +21,18 @@ describe("bridge runtime configuration", () => {
     expect(config.relays).toEqual(["wss://relay.contextvm.org"]);
   });
 
+  it("offers a direct path only when configured, and only with encryption", () => {
+    expect(loadBridgeRuntimeConfig(BASE_ENV).direct).toBeUndefined();
+    const env = { ...BASE_ENV, HERMES_BRIDGE_DIRECT_ADDRESS: "[fd00::1]:9000" };
+    expect(loadBridgeRuntimeConfig(env).direct).toMatchObject({ port: 9000 });
+    expect(() =>
+      loadBridgeRuntimeConfig({
+        ...env,
+        HERMES_BRIDGE_REQUIRE_ENCRYPTION: "false",
+      }),
+    ).toThrow("HERMES_BRIDGE_REQUIRE_ENCRYPTION");
+  });
+
   it.each([
     [
       "missing private key",

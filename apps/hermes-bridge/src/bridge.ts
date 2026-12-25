@@ -39,6 +39,11 @@ import { registerChannelTools } from "./channel-tools.js";
 import { Costs, registerCostTools } from "./cost-tools.js";
 import { ChannelDoorbell } from "./channel-doorbell.js";
 import {
+  DirectServer,
+  registerDirectTools,
+  type DirectConfig,
+} from "./direct.js";
+import {
   ContextWindows,
   hermesContextWindow,
   type ResolveContextWindow,
@@ -68,6 +73,8 @@ export type HermesBridgeConfig = {
   speech?: SpeechServiceConfig;
   /** Root directory for file transfer uploads. When set, file transfer tools are registered. */
   fileTransferRoot?: string;
+  /** Direct path for files over a private mesh. Omit to use ContextVM only. */
+  direct?: DirectConfig;
   /** Pi's session files, for the spending page. Omit to leave Pi out. */
   piSessions?: string;
   /** Optional direct routstr-rs node URL + prepaid sk- key for image/video generation. */
@@ -205,6 +212,13 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     config.hermesHome,
     contextWindows,
   );
+  const direct =
+    config.direct &&
+    new DirectServer(config.direct, channelStore, fileTransferRegistry);
+  if (direct) {
+    registerDirectTools(server, direct);
+    direct.listen();
+  }
   // A display must not keep the bridge from starting.
   let costs: Costs | undefined;
   try {
@@ -225,6 +239,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     await relayPool.watchDelivery(signer, publicKey);
   } catch (error) {
     doorbell.close();
+    direct?.close();
     costs?.close();
     await channelStore.close();
     await relayPool.disconnect();
@@ -240,6 +255,7 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     speech,
     close: async () => {
       doorbell.close();
+      direct?.close();
       costs?.close();
       // Drain while clients can still receive the replies to their sends.
       await channelStore.close();
