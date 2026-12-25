@@ -9,9 +9,10 @@ import {
 } from "react";
 import { App } from "@capacitor/app";
 import { Preferences } from "@capacitor/preferences";
-import type { HermesChatClient } from "@contexcgi/client";
+import type { HermesChatClient, HermesTransferRoute } from "@contexcgi/client";
 import type { ChannelSync } from "../lib/channel";
 import type { ChatViewState } from "../lib/chat";
+import { routeLabel } from "../lib/direct";
 import { holdScreen } from "../lib/screen";
 import { getSpeechOutput } from "../lib/speech";
 import {
@@ -350,6 +351,7 @@ function TalkControl({
     opened.current = conversation;
   }, [close, conversation, jobs, scope]);
 
+  const [route, setRoute] = useState<HermesTransferRoute>();
   const transcribe = useCallback(
     async (
       clip: VoiceRecorderResult,
@@ -374,8 +376,10 @@ function TalkControl({
         },
         {
           signal,
-          onProgress: ({ phase, percent }) =>
-            uploaded?.(phase === "uploading" ? Math.floor(percent) : 100),
+          onProgress: ({ phase, percent, route }) => {
+            setRoute(route);
+            uploaded?.(phase === "uploading" ? Math.floor(percent) : 100);
+          },
         },
       );
       return transcript;
@@ -615,6 +619,7 @@ function TalkControl({
               ? t.uploading(state.percent!)
               : t.phase[phase]}
         </h2>
+        {uploading && route ? <p>{routeLabel(route)}</p> : null}
         {phase === "listening" && busy ? <p>{t.working}</p> : null}
         {phase === "holding" ? <p>{t.held}</p> : null}
         {phase === "transcribing" && state.slow ? (

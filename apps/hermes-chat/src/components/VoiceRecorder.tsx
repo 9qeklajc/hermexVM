@@ -5,7 +5,9 @@ import {
   type HermesChatClient,
   type HermesTranscriptionCapabilities,
   type HermesTranscriptionLanguage,
+  type HermesTransferRoute,
 } from "@contexcgi/client";
+import { routeLabel } from "../lib/direct";
 import { getSpeechOutput } from "../lib/speech";
 import {
   blobToBase64,
@@ -147,6 +149,7 @@ export function VoiceRecorder({
   const [elapsedMs, setElapsedMs] = useState(0);
   // Upload/transcribe progress: percent while uploading, indeterminate after.
   const [uploadPercent, setUploadPercent] = useState(0);
+  const [route, setRoute] = useState<HermesTransferRoute>();
   const [language, setLanguage] = useState<HermesTranscriptionLanguage>("auto");
   const languageRef = useRef<HermesTranscriptionLanguage>("auto");
   languageRef.current = language;
@@ -271,6 +274,7 @@ export function VoiceRecorder({
         return;
       }
       setUploadPercent(0);
+      setRoute(undefined);
       setPhase("uploading");
       const controller = new AbortController();
       transcribeAbortRef.current = controller;
@@ -293,6 +297,7 @@ export function VoiceRecorder({
               if (!mountedRef.current) return;
               if (progress.phase === "uploading") {
                 setUploadPercent(Math.round(progress.percent));
+                setRoute(progress.route);
               } else {
                 setPhase("transcribing");
               }
@@ -475,6 +480,11 @@ export function VoiceRecorder({
             {Math.min(99, uploadPercent)}%
           </span>
         </button>
+        {route ? (
+          <span className="file-progress">
+            Sending the recording {routeLabel(route)}
+          </span>
+        ) : null}
         <button
           type="button"
           className="icon-button voice-cancel"

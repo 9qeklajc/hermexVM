@@ -1041,8 +1041,8 @@ body {
 }
 
 /* The upload percent lives in the attach button (like the voice recorder's
-   mic slot), so the busy toast carries only the filename — one truncated
-   line, never a second line. */
+   mic slot), so the busy toast carries only the route and the filename — one
+   truncated line, never a second line. */
 .composer-field .file-progress {
   min-width: 0;
   box-sizing: border-box;

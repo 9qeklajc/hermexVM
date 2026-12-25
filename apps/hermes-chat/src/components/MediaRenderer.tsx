@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
+import { Capacitor } from "@capacitor/core";
 import type { HermesChatClient } from "../lib/api";
+import { downloadChannelFile } from "../lib/channel-file";
+import { channelNamespace, hasNativeChannel } from "../lib/channel-native";
+import { routeLabel } from "../lib/direct";
 
 export type InlineMediaDescriptor = {
   kind: "image" | "video" | "audio";
@@ -54,21 +58,48 @@ export function formatBridgeMediaMarkdown(fileId: string, alt: string): string {
 const blobUrlCache = new Map<string, string>();
 const inflightDownloads = new Map<string, Promise<string>>();
 
-function loadBridgeFileBlobUrl(
+/** The phone keeps the file on disk, so that large ones need little memory. */
+async function loadToDisk(
   client: HermesChatClient,
   fileId: string,
+  progress: (state: string) => void,
+) {
+  const file = await client.getFile(fileId);
+  const { uri } = await downloadChannelFile(
+    { client, signal: new AbortController().signal },
+    channelNamespace(client.identity),
+    { kind: "file", id: fileId },
+    { ...file, name: file.filename },
+    (bytes, route) =>
+      progress(
+        `${Math.floor((100 * bytes) / Math.max(1, file.sizeBytes))}%${route ? ` ${routeLabel(route)}` : ""}`,
+      ),
+  );
+  return Capacitor.convertFileSrc(uri);
+}
+
+async function loadToMemory(client: HermesChatClient, fileId: string) {
+  const { file, bytes } = await client.downloadFileBytes(fileId);
+  const blob = new Blob([bytes as unknown as BlobPart], {
+    type: file.mimeType || "application/octet-stream",
+  });
+  return URL.createObjectURL(blob);
+}
+
+function loadBridgeFileUrl(
+  client: HermesChatClient,
+  fileId: string,
+  progress: (state: string) => void,
 ): Promise<string> {
   const cached = blobUrlCache.get(fileId);
   if (cached) return Promise.resolve(cached);
   const existing = inflightDownloads.get(fileId);
   if (existing) return existing;
-  const promise = client
-    .downloadFileBytes(fileId)
-    .then(({ file, bytes }) => {
-      const blob = new Blob([bytes as unknown as BlobPart], {
-        type: file.mimeType || "application/octet-stream",
-      });
-      const url = URL.createObjectURL(blob);
+  const load = hasNativeChannel
+    ? loadToDisk(client, fileId, progress)
+    : loadToMemory(client, fileId);
+  const promise = load
+    .then((url) => {
       blobUrlCache.set(fileId, url);
       return url;
     })
@@ -90,6 +121,7 @@ export function MediaRenderer({
     media.fileId ? (blobUrlCache.get(media.fileId) ?? null) : media.src,
   );
   const [error, setError] = useState<string | null>(null);
+  const [progress, setProgress] = useState("");
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
@@ -110,7 +142,9 @@ export function MediaRenderer({
     }
     let cancelled = false;
     setError(null);
-    loadBridgeFileBlobUrl(client, media.fileId)
+    loadBridgeFileUrl(client, media.fileId, (state) => {
+      if (!cancelled) setProgress(state);
+    })
       .then((url) => {
         if (!cancelled) setResolvedUrl(url);
       })
@@ -138,7 +172,9 @@ export function MediaRenderer({
     return (
       <div className="md-media-loading">
         <span className="voice-spinner" />
-        <span>Loading {media.kind}…</span>
+        <span>
+          Loading {media.kind}… {progress}
+        </span>
       </div>
     );
   }

@@ -14,6 +14,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(ChannelPlugin.class);
+        registerPlugin(DirectPlugin.class);
         registerPlugin(SpeechPlugin.class);
         if (BuildConfig.WAKE_WORD) registerPlugin(WakePlugin.class);
         super.onCreate(savedInstanceState);

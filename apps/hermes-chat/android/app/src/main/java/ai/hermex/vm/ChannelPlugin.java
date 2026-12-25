@@ -148,7 +148,7 @@ public class ChannelPlugin extends Plugin {
 
     @PluginMethod public void hashFile(PluginCall call) {
         try {
-            File file = attachment(call.getString("path"));
+            File file = attachment(getContext(), call.getString("path"));
             MessageDigest hash = MessageDigest.getInstance("SHA-256");
             byte[] buffer = new byte[32 * 1024];
             try (FileInputStream input = new FileInputStream(file)) {
@@ -162,7 +162,7 @@ public class ChannelPlugin extends Plugin {
 
     @PluginMethod public void openFile(PluginCall call) {
         try {
-            File file = attachment(call.getString("path"));
+            File file = attachment(getContext(), call.getString("path"));
             if (file.getName().startsWith(".")) throw new IllegalArgumentException();
             Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", file);
             String mime = call.getString("mimeType", "");
@@ -174,9 +174,9 @@ public class ChannelPlugin extends Plugin {
         }
     }
 
-    private File attachment(String path) throws IOException {
+    static File attachment(Context context, String path) throws IOException {
         if (path == null || !path.matches("channel/[0-9a-f]{64}-[0-9a-f]{64}/[0-9a-f]{64}-[0-9]{1,9}/[A-Za-z0-9._ -]{1,126}")) throw new IllegalArgumentException();
-        File cache = getContext().getCacheDir();
+        File cache = context.getCacheDir();
         File root = new File(cache, "channel").getCanonicalFile();
         File file = new File(cache, path).getCanonicalFile();
         if (!file.getPath().startsWith(root.getPath() + File.separator) || !file.isFile()) throw new IllegalArgumentException();

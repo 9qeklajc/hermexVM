@@ -1,12 +1,32 @@
 import { Directory, Filesystem } from "@capacitor/filesystem";
-import type { HermesChannelFile } from "@contexcgi/protocol";
-import { untilReplaced, type ChannelConnection } from "./channel";
+import {
+  DirectUnavailableError,
+  type HermesChatClient,
+  type HermesTransferRoute,
+} from "@contexcgi/client";
+import type {
+  HermesChannelFile,
+  HermesDirectTarget,
+  HermesDirectTicket,
+} from "@contexcgi/protocol";
+import { REPLACED, untilReplaced } from "./channel";
 import { channelNative } from "./channel-native";
+import { downloadDirect } from "./direct";
 
 export const CHANNEL_RANGE_BYTES = 36 * 1024;
 export const CHANNEL_AUTO_IMAGE_BYTES = 5 * 1024 * 1024;
 
 export type LocalChannelFile = { path: string; uri: string };
+/** A channel attachment, or a file that the bridge offers in a chat. */
+export type RemoteFile = Exclude<HermesDirectTarget, { kind: "upload" }>;
+export type FileProgress = (bytes: number, route?: HermesTransferRoute) => void;
+type FileConnection = {
+  client: Pick<
+    HermesChatClient,
+    "readChannelFile" | "readFile" | "directRoute"
+  >;
+  signal: AbortSignal;
+};
 type ChannelDisk = {
   stat(path: string): Promise<{ size: number; uri: string } | null>;
   create(path: string): Promise<unknown>;
@@ -14,6 +34,13 @@ type ChannelDisk = {
   remove(path: string): Promise<unknown>;
   hash(path: string): Promise<string>;
   rename(from: string, to: string): Promise<unknown>;
+  /** Appends from `offset` to the end over the direct path. */
+  fetch(
+    ticket: HermesDirectTicket,
+    file: { path: string; offset: number; sizeBytes: number },
+    signal: AbortSignal,
+    progress: (bytes: number) => void,
+  ): Promise<unknown>;
 };
 
 const nativeDisk: ChannelDisk = {
@@ -39,6 +66,7 @@ const nativeDisk: ChannelDisk = {
   hash: async (path) => (await channelNative.hashFile({ path })).sha256,
   rename: (from, to) =>
     Filesystem.rename({ from, to, directory: Directory.Cache }),
+  fetch: downloadDirect,
 };
 
 export function sanitizeChannelFilename(name: string) {
@@ -73,58 +101,96 @@ export async function cachedChannelFile(
   return cached?.size === file.sizeBytes ? { path, uri: cached.uri } : null;
 }
 
+function readSlice(
+  { client, signal }: FileConnection,
+  from: RemoteFile,
+  offsetBytes: number,
+  lengthBytes: number,
+) {
+  const range = { offsetBytes, lengthBytes };
+  return untilReplaced(
+    from.kind === "channel"
+      ? client.readChannelFile({
+          messageId: from.messageId,
+          index: from.index,
+          ...range,
+        })
+      : client.readFile({ id: from.id, ...range }),
+    signal,
+  );
+}
+
 export async function streamChannelFile(
-  { client, signal }: ChannelConnection,
+  connection: FileConnection,
   namespace: string,
-  messageId: string,
-  index: number,
+  from: RemoteFile,
   file: HermesChannelFile,
-  progress: (bytes: number) => void,
+  progress: FileProgress,
   disk = nativeDisk,
 ): Promise<LocalChannelFile> {
+  const { client, signal } = connection;
   const path = filePath(namespace, file);
   const cached = await cachedChannelFile(namespace, file, disk);
   if (cached) return cached;
   // The dot prefix reserves a name that remote filenames cannot collide with.
   const part = path.replace(/\/([^/]+)$/, "/.$1.part");
-  const partial = await disk.stat(part);
-  let offset = partial?.size ?? 0;
-  if (!partial || offset > file.sizeBytes) {
+  /** What is on disk is the only truth about how far a transfer came. */
+  const resume = async () => {
+    const size = (await disk.stat(part))?.size;
+    if (size !== undefined && size <= file.sizeBytes) return size;
     await disk.create(part);
-    offset = 0;
-  }
+    return 0;
+  };
+  let route = client.directRoute(from);
+  let direct = false;
+  let offset = await resume();
   progress(offset);
-  while (offset < file.sizeBytes) {
-    const length = Math.min(CHANNEL_RANGE_BYTES, file.sizeBytes - offset);
-    const range = await untilReplaced(
-      client.readChannelFile({
-        messageId,
-        index,
-        offsetBytes: offset,
-        lengthBytes: length,
-      }),
-      signal,
-    );
-    if (
-      range.offsetBytes !== offset ||
-      range.sizeBytes !== file.sizeBytes ||
-      range.contentBase64.length > 4 * Math.ceil(length / 3)
-    ) {
-      throw new Error("Invalid attachment range");
+  for (;;) {
+    while (offset < file.sizeBytes) {
+      const ticket = await route?.next(file.sizeBytes - offset);
+      if (ticket) {
+        const target = { path: part, offset, sizeBytes: file.sizeBytes };
+        direct = true;
+        try {
+          await disk.fetch(ticket, target, signal, (bytes) =>
+            progress(bytes, "fips"),
+          );
+          route!.worked();
+        } catch {
+          route!.failed();
+        }
+        if (signal.aborted) throw new Error(REPLACED);
+        offset = await resume();
+        progress(offset, "fips");
+        continue;
+      }
+      const length = Math.min(CHANNEL_RANGE_BYTES, file.sizeBytes - offset);
+      const range = await readSlice(connection, from, offset, length);
+      if (
+        range.offsetBytes !== offset ||
+        range.sizeBytes !== file.sizeBytes ||
+        range.contentBase64.length > 4 * Math.ceil(length / 3)
+      ) {
+        throw new Error("Invalid attachment range");
+      }
+      const bytes = atob(range.contentBase64).length;
+      if (bytes === 0 || bytes > length)
+        throw new Error("Invalid attachment range");
+      await disk.append(part, range.contentBase64);
+      offset += bytes;
+      progress(offset, "contextvm");
     }
-    const bytes = atob(range.contentBase64).length;
-    if (bytes === 0 || bytes > length)
-      throw new Error("Invalid attachment range");
-    await disk.append(part, range.contentBase64);
-    offset += bytes;
-    progress(offset);
-  }
-  // Android reads the part with a small buffer; no bytes cross into the WebView.
-  if ((await disk.hash(part)) !== file.sha256.toLowerCase()) {
+    // Android reads the part with a small buffer; no bytes cross into the WebView.
+    if ((await disk.hash(part)) === file.sha256.toLowerCase()) break;
     await disk.remove(part);
-    throw new Error(
-      "Attachment checksum did not match. Try downloading it again.",
-    );
+    if (!direct || route?.required)
+      throw new Error(
+        "Attachment checksum did not match. Try downloading it again.",
+      );
+    // Which bytes are wrong is unknown, so take all of them the other way.
+    route = undefined;
+    direct = false;
+    offset = await resume();
   }
   await disk.rename(part, path);
   const complete = await cachedChannelFile(namespace, file, disk);
@@ -132,21 +198,29 @@ export async function streamChannelFile(
   return complete;
 }
 
+/** Words for the user when a download failed. */
+export function downloadError(cause: unknown): string {
+  return cause instanceof DirectUnavailableError ||
+    (cause instanceof Error && cause.message.startsWith("Attachment checksum"))
+    ? cause.message
+    : "Download interrupted. Try again to resume.";
+}
+
 type Transfer = {
-  connection: ChannelConnection;
+  connection: FileConnection;
   done: Promise<LocalChannelFile>;
-  listeners: Set<(bytes: number) => void>;
+  listeners: Set<FileProgress>;
   bytes: number;
+  route?: HermesTransferRoute;
 };
 const transfers = new Map<string, Transfer>();
 
 export async function downloadChannelFile(
-  connection: ChannelConnection,
+  connection: FileConnection,
   namespace: string,
-  messageId: string,
-  index: number,
+  from: RemoteFile,
   file: HermesChannelFile,
-  progress: (bytes: number) => void,
+  progress: FileProgress,
   disk = nativeDisk,
 ) {
   const key = filePath(namespace, file);
@@ -157,7 +231,7 @@ export async function downloadChannelFile(
     transfer = transfers.get(key);
   }
   if (!transfer) {
-    const listeners = new Set<(bytes: number) => void>();
+    const listeners = new Set<FileProgress>();
     const current: Transfer = {
       connection,
       bytes: 0,
@@ -165,12 +239,12 @@ export async function downloadChannelFile(
       done: streamChannelFile(
         connection,
         namespace,
-        messageId,
-        index,
+        from,
         file,
-        (bytes) => {
+        (bytes, route) => {
           current.bytes = bytes;
-          for (const listener of listeners) listener(bytes);
+          current.route = route;
+          for (const listener of listeners) listener(bytes, route);
         },
         disk,
       ).finally(() => transfers.delete(key)),
@@ -179,7 +253,7 @@ export async function downloadChannelFile(
     transfers.set(key, transfer);
   }
   transfer.listeners.add(progress);
-  progress(transfer.bytes);
+  progress(transfer.bytes, transfer.route);
   try {
     return await transfer.done;
   } finally {

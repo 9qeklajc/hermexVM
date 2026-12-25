@@ -20,6 +20,8 @@ export type ChannelClient = Pick<
   | "syncChannel"
   | "sendChannelMessage"
   | "readChannelFile"
+  | "readFile"
+  | "directRoute"
   | "saveChannel"
   | "answerChannelRequest"
 >;
@@ -251,12 +253,13 @@ function latestMessages(
 }
 
 /** Settle with `work`, or reject at once when its client is replaced. */
+export const REPLACED = "The bridge connection was replaced";
 export function untilReplaced<T>(
   work: Promise<T>,
   signal: AbortSignal,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
-    const abort = () => reject(new Error("The bridge connection was replaced"));
+    const abort = () => reject(new Error(REPLACED));
     if (signal.aborted) abort();
     signal.addEventListener("abort", abort, { once: true });
     work

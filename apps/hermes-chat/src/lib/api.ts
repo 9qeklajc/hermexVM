@@ -1,6 +1,7 @@
 import { HermesChatClient } from "@contexcgi/client";
 import { getPublicKey, nip19, nip44 } from "nostr-tools";
 import { hexToBytes } from "nostr-tools/utils";
+import { directPort, hasDirect } from "./direct";
 
 export {
   HERMES_REASONING_EFFORT_LEVELS,
@@ -200,5 +201,6 @@ export function makeClient(config: HermesConfig): HermesChatClient {
     privateKey: config.privateKey,
     serverPubkey: config.serverPubkey,
     relays: config.relays,
+    direct: hasDirect ? directPort : undefined,
   });
 }

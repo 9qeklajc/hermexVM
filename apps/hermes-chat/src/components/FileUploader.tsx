@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Capacitor } from "@capacitor/core";
+import type { HermesTransferRoute } from "@contexcgi/client";
 import type { FileTransferDescriptor } from "../lib/api";
+import { routeLabel } from "../lib/direct";
 import { isTransientTransportError } from "../lib/errors";
 import {
   blobUploadSource,
@@ -84,6 +86,7 @@ export function FileUploader({
   const [phase, setPhase] = useState<Phase>("loading");
   const [progress, setProgress] = useState(0);
   const [filename, setFilename] = useState("");
+  const [route, setRoute] = useState<HermesTransferRoute>();
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   // WhatsApp-style attach menu: Camera (photo) / Document (any file).
   const [menuOpen, setMenuOpen] = useState(false);
@@ -148,7 +151,9 @@ export function FileUploader({
             mimeType: file.type || undefined,
           },
           (state) => {
-            if (mountedRef.current) setProgress(Math.round(state.percent));
+            if (!mountedRef.current) return;
+            setProgress(Math.round(state.percent));
+            if (state.route) setRoute(state.route);
           },
           {
             signal: controller.signal,
@@ -172,6 +177,7 @@ export function FileUploader({
         );
       setPhase("uploading");
       setProgress(0);
+      setRoute(undefined);
       setFilename(file.name);
       setErrorMessage(null);
       try {
@@ -417,6 +423,7 @@ export function FileUploader({
       </span>
       {busy ? (
         <span className="file-progress" title={filename} aria-label={filename}>
+          {route ? `${routeLabel(route)} · ` : ""}
           {filename}
         </span>
       ) : null}

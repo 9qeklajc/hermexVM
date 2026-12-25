@@ -10,6 +10,7 @@ import {
 } from "react";
 import { Capacitor } from "@capacitor/core";
 import { Share } from "@capacitor/share";
+import type { HermesTransferRoute } from "@contexcgi/client";
 import {
   HERMES_MAIN_CHANNEL_ID,
   type HermesChannelFile,
@@ -57,6 +58,7 @@ import {
   cachedChannelFile,
   CHANNEL_AUTO_IMAGE_BYTES,
   downloadChannelFile,
+  downloadError,
   type LocalChannelFile,
 } from "../lib/channel-file";
 import {
@@ -79,6 +81,7 @@ import {
   tidyOutcomes,
 } from "../lib/context-care";
 import { channelNative, hasNativeChannel } from "../lib/channel-native";
+import { routeLabel } from "../lib/direct";
 import { channelView, type ChannelConnection } from "../lib/channel";
 import type { FileTransferDescriptor } from "../lib/api";
 import {
@@ -107,6 +110,7 @@ function ChannelAttachment({
   const kind = attachmentKind(file.name, file.mimeType);
   const [local, setLocal] = useState<LocalChannelFile | null>(null);
   const [bytes, setBytes] = useState<number | null>(null);
+  const [route, setRoute] = useState<HermesTransferRoute>();
   const [error, setError] = useState<string | null>(null);
   const [interrupted, setInterrupted] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -123,20 +127,17 @@ function ChannelAttachment({
         await downloadChannelFile(
           connection,
           namespace,
-          messageId,
-          index,
+          { kind: "channel", messageId, index },
           file,
-          setBytes,
+          (done, via) => {
+            setBytes(done);
+            setRoute(via);
+          },
         ),
       );
     } catch (cause) {
       setInterrupted(connection.signal.aborted);
-      setError(
-        cause instanceof Error &&
-          cause.message.startsWith("Attachment checksum")
-          ? cause.message
-          : "Download interrupted. Try again to resume.",
-      );
+      setError(downloadError(cause));
     } finally {
       busy.current = false;
       setBytes(null);
@@ -217,11 +218,19 @@ function ChannelAttachment({
         <span>{formatFileSize(file.sizeBytes)}</span>
       </div>
       {bytes !== null ? (
-        <progress
-          aria-label={`Downloading ${file.name}`}
-          value={bytes}
-          max={Math.max(1, file.sizeBytes)}
-        />
+        <>
+          <progress
+            aria-label={`Downloading ${file.name}`}
+            value={bytes}
+            max={Math.max(1, file.sizeBytes)}
+          />
+          <div className="channel-file-meta">
+            <span>
+              {Math.floor((100 * bytes) / Math.max(1, file.sizeBytes))}%
+              {route ? ` ${routeLabel(route)}` : ""}
+            </span>
+          </div>
+        </>
       ) : null}
       {error ? (
         <div className="channel-file-error" role="status">

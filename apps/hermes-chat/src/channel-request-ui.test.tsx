@@ -200,6 +200,8 @@ describe("sync", () => {
       syncChannel: vi.fn<ChannelClient["syncChannel"]>(),
       sendChannelMessage: vi.fn<ChannelClient["sendChannelMessage"]>(),
       readChannelFile: vi.fn<ChannelClient["readChannelFile"]>(),
+      readFile: vi.fn<ChannelClient["readFile"]>(),
+      directRoute: vi.fn<ChannelClient["directRoute"]>(),
       saveChannel: vi.fn<ChannelClient["saveChannel"]>(),
       answerChannelRequest: vi.fn<ChannelClient["answerChannelRequest"]>(),
     };

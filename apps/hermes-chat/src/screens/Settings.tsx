@@ -7,6 +7,7 @@ import {
   parseRelays,
 } from "../lib/api";
 import { useConnectionState, useNav } from "../lib/store";
+import { FileTransferSettings } from "../components/FileTransfer";
 import { RelayEditor } from "../components/RelayEditor";
 import { VoiceSettings } from "../components/SpeechControls";
 import { WakeSettingsSection } from "../components/Wake";
@@ -182,6 +183,7 @@ export function SettingsScreen() {
         ) : null}
         <VoiceSettings />
         <WakeSettingsSection />
+        <FileTransferSettings />
         <section className="settings-section">
           <div className="settings-section-heading settings-heading-row">
             <div>
