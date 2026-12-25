@@ -281,6 +281,19 @@ The app reads replies aloud with the phone's own voice. With the small speech se
 HERMES_SPEECH_SERVICE_URL=http://127.0.0.1:8021
 ```
 
+## Direct file transfer over FIPS (optional)
+
+Files and voice recordings can take a direct path when the phone and the bridge are nodes of the same private [FIPS](https://github.com/jmcorgan/fips) mesh. It is off by default. ContextVM stays the control path and takes over whenever the direct path is missing or breaks off.
+
+```bash
+# The bridge machine's own mesh address and a free port.
+HERMES_BRIDGE_DIRECT_ADDRESS=[fd00::1]:13010
+# Only if something else listens on the mesh and forwards to this machine:
+HERMES_BRIDGE_DIRECT_LISTEN=127.0.0.1:13010
+```
+
+The mesh's own firewall must let the phone reach that port, and on Android the app must be one of the apps that use the mesh VPN. See [docs/direct-transfer.md](docs/direct-transfer.md) for the protocol, its limits and what remains risky.
+
 ## App build-time defaults
 
 These `.env` values are optional and non-secret. They make a deployment-specific build prefill the Connect screen:

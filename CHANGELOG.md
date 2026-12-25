@@ -17,6 +17,8 @@
 - Reading aloud keeps the screen on, and goes on when the screen turns off or another app opens, with a notification to pause or stop it. After a call, a stop or a restart of the app, “Continue reading” goes on at the sentence where it ended.
 - Talk stays open when the screen turns off, and reads an answer that arrived meanwhile when you are back. The microphone is still never open in the background; a recording that was cut off is kept and offered.
 - Fixed: messages spoken while Hermes works are sent also after Talk is closed, in order and each once. Until then they are listed above the composer and can be deleted there.
+- Files and recordings can travel directly between the phone and the bridge over a private FIPS mesh, which is much faster. The app chooses the route per transfer, changes it on the way when needed, and goes on over ContextVM from the same point. Settings → File transfer has the choice. The bridge needs the update and one setting; it is off by default. See `docs/direct-transfer.md`.
+- Images, videos and audio in agent chats are stored on the phone while they load, like channel files, so that large ones need little memory and an interrupted one resumes.
 
 ## [0.1.4]
 
