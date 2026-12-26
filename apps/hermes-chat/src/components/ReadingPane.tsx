@@ -147,6 +147,12 @@ export function ReadingPane({
     setMore(false);
     layout.current();
   }
+  /** Tapping the button gives up the skipped messages: without this their
+   * count would stay and every later visit would lead back to them. */
+  function catchUp() {
+    visit.current.baseline = true;
+    jump();
+  }
   useImperativeHandle(latest, () => jump);
 
   useLayoutEffect(() => {
@@ -370,7 +376,7 @@ export function ReadingPane({
           <button
             type="button"
             className="jump-latest"
-            onClick={jump}
+            onClick={catchUp}
             aria-label={`${label} (${count})`}
           >
             <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">

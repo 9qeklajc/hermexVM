@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
   state: {} as unknown,
   history: vi.fn(),
   current: () => true,
-  seen: vi.fn(async () => {}),
+  seen: vi.fn<(...args: unknown[]) => Promise<void>>(async () => {}),
   // A bridge that never answers; the test hands over the messages itself.
   client: new Proxy(
     {},
@@ -147,6 +147,77 @@ it("opens at the first unread reply, not the end of the channel", async () => {
     expect(divider?.textContent).toBe("New messages");
     expect(divider?.nextElementSibling?.textContent).toContain("Reply 5");
     expect(mocks.seen).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+    box.remove();
+  }
+});
+
+it("counts skipped replies as read only when the jump button is tapped", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const frames: (() => void)[] = [];
+  vi.stubGlobal("requestAnimationFrame", (run: () => void) => frames.push(run));
+  vi.stubGlobal("cancelAnimationFrame", () => {});
+  const paint = () =>
+    act(async () => {
+      while (frames.length) frames.shift()!();
+    });
+  // Rows of 100 px in a 300 px window; jsdom has no layout of its own.
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(6400);
+  let top = 0;
+  vi.spyOn(HTMLElement.prototype, "scrollTop", "get").mockImplementation(
+    () => top,
+  );
+  vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation(
+    (value) => {
+      top = Math.max(0, Math.min(value, 6100));
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      const row = this.dataset.reading;
+      return row === undefined
+        ? new DOMRect(0, 0, 390, 300)
+        : new DOMRect(0, (Number(row) - 1) * 100 - top, 390, 100);
+    },
+  );
+  const box = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(box);
+  mocks.seen.mockClear();
+  mocks.state = {
+    ...EMPTY_CHANNEL,
+    viewed: "phone",
+    availability: "available",
+    cursor: { storeId: "s", seq: 64 },
+    seen: { storeId: "s", seq: 4 },
+    messages: Array.from({ length: 64 }, (_, i) => ({
+      seq: i + 1,
+      id: String(i),
+      from: "agent",
+      text: `Reply ${i + 1}`,
+      files: [],
+      at: 0,
+    })),
+  };
+  try {
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ChannelScreen id="phone" />
+        </QueryClientProvider>,
+      ),
+    );
+    await paint();
+    expect(mocks.seen).toHaveBeenCalled();
+    expect(mocks.seen).not.toHaveBeenCalledWith(64, "phone", "s");
+    await act(async () =>
+      box.querySelector<HTMLButtonElement>(".jump-latest")!.click(),
+    );
+    await paint();
+    expect(mocks.seen).toHaveBeenLastCalledWith(64, "phone", "s");
+    // The divider still shows where the skipped replies begin.
+    expect(box.querySelector(".new-messages")).not.toBeNull();
   } finally {
     await act(async () => root.unmount());
     box.remove();
