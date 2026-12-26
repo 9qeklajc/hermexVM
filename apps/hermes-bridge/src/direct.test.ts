@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
-import { createServer, type AddressInfo } from "node:net";
+import { connect, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileTransferRegistry } from "@contexcgi/file-transfer";
@@ -202,6 +202,27 @@ describe("direct downloads", () => {
     expect(rest.body.equals(content.subarray(654_321))).toBe(true);
     expect((await call("GET", "/v1/file?from=700001", file)).status).toBe(416);
     expect((await call("GET", "/v1/file?from=-1", file)).status).toBe(400);
+  });
+
+  it("keeps a connection whose next request overtakes the end of the last", async () => {
+    const { ticket, secret } = await open(await channelFile());
+    const path = "/v1/file?from=0";
+    const signed = () => {
+      const nonce = randomBytes(16).toString("hex");
+      const mac = createHmac("sha256", Buffer.from(secret, "hex"))
+        .update(`GET\n${path}\n${nonce}`)
+        .digest("hex");
+      return `GET ${path} HTTP/1.1\r\nhost: x\r\nauthorization: Hermex ${ticket}:${nonce}:${mac}\r\n`;
+    };
+    // Both at once: the second surely arrives before the first has ended.
+    const socket = connect(port, "127.0.0.1");
+    socket.write(`${signed()}\r\n${signed()}connection: close\r\n\r\n`);
+    const parts: Buffer[] = [];
+    for await (const part of socket as AsyncIterable<Buffer>) parts.push(part);
+    const received = Buffer.concat(parts);
+    const first = received.indexOf(content);
+    expect(first).toBeGreaterThan(0);
+    expect(received.indexOf(content, first + 1)).toBeGreaterThan(first);
   });
 
   it("proves its identity to the client with the ticket's secret", async () => {

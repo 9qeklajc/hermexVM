@@ -218,7 +218,10 @@ export class DirectServer {
         response.writeHead(204).end();
         return;
       }
-      ticket.active?.destroy();
+      // On the same connection the client already has all of the last answer,
+      // even if this side has not noticed yet; destroying it would cut this one.
+      if (ticket.active?.req.socket !== request.socket)
+        ticket.active?.destroy();
       ticket.active = response;
       const position = Number(url.searchParams.get("from") ?? NaN);
       if (!Number.isSafeInteger(position) || position < 0)
