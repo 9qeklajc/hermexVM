@@ -408,7 +408,73 @@ body {
   background: color-mix(in srgb, var(--chat-wallpaper) 88%, transparent);
 }
 
+.reading-pane {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.reading-actions,
+.reading-more {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  right: 14px;
+  bottom: 12px;
+}
+.reading-more {
+  top: 6px;
+  bottom: auto;
+  left: 14px;
+  justify-content: center;
+  padding: 8px;
+  background: var(--surface);
+  border-radius: var(--radius);
+}
+.jump-latest {
+  position: relative;
+  display: grid;
+  place-items: center;
+  background: var(--surface-2);
+  border: 1px solid var(--input-border);
+  color: var(--foreground);
+  box-shadow: 0 2px 8px #0006;
+  height: 48px;
+  width: 48px;
+  border-radius: 50%;
+}
+.jump-latest span {
+  position: absolute;
+  bottom: 38px;
+  min-width: 22px;
+  padding: 2px 6px;
+  background: var(--gold);
+  color: var(--background);
+  font-size: 13px;
+  font-weight: 700;
+  border-radius: 16px;
+}
+.new-messages {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0;
+  color: var(--gold);
+  font-size: 13px;
+  font-weight: 600;
+}
+.new-messages::before,
+.new-messages::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background-color: currentColor;
+  opacity: 0.55;
+}
 .chat-scroll {
+  overflow-anchor: none;
   flex: 1;
   overflow-y: auto;
   padding: 10px 8px 9px;

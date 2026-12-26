@@ -74,6 +74,12 @@ describe("ChannelSync", () => {
       1, 2, 3,
     ]);
     expect(channel.snapshot().unread).toBe(3);
+    await channel.markSeen(2, "phone", "retired");
+    await channel.markSeen(2, "other", "first");
+    expect(channel.snapshot().unread).toBe(3);
+    await channel.markSeen(2);
+    await channel.markSeen(1);
+    expect(channel.snapshot().unread).toBe(1);
     await channel.markSeen();
     expect(channel.snapshot().unread).toBe(0);
 
@@ -270,6 +276,15 @@ describe("ChannelSync", () => {
     await restored.loadOlder();
     expect(restored.snapshot().messages).toEqual(all);
     expect(restored.snapshot().hasOlder).toBe(false);
+    const release = restored.pin(restored.snapshot().viewed);
+    client.syncChannel.mockResolvedValue(
+      page("s", total + 1, message(total + 1)),
+    );
+    restored.setClient(client);
+    await restored.trigger();
+    expect(restored.snapshot().messages[0]?.seq).toBe(1);
+    release();
+    expect(restored.snapshot().messages).toHaveLength(CHANNEL_WINDOW);
     (await db).close();
   });
 

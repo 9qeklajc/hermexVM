@@ -1,3 +1,4 @@
+import { clearPlaces } from "./places";
 import { useState, type ReactNode } from "react";
 import { Preferences } from "@capacitor/preferences";
 import { QueryClient } from "@tanstack/react-query";
@@ -128,6 +129,7 @@ export function removeBridgeQueryCache(
   queryClient: QueryClient,
   bridgeId: string,
 ): void {
+  clearPlaces("chat", bridgeId);
   queryClient.removeQueries({ queryKey: queryKeys.bridge(bridgeId) });
 }
 
@@ -136,6 +138,7 @@ export function saveQueryCache(queryClient: QueryClient): Promise<void> {
 }
 
 export function clearAllQueryCache(queryClient: QueryClient): Promise<void> {
+  clearPlaces("chat");
   return queryCachePersistence.clearNow(queryClient);
 }
 

@@ -1,7 +1,11 @@
+import { NewMessages, ReadingPane } from "../components/ReadingPane";
+import { chatRows } from "../lib/position";
+import { chatKey } from "../lib/places";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useCallback,
   useEffect,
+  Fragment,
   useLayoutEffect,
   useRef,
   useState,
@@ -32,7 +36,6 @@ import {
   markClarifyResolved,
   parseReplyMessage,
   removeQueuedPrompt,
-  shouldFollowChatBottom,
   withInflightTurn,
   withUserMessage,
   type ChatItem,
@@ -168,6 +171,8 @@ export function CachedChatScreen({
     enabled: false,
   }).data;
   const chat = cached ? fromHistory(cached.messages) : null;
+  const { ids, rows } = chatRows(chat?.items ?? []);
+  const scope = chatKey(activeBridgeId ?? "", agentId, chatId);
 
   return (
     <div className="screen chat-screen">
@@ -183,13 +188,20 @@ export function CachedChatScreen({
           : "Reconnecting to load this conversation…"}
       </div>
       {chat ? (
-        <div className="chat-scroll">
-          <div className="chat-items">
-            {chat.items.map((item) => (
-              <ChatRow key={item.id} item={item} readOnly />
-            ))}
-          </div>
-        </div>
+        <ReadingPane key={scope} scope={scope} rows={rows} preview>
+          {(divider) => (
+            <div className="chat-items">
+              {chat.items.map((item) => (
+                <Fragment key={item.id}>
+                  {divider !== undefined && divider === ids.get(item.id) && (
+                    <NewMessages />
+                  )}
+                  <ChatRow readingId={ids.get(item.id)} item={item} readOnly />
+                </Fragment>
+              ))}
+            </div>
+          )}
+        </ReadingPane>
       ) : (
         <EmptyState
           title="Messages are not cached"
@@ -200,20 +212,37 @@ export function CachedChatScreen({
   );
 }
 
-export function ChatScreen({
-  agentId,
-  agentName,
-  chatId: initialChatId,
-  title,
-  find,
-}: {
+type ChatProps = {
   agentId: string;
   agentName: string;
   chatId: string | null;
   title?: string;
   /** Show this message first, wherever it is in the history. */
   find?: { digest: string; text: string };
-}) {
+};
+
+/** A replaced route can have the same stack depth. Only promoting the
+ * current draft should keep its live turn and scroll state mounted. */
+export function ChatScreen(props: ChatProps) {
+  const { activeBridgeId } = useConnectionState();
+  const [promoted, setPromoted] = useState<string>();
+  const key = JSON.stringify([
+    activeBridgeId,
+    props.agentId,
+    props.chatId === promoted ? null : props.chatId,
+    props.find?.digest,
+  ]);
+  return <ChatVisit key={key} {...props} onPromote={setPromoted} />;
+}
+
+function ChatVisit({
+  agentId,
+  agentName,
+  chatId: initialChatId,
+  title,
+  find,
+  onPromote,
+}: ChatProps & { onPromote: (id: string) => void }) {
   const { client, waitForClient } = useConnection();
   const { config, activeBridgeId, isClientCurrent, transportReplacing } =
     useConnectionState();
@@ -241,14 +270,18 @@ export function ChatScreen({
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaved, setTitleSaved] = useState(false);
   const chatIdRef = useRef<string | null>(initialChatId);
+  const scope =
+    chatIdRef.current && activeBridgeId
+      ? chatKey(activeBridgeId, agentId, chatIdRef.current)
+      : "";
+  const { rows, ids } = chatRows(chat?.items ?? []);
   useApprovalNotices(config, agentId, chatIdRef.current, chat?.items);
   // Route promotion (null -> durable id after first chat.started) must update
   // notification identity without reloading/clobbering the live transcript.
   const promotedChatIdRef = useRef<string | null>(null);
   const turnRef = useRef<HermesChatTurn | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const followBottomRef = useRef(true);
-  const lastScrollTopRef = useRef(0);
+  const latest = useRef<() => void>(null);
+
   const runningRef = useRef(false);
   // Prompts typed while a turn is running, drained FIFO when it settles.
   const [sendQueue, setSendQueue] = useState<QueuedPrompt[]>([]);
@@ -321,6 +354,7 @@ export function ChatScreen({
   const visualViewportTop = useVisualViewportTop();
   const historyMessagesRef = useRef<HermesChatMessage[]>([]);
   const historyKeyRef = useRef<string | null>(null);
+  const hydratedBy = useRef<typeof client | null>(null);
   const historyCursorRef = useRef<number | undefined>(undefined);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [lookup, setLookup] = useState<"searching" | "failed" | null>(
@@ -330,28 +364,27 @@ export function ChatScreen({
   const lookupAttemptRef = useRef<{ cursor?: number; count: number }>({
     count: 0,
   });
-  const pendingPrependScrollRef = useRef<{
-    scrollHeight: number;
-    scrollTop: number;
-  } | null>(null);
-
   useEffect(() => {
     historyMessagesRef.current = [];
     historyKeyRef.current = null;
     historyCursorRef.current = undefined;
     historyLoadStateRef.current = createHistoryLoadState();
-    pendingPrependScrollRef.current = null;
   }, [agentId, initialChatId]);
 
   const applyHistory = useCallback(
     (history: HermesChatHistoryResult, older = false) => {
-      if (!older) pendingPrependScrollRef.current = null;
       const key = `${agentId}\u0000${history.chatId}`;
-      const sameConversation = historyKeyRef.current === key;
+      const last = historyMessagesRef.current.at(-1)?.ordinal;
+      const sameConversation =
+        historyKeyRef.current === key &&
+        (older ||
+          last === undefined ||
+          (history.messages.at(-1)?.ordinal ?? -1) >= last);
       const messages = sameConversation
         ? mergeHistoryPages(historyMessagesRef.current, history.messages)
         : history.messages;
       historyKeyRef.current = key;
+      hydratedBy.current = client;
       historyMessagesRef.current = messages;
       if (older || !sameConversation) {
         historyCursorRef.current = history.nextBeforeOrdinal;
@@ -380,7 +413,7 @@ export function ChatScreen({
         return withInflightTurn(settled, history.inflight, open);
       });
     },
-    [activeBridgeId, agentId, queryClient],
+    [activeBridgeId, agentId, client, queryClient],
   );
 
   const fetchFreshHistory = useCallback(
@@ -393,7 +426,6 @@ export function ChatScreen({
       const olderWasPending = historyLoadStateRef.current.olderPending;
       const started = beginAuthoritativeHistory(historyLoadStateRef.current);
       historyLoadStateRef.current = started.state;
-      pendingPrependScrollRef.current = null;
       if (olderWasPending && !disposedRef.current) setLoadingOlder(false);
 
       return fetchAuthoritativeHistory({
@@ -411,6 +443,8 @@ export function ChatScreen({
             started.ticket,
           ),
       }).finally(() => {
+        // A remount can reuse a ticket after resetting the page state.
+        if (historyRequestGenerationRef.current !== requestGeneration) return;
         historyLoadStateRef.current = finishHistoryLoad(
           historyLoadStateRef.current,
           started.ticket,
@@ -652,8 +686,9 @@ export function ChatScreen({
     };
   }, [canMutate, reattachTick, reconcile]);
 
+  // Reset before the history effect (including StrictMode's second mount).
   // Stop listening (not the agent) when leaving the screen.
-  useEffect(() => {
+  useLayoutEffect(() => {
     // React StrictMode runs an extra setup→cleanup→setup cycle in development;
     // reset here so its simulated cleanup does not permanently disable the
     // live screen.
@@ -717,11 +752,6 @@ export function ChatScreen({
     return () => clearInterval(timer);
   }, [chatRunning, bridgeSaysRunning, canMutate, reconcile]);
 
-  useEffect(() => {
-    followBottomRef.current = true;
-    lastScrollTopRef.current = 0;
-  }, [agentId, initialChatId]);
-
   const loadOlder = useCallback(async () => {
     const chatId = chatIdRef.current;
     const beforeOrdinal = historyCursorRef.current;
@@ -735,8 +765,6 @@ export function ChatScreen({
     ) {
       return;
     }
-    const el = scrollRef.current;
-    if (!el) return;
     const started = beginOlderHistory(historyLoadStateRef.current);
     if (!started) return;
     historyLoadStateRef.current = started.state;
@@ -758,11 +786,6 @@ export function ChatScreen({
       });
 
     setLoadingOlder(true);
-    followBottomRef.current = false;
-    pendingPrependScrollRef.current = {
-      scrollHeight: el.scrollHeight,
-      scrollTop: el.scrollTop,
-    };
     try {
       const history = await requestClient.chatHistory(
         agentId,
@@ -770,16 +793,12 @@ export function ChatScreen({
         beforeOrdinal,
       );
       if (!isCurrentPage()) {
-        pendingPrependScrollRef.current = null;
         return;
       }
       setLoadError(null);
       applyHistory(history, true);
-    } catch (cause) {
-      pendingPrependScrollRef.current = null;
-      if (isCurrentPage() && !isTransientTransportError(cause)) {
-        setLoadError(cause instanceof Error ? cause.message : String(cause));
-      }
+    } catch {
+      // Keep the loaded page and its anchor; lookup offers a bounded retry.
     } finally {
       const ownsLoadingState = isCurrentOlderHistory(
         historyLoadStateRef.current,
@@ -793,27 +812,13 @@ export function ChatScreen({
     }
   }, [agentId, applyHistory, canMutate, client, isClientCurrent]);
 
-  // Prepending an older page increases scrollHeight. Offset scrollTop by the
-  // same delta so the message the user was reading stays under their finger.
-  useLayoutEffect(() => {
-    const pending = pendingPrependScrollRef.current;
-    const el = scrollRef.current;
-    if (!pending || !el) return;
-    pendingPrependScrollRef.current = null;
-    el.scrollTop = pending.scrollTop + (el.scrollHeight - pending.scrollHeight);
-    lastScrollTopRef.current = el.scrollTop;
-  }, [chat?.items]);
-
   // Page back until the message that was asked for is there, then show it.
   useLayoutEffect(() => {
-    const el = scrollRef.current;
     // Before the bridge has answered, only cached messages are known.
-    if (!find || lookup !== "searching" || !historyKeyRef.current || !el)
-      return;
+    if (!find || lookup !== "searching" || !historyKeyRef.current) return;
     const cursor = historyCursorRef.current;
     const item = findMessage(chat?.items ?? [], find, cursor === undefined);
     if (item) {
-      followBottomRef.current = false;
       setFoundOrdinal(item.ordinal);
       setLookup(null);
       return;
@@ -835,28 +840,11 @@ export function ChatScreen({
     void loadOlder();
   }, [canMutate, chat?.items, find, loadOlder, loadingOlder, lookup]);
 
-  useLayoutEffect(() => {
-    const el = scrollRef.current;
-    if (foundOrdinal === undefined || !el) return;
-    el.querySelector(".message-found")?.scrollIntoView({ block: "center" });
-    lastScrollTopRef.current = el.scrollTop;
-  }, [foundOrdinal]);
-
-  // Follow streamed frames only while the user remains near the bottom. Once
-  // they scroll up, preserve that reading position until they return.
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el && followBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
-      lastScrollTopRef.current = el.scrollTop;
-    }
-  }, [chat?.items, chat?.activity]);
-
   const sendText = useCallback(
     async (promptText: string, accepted?: () => void): Promise<SendOutcome> => {
       if (!canMutate || !promptText.trim() || runningRef.current)
         return { kind: "refused" };
-      followBottomRef.current = true;
+      latest.current?.();
       runningRef.current = true;
       setChat((current) => withUserMessage(current ?? emptyChat(), promptText));
 
@@ -926,6 +914,8 @@ export function ChatScreen({
               resolvedChatId = event.chatId;
               if (!initialChatId) {
                 promotedChatIdRef.current = event.chatId;
+                hydratedBy.current = client;
+                onPromote(event.chatId);
                 nav.replaceTop({
                   kind: "chat",
                   agentId,
@@ -1014,6 +1004,7 @@ export function ChatScreen({
       client,
       agentId,
       initialChatId,
+      onPromote,
       titleDraft,
       pendingModel,
       pendingEffort,
@@ -1028,6 +1019,7 @@ export function ChatScreen({
   const send = useCallback(() => {
     const typed = input.trim();
     if (!canMutate || (!typed && attachments.length === 0)) return;
+    latest.current?.();
     // Compose the wire text: optional file references + the typed message.
     const fileRefs = attachments.map((file) => {
       const absolutePath =
@@ -1223,7 +1215,7 @@ export function ChatScreen({
         ],
       };
     });
-    followBottomRef.current = true;
+    latest.current?.();
   }, []);
 
   const handleImageGenerated = useCallback(
@@ -1607,54 +1599,66 @@ export function ChatScreen({
               />
             </div>
           ) : null}
-          <div
-            className="chat-scroll"
-            ref={scrollRef}
-            onScroll={(event) => {
-              const el = event.currentTarget;
-              followBottomRef.current = shouldFollowChatBottom(
-                followBottomRef.current,
-                lastScrollTopRef.current,
-                el,
-              );
-              lastScrollTopRef.current = el.scrollTop;
-              if (el.scrollTop <= 40) void loadOlder();
-            }}
+          <ReadingPane
+            key={scope}
+            scope={scope}
+            latest={latest}
+            rows={rows}
+            hasOlder={historyCursorRef.current !== undefined}
+            loadOlder={canMutate && !chat.running ? loadOlder : undefined}
+            autoLoad
+            preview={Boolean(
+              initialChatId &&
+              !runningRef.current &&
+              (transportReplacing || hydratedBy.current !== client),
+            )}
+            searching={lookup === "searching"}
+            explicit={foundOrdinal}
+            request={chat.items.some(isOpenApproval)}
           >
-            <div className="chat-items">
-              {loadingOlder ? (
-                <div className="pagination-status">Loading older…</div>
-              ) : null}
-              {chat.items.map((item) => (
-                <ChatRow
-                  key={item.id}
-                  item={item}
-                  client={client}
-                  onApprove={answerApproval}
-                  onClarify={(item, answer) =>
-                    void answerQuestion(item.requestId, answer).catch(() => {})
-                  }
-                  onSelectMessage={setSelectedMessage}
-                  readOnly={!canMutate}
-                  marked={
-                    foundOrdinal !== undefined &&
-                    "ordinal" in item &&
-                    item.ordinal === foundOrdinal
-                  }
-                />
-              ))}
-              {chat.activity ? (
-                <div className="activity-row">
-                  <span className="typing-dots">
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                  {chat.activity}
-                </div>
-              ) : null}
-            </div>
-          </div>
+            {(divider) => (
+              <div className="chat-items">
+                {loadingOlder ? (
+                  <div className="pagination-status">Loading older…</div>
+                ) : null}
+                {chat.items.map((item) => (
+                  <Fragment key={item.id}>
+                    {divider !== undefined && divider === ids.get(item.id) && (
+                      <NewMessages />
+                    )}
+                    <ChatRow
+                      readingId={ids.get(item.id)}
+                      item={item}
+                      client={client}
+                      onApprove={answerApproval}
+                      onClarify={(item, answer) =>
+                        void answerQuestion(item.requestId, answer).catch(
+                          () => {},
+                        )
+                      }
+                      onSelectMessage={setSelectedMessage}
+                      readOnly={!canMutate}
+                      marked={
+                        foundOrdinal !== undefined &&
+                        "ordinal" in item &&
+                        item.ordinal === foundOrdinal
+                      }
+                    />
+                  </Fragment>
+                ))}
+                {chat.activity ? (
+                  <div className="activity-row">
+                    <span className="typing-dots">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                    {chat.activity}
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </ReadingPane>
         </>
       )}
       {replyTarget ? (
@@ -1837,6 +1841,7 @@ export function ChatScreen({
 }
 
 function ChatRow({
+  readingId,
   item,
   client,
   onApprove,
@@ -1846,6 +1851,7 @@ function ChatRow({
   marked = false,
 }: {
   item: ChatItem;
+  readingId?: number;
   client?: import("../lib/api").HermesChatClient | null;
   onApprove?: (requestId: string, choice: string) => Promise<boolean>;
   onClarify?: (item: ChatItem & { kind: "clarify" }, answer: string) => void;
@@ -1875,7 +1881,7 @@ function ChatRow({
           className={`bubble-row user${readOnly ? "" : " message-pressable"}${marked ? " message-found" : ""}`}
           {...pressProps}
         >
-          <div className="bubble user">
+          <div className="bubble user" data-reading={readingId}>
             {reply ? (
               <SentReply author={reply.author} quote={reply.quote} />
             ) : null}
@@ -1898,6 +1904,7 @@ function ChatRow({
           {...pressProps}
         >
           <div
+            data-reading={readingId}
             className={`bubble assistant${item.streaming ? " streaming" : ""}${item.failed ? " failed" : ""}`}
           >
             <Markdown text={item.text} client={client} />

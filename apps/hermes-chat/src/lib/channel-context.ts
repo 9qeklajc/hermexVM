@@ -1,3 +1,4 @@
+import { clearPlaces } from "./places";
 import { App as CapApp } from "@capacitor/app";
 import { Preferences } from "@capacitor/preferences";
 import {
@@ -68,6 +69,7 @@ export async function deleteChannelData(config?: HermesConfig) {
   if (config && !identity) return;
   const namespace = identity ? channelNamespace(identity) : undefined;
   clearChannelDrafts(namespace);
+  clearPlaces("channel", namespace);
   await Promise.all([
     runChannelNative(() => channelNative.forget(identity ?? {})),
     deleteChannelDatabase(namespace),

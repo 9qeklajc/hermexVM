@@ -375,7 +375,12 @@ export function RequestCard({
     negative: state !== "answered" || (kind !== "clarify" && denied),
   };
   return (
-    <div className="request-card" role="group" aria-label={t[kind]}>
+    <div
+      className="request-card"
+      role="group"
+      aria-label={t[kind]}
+      data-open-request={open || undefined}
+    >
       {kind === "clarify" ? (
         <ClarifyCard
           {...shared}

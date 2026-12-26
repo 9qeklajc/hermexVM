@@ -307,6 +307,22 @@ export class ChannelSync {
   private replaced = new AbortController();
   private unsupportedClient: ChannelClient | null = null;
   private window = CHANNEL_WINDOW;
+  private pinned?: string;
+
+  /** Do not evict the row under a reader when new pages arrive. */
+  pin(channel: string) {
+    this.pinned = channel;
+    return () => {
+      if (this.pinned !== channel) return;
+      this.pinned = undefined;
+      this.window = CHANNEL_WINDOW;
+      if (this.state.messages.length > this.window)
+        this.publish({
+          messages: this.state.messages.slice(-this.window),
+          hasOlder: true,
+        });
+    };
+  }
   private known: KnownChannels = { seq: 0, list: ONLY_MAIN };
   private knownRequests = NO_REQUESTS;
   private summarizing = 0;
@@ -486,6 +502,7 @@ export class ChannelSync {
     this.replaced = new AbortController();
     this.publish({
       connection: client && { client, signal: this.replaced.signal },
+      complete: false,
       ...(client &&
       this.state.availability === "unavailable" &&
       client !== this.unsupportedClient
@@ -645,6 +662,13 @@ export class ChannelSync {
       const messages = shown.length
         ? [...this.state.messages, ...shown]
         : this.state.messages;
+      // Keep a paged-in window across reconnects too, but do not retain
+      // an entire initial sync when there is no previous visit.
+      if (
+        this.pinned === this.state.viewed &&
+        (this.state.complete || this.state.seen || this.window > CHANNEL_WINDOW)
+      )
+        this.window = Math.max(this.window, messages.length);
       this.publish({
         availability: "available",
         multiple,
@@ -669,10 +693,16 @@ export class ChannelSync {
     }
   }
 
-  /** Mark the viewed channel as read up to its latest message. */
-  async markSeen() {
+  /** A painted frame may belong to a channel/store that has since changed. */
+  async markSeen(
+    through?: number,
+    channel = this.state.viewed,
+    store = this.state.cursor?.storeId,
+  ) {
     const { cursor, viewed, messages } = this.state;
-    const latest = messages.at(-1)?.seq ?? 0;
+    if (channel !== viewed || store !== cursor?.storeId) return;
+    const latest = through ?? messages.at(-1)?.seq ?? 0;
+    if (!messages.some((message) => message.seq === latest)) return;
     if (!cursor || seenSeq(this.state.seen, viewed) >= latest) return;
     const db = await this.database;
     if (cursor.storeId !== this.state.cursor?.storeId) return;

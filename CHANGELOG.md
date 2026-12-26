@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Agent chats and channels now remember your reading position on this device. A divider shows where new messages begin, and a button jumps to the latest reply.
+
 - Agent channel: a durable inbox between local agents and the app. Agents send text and files with `hermex send` or Hermes `send_message`; an Android background service notifies while the app is closed. See `docs/agent-channel.md`.
 - The channel shows the conversation's current model and switches it from the model picker. Model search now matches words in any order, across provider and model names.
 - A gauge in channels and chats shows how full the agent's context is. Its sheet summarises older messages ("Tidy up") or starts fresh, using Hermes' own commands.

@@ -2,7 +2,6 @@ import {
   Fragment,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -36,6 +35,9 @@ import {
   useReader,
 } from "../components/SpeechControls";
 import { RequestCard } from "../components/RequestCard";
+import { ReadingPane, NewMessages } from "../components/ReadingPane";
+import { channelKey } from "../lib/places";
+import { seenSeq } from "../lib/channel";
 import { ChannelTalk, talkKey } from "../components/TalkControl";
 import { WaitingSpeech } from "../components/Waiting";
 import { EmptyState, Spinner, TopBar } from "../components/ui";
@@ -160,6 +162,7 @@ function MessageBubble({
     <div
       className={`bubble-row ${side} message-pressable${marked ? " message-found" : ""}`}
       data-seq={seq}
+      data-reading={seq}
       {...pressProps}
       role="group"
     >
@@ -206,12 +209,9 @@ export function ChannelScreen({ id, seq }: { id: string; seq?: number }) {
   const [editing, setEditing] = useState(false);
   const [recording, setRecording] = useState(false);
   const [switchGlobal, setSwitchGlobal] = useState(false);
-  const scroll = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
-  const [atBottom, setAtBottom] = useState(true);
-  const loadingFromBottom = useRef<number | null>(null);
-  /** The message to show first, until it is on screen. */
-  const looking = useRef(seq);
+  const latest = useRef<() => void>(null);
+  const scope = channelKey(namespace ?? "", state.cursor?.storeId ?? "", id);
+  const seen = seenSeq(state.seen, id) || undefined;
   const onUploaded = useCallback(
     (file: FileTransferDescriptor) => {
       updateChannelDraft(draftKey, ({ files }) => ({
@@ -237,50 +237,12 @@ export function ChannelScreen({ id, seq }: { id: string; seq?: number }) {
 
   useEffect(() => {
     void engine?.view(id).catch(() => {});
+    return engine?.pin(id);
   }, [engine, id]);
 
-  useLayoutEffect(() => {
-    const node = scroll.current;
-    if (!node) return;
-    const target = looking.current;
-    const found =
-      target !== undefined && state.viewed === id
-        ? node.querySelector(`[data-seq="${target}"]`)
-        : null;
-    if (found) {
-      looking.current = undefined;
-      follow.current = false;
-      loadingFromBottom.current = null;
-      found.scrollIntoView({ block: "center" });
-    } else if (loadingFromBottom.current !== null) {
-      // Older messages were added above; stay on the one being read.
-      node.scrollTop = node.scrollHeight - loadingFromBottom.current;
-      loadingFromBottom.current = null;
-    } else if (follow.current) {
-      node.scrollTop = node.scrollHeight;
-    }
-  }, [id, state.messages, state.replies, state.requests, state.viewed]);
-
-  useEffect(() => {
-    const target = looking.current;
-    if (target === undefined || state.viewed !== id || !state.messages.length)
-      return;
-    void engine?.loadOlder(target).catch(() => {});
-  }, [engine, id, state.messages, state.viewed]);
-
-  useEffect(() => {
-    if (atBottom && active && state.viewed === id)
-      void engine?.markSeen().catch(() => {});
-  }, [active, atBottom, engine, id, state.messages, state.viewed]);
-
-  function loadOlder() {
-    const node = scroll.current;
-    if (!node || !engine) return;
-    loadingFromBottom.current = node.scrollHeight - node.scrollTop;
-    void engine.loadOlder().catch(() => {
-      loadingFromBottom.current = null;
-    });
-  }
+  const loadOlder = useCallback(async () => {
+    if (state.viewed === id) await engine?.loadOlder();
+  }, [engine, id, state.viewed]);
 
   async function send() {
     if (!canSend || !engine || saving || (!text.trim() && !files.length))
@@ -293,7 +255,7 @@ export function ChannelScreen({ id, seq }: { id: string; seq?: number }) {
       setSaveError("Several questions are open. Tap the card you mean.");
       return;
     }
-    follow.current = true;
+    latest.current?.();
     setSaving(true);
     setSaveError(null);
     if (typed) {
@@ -374,7 +336,7 @@ export function ChannelScreen({ id, seq }: { id: string; seq?: number }) {
   /** Hermes answers in the channel. */
   async function command(text: string, stopFirst = false) {
     if (!engine) return;
-    follow.current = true;
+    latest.current?.();
     await engine.enqueueInOrder(id, stopFirst ? ["/stop", text] : [text]);
   }
 
@@ -455,201 +417,219 @@ export function ChannelScreen({ id, seq }: { id: string; seq?: number }) {
           )
         }
       />
-      <div
-        className="chat-scroll"
-        ref={scroll}
-        onScroll={(event) => {
-          const node = event.currentTarget;
-          follow.current =
-            node.scrollHeight - node.clientHeight - node.scrollTop < 80;
-          setAtBottom(follow.current);
-        }}
+      <ReadingPane
+        key={`${scope}:${seq}`}
+        scope={scope}
+        latest={latest}
+        active={active && state.viewed === id}
+        rows={messages.map((m) => ({
+          id: m.seq,
+          incoming: m.from === "agent",
+        }))}
+        explicit={seq}
+        preview={Boolean(state.connection && !state.complete)}
+        seen={seen}
+        markSeen={(through) =>
+          void engine
+            ?.markSeen(through, id, state.cursor?.storeId)
+            .catch(() => {})
+        }
+        hasOlder={view.hasOlder}
+        loadOlder={loadOlder}
+        request={openRequests(state, id).length > 0}
       >
-        {!messages.length && !replies.length ? (
-          !view.loaded || (state.availability === "checking" && client) ? (
-            <Spinner />
+        {(divider) =>
+          !messages.length && !replies.length ? (
+            !view.loaded || (state.availability === "checking" && client) ? (
+              <Spinner />
+            ) : (
+              <EmptyState
+                title={
+                  state.availability === "unavailable"
+                    ? "Channel unavailable"
+                    : "No messages yet"
+                }
+                hint={
+                  client
+                    ? "Say what you need. Your main agent answers here and hires helpers if the work calls for them."
+                    : "Connect to the bridge to sync."
+                }
+              />
+            )
           ) : (
-            <EmptyState
-              title={
-                state.availability === "unavailable"
-                  ? "Channel unavailable"
-                  : "No messages yet"
-              }
-              hint={
-                client
-                  ? "Say what you need. Your main agent answers here and hires helpers if the work calls for them."
-                  : "Connect to the bridge to sync."
-              }
-            />
-          )
-        ) : (
-          <div
-            className="chat-items channel-items"
-            role="log"
-            aria-label="Channel messages"
-          >
-            {view.hasOlder ? (
-              <button
-                type="button"
-                className="button secondary compact"
-                onClick={loadOlder}
-              >
-                Load older
-              </button>
-            ) : null}
-            {messages.map((message) => {
-              const side = message.from === "agent" ? "assistant" : "user";
-              const outcome = outcomes.get(message.id);
-              const request = state.requests.find(
-                ({ messageId }) => messageId === message.id,
-              );
-              if (request && engine)
-                return (
-                  <RequestCard
-                    key={`${state.cursor?.storeId}:${message.seq}`}
-                    request={request}
-                    online={canSend}
-                    onAnswer={(requestId, answer) =>
-                      engine.answer(requestId, answer)
-                    }
-                  />
+            <div
+              className="chat-items channel-items"
+              role="log"
+              aria-label="Channel messages"
+            >
+              {view.hasOlder ? (
+                <button
+                  type="button"
+                  className="button secondary compact"
+                  onClick={() => void loadOlder().catch(() => {})}
+                >
+                  Load older
+                </button>
+              ) : null}
+              {messages.map((message) => {
+                const side = message.from === "agent" ? "assistant" : "user";
+                const outcome = outcomes.get(message.id);
+                const request = state.requests.find(
+                  ({ messageId }) => messageId === message.id,
                 );
-              return (
-                <Fragment key={`${state.cursor?.storeId}:${message.seq}`}>
-                  {fresh.has(message.id) ? (
-                    <div className="fresh-start-divider">
-                      Agent started fresh here
-                    </div>
-                  ) : null}
-                  <MessageBubble
-                    side={side}
-                    seq={message.seq}
-                    marked={message.seq === seq}
-                    message={{
-                      author:
-                        message.from === "agent"
-                          ? message.sender || "Agent"
-                          : "You",
-                      text: readableText({
-                        ...message,
-                        files: message.files.map(({ name }) => name),
-                      }),
-                    }}
-                    onOpen={setSelected}
-                  >
-                    {message.from === "agent" ? (
-                      <div className="channel-sender">
-                        {message.sender || "Agent"}
+                if (request && engine)
+                  return (
+                    <Fragment key={message.seq}>
+                      {divider === message.seq && <NewMessages />}
+                      <div data-reading={message.seq} data-seq={message.seq}>
+                        <RequestCard
+                          request={request}
+                          online={canSend}
+                          onAnswer={(requestId, answer) =>
+                            engine.answer(requestId, answer)
+                          }
+                        />
+                      </div>
+                    </Fragment>
+                  );
+                return (
+                  <Fragment key={`${state.cursor?.storeId}:${message.seq}`}>
+                    {divider === message.seq && <NewMessages />}
+                    {fresh.has(message.id) ? (
+                      <div className="fresh-start-divider">
+                        Agent started fresh here
                       </div>
                     ) : null}
-                    {outcome ? <strong>{outcome}</strong> : null}
-                    {!message.text ? null : message.from === "client" ? (
-                      <ClientText
-                        text={message.text}
-                        latest={message === messages.at(-1)}
-                      />
-                    ) : (
-                      <Markdown text={message.text} />
-                    )}
-                    {namespace &&
-                      message.files.map((file, index) => (
-                        <ChannelAttachment
-                          key={index}
-                          file={file}
-                          index={index}
-                          messageId={message.id}
-                          connection={state.connection}
-                          namespace={namespace}
+                    <MessageBubble
+                      side={side}
+                      seq={message.seq}
+                      marked={message.seq === seq}
+                      message={{
+                        author:
+                          message.from === "agent"
+                            ? message.sender || "Agent"
+                            : "You",
+                        text: readableText({
+                          ...message,
+                          files: message.files.map(({ name }) => name),
+                        }),
+                      }}
+                      onOpen={setSelected}
+                    >
+                      {message.from === "agent" ? (
+                        <div className="channel-sender">
+                          {message.sender || "Agent"}
+                        </div>
+                      ) : null}
+                      {outcome ? <strong>{outcome}</strong> : null}
+                      {!message.text ? null : message.from === "client" ? (
+                        <ClientText
+                          text={message.text}
+                          latest={message === messages.at(-1)}
                         />
-                      ))}
-                    {message.id === blocked ? (
+                      ) : (
+                        <Markdown text={message.text} />
+                      )}
+                      {namespace &&
+                        message.files.map((file, index) => (
+                          <ChannelAttachment
+                            key={index}
+                            file={file}
+                            index={index}
+                            messageId={message.id}
+                            connection={state.connection}
+                            namespace={namespace}
+                          />
+                        ))}
+                      {message.id === blocked ? (
+                        <button
+                          type="button"
+                          className="button secondary compact"
+                          disabled={!canSend}
+                          onClick={() => {
+                            const target = parseModelCommand(message.text);
+                            if (target)
+                              void switchModel(target, true).catch(() =>
+                                setSaveError(
+                                  "Could not save the switch. Try again.",
+                                ),
+                              );
+                          }}
+                        >
+                          Stop current task and switch
+                        </button>
+                      ) : null}
+                      {message.id === tidyBlocked ? (
+                        <button
+                          type="button"
+                          className="button secondary compact"
+                          disabled={!canSend}
+                          onClick={() =>
+                            void command(TIDY_COMMAND, true).catch(() =>
+                              setSaveError("Could not send this. Try again."),
+                            )
+                          }
+                        >
+                          Stop current task and tidy up
+                        </button>
+                      ) : null}
+                      <time>{time.format(message.at)}</time>
+                    </MessageBubble>
+                  </Fragment>
+                );
+              })}
+              {replies.map((reply) => (
+                <MessageBubble
+                  key={reply.id}
+                  side="user"
+                  message={{
+                    author: "You",
+                    text: readableText({
+                      from: "client",
+                      text: reply.text,
+                      files: reply.fileIds?.length ?? 0,
+                    }),
+                  }}
+                  onOpen={setSelected}
+                >
+                  {reply.text ? <ClientText text={reply.text} /> : null}
+                  {reply.fileIds?.length ? (
+                    <div>
+                      {reply.fileIds.length} attachment
+                      {reply.fileIds.length === 1 ? "" : "s"}
+                    </div>
+                  ) : null}
+                  {state.sending.has(reply.id) ? (
+                    <div role="status">Sending…</div>
+                  ) : (
+                    <div className="channel-file-actions" role="status">
+                      <span>
+                        {state.errors.get(reply.id) ?? "Send not confirmed"}
+                      </span>
                       <button
-                        type="button"
                         className="button secondary compact"
                         disabled={!canSend}
-                        onClick={() => {
-                          const target = parseModelCommand(message.text);
-                          if (target)
-                            void switchModel(target, true).catch(() =>
-                              setSaveError(
-                                "Could not save the switch. Try again.",
-                              ),
-                            );
-                        }}
+                        onClick={() => void engine?.retry(reply.id)}
                       >
-                        Stop current task and switch
+                        Retry
                       </button>
-                    ) : null}
-                    {message.id === tidyBlocked ? (
                       <button
                         type="button"
                         className="button secondary compact"
-                        disabled={!canSend}
                         onClick={() =>
-                          void command(TIDY_COMMAND, true).catch(() =>
-                            setSaveError("Could not send this. Try again."),
-                          )
+                          void engine?.discard(reply.id).catch(() => {})
                         }
                       >
-                        Stop current task and tidy up
+                        Discard
                       </button>
-                    ) : null}
-                    <time>{time.format(message.at)}</time>
-                  </MessageBubble>
-                </Fragment>
-              );
-            })}
-            {replies.map((reply) => (
-              <MessageBubble
-                key={reply.id}
-                side="user"
-                message={{
-                  author: "You",
-                  text: readableText({
-                    from: "client",
-                    text: reply.text,
-                    files: reply.fileIds?.length ?? 0,
-                  }),
-                }}
-                onOpen={setSelected}
-              >
-                {reply.text ? <ClientText text={reply.text} /> : null}
-                {reply.fileIds?.length ? (
-                  <div>
-                    {reply.fileIds.length} attachment
-                    {reply.fileIds.length === 1 ? "" : "s"}
-                  </div>
-                ) : null}
-                {state.sending.has(reply.id) ? (
-                  <div role="status">Sending…</div>
-                ) : (
-                  <div className="channel-file-actions" role="status">
-                    <span>
-                      {state.errors.get(reply.id) ?? "Send not confirmed"}
-                    </span>
-                    <button
-                      className="button secondary compact"
-                      disabled={!canSend}
-                      onClick={() => void engine?.retry(reply.id)}
-                    >
-                      Retry
-                    </button>
-                    <button
-                      type="button"
-                      className="button secondary compact"
-                      onClick={() =>
-                        void engine?.discard(reply.id).catch(() => {})
-                      }
-                    >
-                      Discard
-                    </button>
-                  </div>
-                )}
-              </MessageBubble>
-            ))}
-          </div>
-        )}
-      </div>
+                    </div>
+                  )}
+                </MessageBubble>
+              ))}
+            </div>
+          )
+        }
+      </ReadingPane>
       <WaitingSpeech conversation={talkKey(talkScope, id)} />
       <SpeechStatus reader={reader} />
       {replyTarget && !archived ? (
