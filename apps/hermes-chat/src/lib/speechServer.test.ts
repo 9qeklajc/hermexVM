@@ -178,7 +178,7 @@ describe("the voice of the own server", () => {
   });
 
   it("leaves the phone's voice to a user who chose it, and to other languages", async () => {
-    savePreferences({ auto: false, rate: 1, voices: { de: "phone-de-DE" } });
+    savePreferences({ rate: 1, voices: { de: "phone-de-DE" } });
     await speech.speak(DE);
     expect(heard).toEqual([`phone:${DE}`]);
     await speech.speak("Dit is mijn antwoord, het werkt niet.");
@@ -186,7 +186,7 @@ describe("the voice of the own server", () => {
     // A choice for German says nothing about English.
     await speech.speak("The build is green.");
     expect(heard[2]).toBe("server:The build is green.");
-    savePreferences({ auto: false, rate: 1, voices: { de: "removed" } });
+    savePreferences({ rate: 1, voices: { de: "removed" } });
     await speech.speak("Fertig und gut.");
     expect(heard[3]).toBe("server:Fertig und gut.");
   });
@@ -398,7 +398,7 @@ describe("a reading that goes on while the screen is off", () => {
   });
 
   it("knows the places of the phone's voice, and when the phone pauses", async () => {
-    savePreferences({ auto: false, rate: 1, voices: { de: "phone-de-DE" } });
+    savePreferences({ rate: 1, voices: { de: "phone-de-DE" } });
     const reading = read();
     await vi.waitFor(() => expect(heard).toEqual([`phone:${DE}`]));
     tell["place"]!({ id: "other", at: 1 });

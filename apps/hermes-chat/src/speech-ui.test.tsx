@@ -5,13 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   SpeechAction,
   SpeechStatus,
-  useNewReplies,
   useReader,
   VoiceSettings,
 } from "./components/SpeechControls";
-import { EMPTY_CHANNEL, type ChannelSnapshot } from "./lib/channel";
 import type { SpeakResult } from "./lib/speech";
-import { preferences, savePreferences } from "./lib/speechDriver";
 
 const speech = vi.hoisted(() => ({
   isAvailable: vi.fn(),
@@ -40,35 +37,19 @@ const spoken = () => speech.speak.mock.calls.map(([text]) => text);
 const button = (name: string) =>
   [...box.querySelectorAll("button")].find((b) => b.textContent === name);
 
-function Screen({ state, id }: { state: ChannelSnapshot; id: string }) {
+const REPLY = "One is here. Two is here. Three is here.";
+let message: string;
+function Screen({ id }: { id: string }) {
   const reader = useReader(id);
-  useNewReplies(state, id, true, reader.readNew);
   return (
     <>
       <SpeechStatus reader={reader} />
-      <SpeechAction reader={reader} text="Read this" close={() => {}} />
+      <SpeechAction reader={reader} text={message} close={() => {}} />
     </>
   );
 }
-
-const connect = (): ChannelSnapshot["connection"] => ({
-  client: {} as never,
-  signal: new AbortController().signal,
-});
-const T0 = 1_000_000;
-const message = (seq: number, text: string, at: number, from = "agent") =>
-  ({ id: `${seq}`, seq, at, from, text }) as never;
-let state: ChannelSnapshot;
-const show = (change: Partial<ChannelSnapshot> = {}, id = "main") => {
-  state = { ...state, ...change };
-  return act(async () => root.render(<Screen state={state} id={id} />));
-};
-/** The way ChannelSync publishes a sync. */
-const receive = (seq: number, text: string, at = Date.now(), from = "agent") =>
-  show({
-    cursor: { storeId: "s", seq },
-    messages: [...state.messages, message(seq, text, at, from)],
-  });
+const show = (id = "main") => act(async () => root.render(<Screen id={id} />));
+const press = (name: string) => act(async () => button(name)!.click());
 const setHidden = (value: boolean) =>
   act(async () => {
     hidden = value;
@@ -84,7 +65,6 @@ beforeEach(() => {
     clear: () => stored.clear(),
   });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.useFakeTimers({ now: T0 });
   hidden = false;
   Object.defineProperty(document, "hidden", {
     configurable: true,
@@ -95,21 +75,13 @@ beforeEach(() => {
   speech.speak.mockImplementation(
     () => new Promise((resolve) => (finish = resolve)),
   );
-  savePreferences({ auto: true, rate: 1, voices: {} });
+  message = REPLY;
   box = document.body.appendChild(document.createElement("div"));
   root = createRoot(box);
-  state = {
-    ...EMPTY_CHANNEL,
-    viewed: "main",
-    connection: connect(),
-    cursor: { storeId: "s", seq: 2 },
-    messages: [message(1, "Old one", T0 - 9), message(2, "Old two", T0 - 5)],
-  };
 });
 afterEach(async () => {
   await act(async () => root.unmount());
   box.remove();
-  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
 });
@@ -117,86 +89,28 @@ afterEach(async () => {
 it("reads and stops one message", async () => {
   await show();
   await act(async () => button("Read aloud")!.click());
-  expect(spoken()).toEqual(["Read this"]);
+  expect(spoken()).toEqual([REPLY]);
   await act(async () => button("Stop reading")!.click());
   expect(speech.stop).toHaveBeenCalled();
   expect(button("Read aloud")).toBeTruthy();
 });
 
-it("reads two quick replies one after the other, but no history", async () => {
+it("reads on while the screen is off", async () => {
   await show();
-  await receive(3, "My question", Date.now(), "client");
-  expect(spoken()).toEqual([]);
-  await receive(4, "First");
-  await receive(5, "Second");
-  expect(spoken()).toEqual(["First"]);
-  await act(async () => finish("done"));
-  expect(spoken()).toEqual(["First", "Second"]);
-  await act(async () => finish("done"));
-  expect(button("Read aloud")).toBeTruthy();
-});
-
-it("drops the waiting replies when stopped", async () => {
-  await show();
-  await receive(3, "First");
-  await receive(4, "Second");
-  await act(async () => button("Stop")!.click());
-  expect(spoken()).toEqual(["First"]);
-  expect(button("Stop")).toBeUndefined();
-});
-
-it("reads nothing by itself unless the user turned it on", async () => {
-  savePreferences({ auto: false, rate: 1, voices: {} });
-  await show();
-  await receive(3, "New");
-  expect(spoken()).toEqual([]);
-});
-
-it("does not read old or missed messages after a reconnect", async () => {
-  await show();
-  await receive(3, "First");
-  await act(async () => finish("done"));
-  await show({ connection: null });
-  vi.advanceTimersByTime(60_000);
-  const missed = Date.now() - 30_000;
-  await show({ connection: connect() });
-  await receive(4, "Missed", missed);
-  expect(spoken()).toEqual(["First"]);
-  await receive(5, "Live again");
-  expect(spoken()).toEqual(["First", "Live again"]);
-});
-
-it("does not read the history of a channel that is opened", async () => {
-  await show();
-  await show({ viewed: "other", messages: [] }, "other");
-  await show({ messages: [message(1, "Older", T0 - 50)] }, "other");
-  expect(spoken()).toEqual([]);
-});
-
-it("reads on while the screen is off, but not what arrives there", async () => {
-  await show();
-  await receive(3, "First");
+  await press("Read aloud");
   await setHidden(true);
-  expect(speech.stop).not.toHaveBeenCalled();
-  await receive(4, "In the background");
-  await act(async () => finish("done"));
   await setHidden(false);
-  await receive(5, "Delivered on return");
-  expect(spoken()).toEqual(["First"]);
-  vi.advanceTimersByTime(5_000);
-  await receive(6, "Live");
-  expect(spoken()).toEqual(["First", "Live"]);
+  expect(speech.stop).not.toHaveBeenCalled();
+  expect(spoken()).toEqual([REPLY]);
 });
 
 /** The phone says that the sentence at this character begins. */
 const place = (at: number) =>
   act(async () => speech.speak.mock.lastCall![1].onPlace(at));
-const REPLY = "One is here. Two is here. Three is here.";
 
 it("continues where a call or another player ended the reading", async () => {
   await show();
-  await receive(3, REPLY);
-  await receive(4, "The next reply");
+  await press("Read aloud");
   await place(REPLY.indexOf("Two"));
   await setHidden(true);
   await act(async () => finish("stopped"));
@@ -208,22 +122,19 @@ it("continues where a call or another player ended the reading", async () => {
   expect(speech.speak.mock.lastCall![1]).toMatchObject({
     from: REPLY.indexOf("Two"),
   });
-  // What waited behind it is not lost either.
-  await act(async () => finish("done"));
-  expect(spoken().at(-1)).toBe("The next reply");
   await act(async () => finish("done"));
   expect(button("Continue reading")).toBeUndefined();
 });
 
 it("keeps the place after Stop, after leaving and after a restart", async () => {
   await show();
-  await receive(3, REPLY);
+  await press("Read aloud");
   await place(REPLY.indexOf("Three"));
   await act(async () => button("Stop")!.click());
   expect(button("Continue reading")).toBeTruthy();
   await act(async () => root.unmount());
   root = createRoot(box);
-  await show({}, "other");
+  await show("other");
   expect(button("Continue reading")).toBeUndefined();
   await show();
   await act(async () => button("Start over")!.click());
@@ -233,7 +144,7 @@ it("keeps the place after Stop, after leaving and after a restart", async () => 
   await act(async () =>
     box.querySelector<HTMLElement>("[aria-label^='Do not']")!.click(),
   );
-  expect(button("Continue reading")).toBeUndefined();
+  expect(box.querySelector(".speech-status")).toBeNull();
 });
 
 it("offers to continue at the message itself", async () => {
@@ -271,7 +182,7 @@ it("keeps the screen on while it reads, and lets it go in a pause", async () => 
     });
   await show();
   expect(screenHolders.count).toBe(0);
-  await receive(3, REPLY);
+  await press("Read aloud");
   expect(screenHolders.count).toBe(1);
   await act(async () => button("Pause")!.click());
   expect(speech).toHaveProperty("pause.mock.calls.length", 1);
@@ -289,15 +200,6 @@ it("keeps the screen on while it reads, and lets it go in a pause", async () => 
     delete (speech as Record<string, unknown>)[name];
 });
 
-it("keeps quiet while Talk or a recording runs", async () => {
-  await show();
-  const talk = document.body.appendChild(document.createElement("dialog"));
-  talk.setAttribute("open", "");
-  await receive(3, "Talk reads this");
-  talk.remove();
-  expect(spoken()).toEqual([]);
-});
-
 it("stops its own speech on unmount, and only its own", async () => {
   await show();
   await act(async () => root.unmount());
@@ -311,15 +213,16 @@ it("stops its own speech on unmount, and only its own", async () => {
 });
 
 it("says which voice is missing", async () => {
+  message = "Das ist fertig und geprüft.";
   await show();
-  await receive(3, "Das ist fertig und geprüft.");
+  await press("Read aloud");
   await act(async () => finish("error"));
   expect(box.textContent).toContain("No offline German voice is installed");
   await act(async () => button("Dismiss")!.click());
   expect(box.textContent).not.toContain("German");
 });
 
-it("has settings for reading, voice and speed, and a test", async () => {
+it("has settings for voice and speed, and a test", async () => {
   localStorage.clear();
   speech.listVoices.mockResolvedValue([
     { id: "a", name: "a", lang: "en-US", offline: true },
@@ -327,10 +230,7 @@ it("has settings for reading, voice and speed, and a test", async () => {
     { id: "c", name: "c", lang: "de-DE", offline: true },
   ]);
   await act(async () => root.render(<VoiceSettings />));
-  const auto = box.querySelector<HTMLInputElement>("[role=switch]")!;
-  expect(auto.checked).toBe(false);
-  await act(async () => auto.click());
-  expect(preferences().auto).toBe(true);
+  expect(box.querySelector("[role=switch]")).toBeNull();
   const voices = [...box.querySelectorAll("select")[1]!.options];
   expect(voices.map(({ text }) => text)).toEqual([
     "Automatic (offline)",

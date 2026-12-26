@@ -88,7 +88,7 @@ describe("speech output on Android", () => {
     expect(await speech.speak("Guten Morgen")).toBe("error");
     expect(phone.speak).not.toHaveBeenCalled();
 
-    savePreferences({ auto: false, rate: 1.5, voices: { de: "cloud" } });
+    savePreferences({ rate: 1.5, voices: { de: "cloud" } });
     expect(await speech.isAvailable()).toBe(true);
     // A full language tag finds the choice for its language.
     expect(await speech.speak("Fertig", { lang: "de-AT" })).toBe("done");
@@ -134,7 +134,7 @@ describe("voice choice", () => {
   });
 
   it("starts with automatic reading off and survives broken settings", () => {
-    const defaults = { auto: false, rate: 1, voices: {} };
+    const defaults = { rate: 1, voices: {} };
     expect(preferences()).toEqual(defaults);
     for (const broken of ["{", "null", '{"rate":"x","voices":null}']) {
       localStorage.setItem("speech-settings", broken);
