@@ -30,13 +30,43 @@ leaves a line with its size and duration, without names.
 Settings → File transfer has three choices: **Automatic** (default), **FIPS only**
 and **ContextVM only**. Progress shows "via FIPS" or "via ContextVM".
 
+### Address and connection test
+
+The bridge sends its address with every ticket. Settings → File transfer shows the
+one in use. **FIPS address** replaces it, as `[fd00::1]:13010` or without a port,
+which then is the bridge's. An empty field means the bridge's address. It is stored
+per bridge, because each bridge is another machine in the mesh. Only literal
+addresses in `fd00::/8` pass, and the proof below stays the same: a wrong address
+can stop FIPS but cannot get files. Names such as `.fips` do not work: the
+phone may ask a resolver outside the mesh for them.
+
+**Test connection** takes the real steps now, whatever failed before, and names the
+first one that fails:
+
+| Shown                          | What to do                                             |
+| ------------------------------ | ------------------------------------------------------ |
+| No VPN with a FIPS address     | turn on the mesh VPN on the phone                      |
+| The bridge did not prepare it  | check the ContextVM connection                         |
+| The bridge does not offer FIPS | update the bridge or set its address                   |
+| The bridge is not listening    | start the mesh on the bridge's machine                 |
+| The VPN has no route           | check the address and that the machine is online       |
+| Android does not let the app   | allow the app in the VPN app                           |
+| No answer in time              | allow the port in the firewall of the bridge's machine |
+| Refused                        | check the port, the bridge and its forwarder           |
+| Not this bridge                | check the address and the port                         |
+
+The test asks for a ticket to a one-byte upload, calls only `/v1/hello` and cancels
+the upload, so it works with every bridge that has the direct path. After a transfer
+fell back to ContextVM in Automatic, the same place shows why.
+
 ## How the route is chosen
 
 - In Automatic, a transfer over 64 KiB asks for a ticket if the phone has a VPN
   with a mesh address. The bridge must then prove itself within 2 seconds.
 - If that fails, the transfer runs over ContextVM and the app looks again in the
   background after 15 seconds, then less often, up to every 2 minutes. When the
-  path appears, the same transfer moves to it. Another network resets the wait.
+  path appears, the same transfer moves to it. Another network, another address or
+  a successful test resets the wait.
 - If the direct path breaks off, or is silent for 10 seconds, ContextVM goes on
   from the bytes on disk (download) or the chunks the bridge has (upload).
 - The SHA-256 of the whole file is checked on every route. A direct download with
