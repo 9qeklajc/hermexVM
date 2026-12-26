@@ -13,6 +13,7 @@ export {
   utf8ByteLength,
   type BatchedJsonlOptions,
 } from "./batched-jsonl.js";
+export * from "./artifacts.js";
 
 export const CONVERSATION_TOOL_NAME = "contexcgi.conversation.send";
 export const AGENTS_LIST_TOOL_NAME = "contexcgi.agents.list";
@@ -1710,6 +1711,13 @@ export type HermesChannelFileRangeResult = {
   sizeBytes: number;
   contentBase64: string;
 };
+
+/**
+ * Body of the doorbell for a request, which must not name the command. The
+ * Android service knows it too, and then reads the request from the bridge.
+ */
+export const HERMES_CHANNEL_REQUEST_NOTICE =
+  "Hermes needs your answer. Open the app to see it.";
 
 /**
  * Decrypted body of the doorbell: a kind-1059 event signed by the bridge,

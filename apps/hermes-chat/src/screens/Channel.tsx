@@ -3,23 +3,17 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { Capacitor } from "@capacitor/core";
-import { Share } from "@capacitor/share";
-import type { HermesTransferRoute } from "@contexcgi/client";
 import {
   HERMES_MAIN_CHANNEL_ID,
   type HermesChannelFile,
 } from "@contexcgi/protocol";
-import {
-  AttachmentChips,
-  attachmentKind,
-  formatFileSize,
-} from "../components/AttachmentChips";
+import { AttachmentChips } from "../components/AttachmentChips";
 import { ChannelSheet } from "../components/ChannelSheet";
 import {
   ReplyPreview,
@@ -30,9 +24,9 @@ import {
 } from "../components/ComposerParts";
 import { ConversationCost } from "../components/Costs";
 import { ContextCare } from "../components/ContextCare";
+import { FileAttachment } from "../components/FileAttachment";
 import { FileUploader } from "../components/FileUploader";
 import { Markdown } from "../components/Markdown";
-import { MediaRenderer } from "../components/MediaRenderer";
 import { SelectTextSheet } from "../components/Copy";
 import { MessageActions, useMessagePress } from "../components/MessageActions";
 import { ModelPicker } from "../components/ModelPicker";
@@ -54,13 +48,6 @@ import {
   withoutSent,
 } from "../lib/channel-draft";
 import {
-  cachedChannelFile,
-  CHANNEL_AUTO_IMAGE_BYTES,
-  downloadChannelFile,
-  downloadError,
-  type LocalChannelFile,
-} from "../lib/channel-file";
-import {
   blockedSwitch,
   modelCommand,
   modelLabel,
@@ -79,8 +66,6 @@ import {
   TIDY_COMMAND,
   tidyOutcomes,
 } from "../lib/context-care";
-import { channelNative, hasNativeChannel } from "../lib/channel-native";
-import { routeLabel } from "../lib/direct";
 import { channelView, type ChannelConnection } from "../lib/channel";
 import type { FileTransferDescriptor } from "../lib/api";
 import {
@@ -94,11 +79,9 @@ import { appendTranscript } from "../lib/voice";
 import { channelVoiceKey } from "../lib/voice-draft";
 
 function ChannelAttachment({
-  file,
   messageId,
   index,
-  connection,
-  namespace,
+  ...props
 }: {
   file: HermesChannelFile;
   messageId: string;
@@ -106,169 +89,11 @@ function ChannelAttachment({
   connection: ChannelConnection | null;
   namespace: string;
 }) {
-  const kind = attachmentKind(file.name, file.mimeType);
-  const [local, setLocal] = useState<LocalChannelFile | null>(null);
-  const [bytes, setBytes] = useState<number | null>(null);
-  const [route, setRoute] = useState<HermesTransferRoute>();
-  const [error, setError] = useState<string | null>(null);
-  const [interrupted, setInterrupted] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const busy = useRef(false);
-  const autoAttempted = useRef(false);
-
-  const download = useCallback(async () => {
-    if (!connection || busy.current) return;
-    busy.current = true;
-    setError(null);
-    setBytes(0);
-    try {
-      setLocal(
-        await downloadChannelFile(
-          connection,
-          namespace,
-          { kind: "channel", messageId, index },
-          file,
-          (done, via) => {
-            setBytes(done);
-            setRoute(via);
-          },
-        ),
-      );
-    } catch (cause) {
-      setInterrupted(connection.signal.aborted);
-      setError(downloadError(cause));
-    } finally {
-      busy.current = false;
-      setBytes(null);
-    }
-  }, [connection, file, index, messageId, namespace]);
-
-  // A replaced connection only pauses the transfer; the partial file remains.
-  useEffect(() => {
-    if (!interrupted || !connection) return;
-    setInterrupted(false);
-    void download();
-  }, [connection, download, interrupted]);
-
-  useEffect(() => {
-    if (!hasNativeChannel) return;
-    let removed = false;
-    void cachedChannelFile(namespace, file)
-      .then((value) => {
-        if (!removed && value) setLocal(value);
-      })
-      .catch(() => {});
-    return () => {
-      removed = true;
-    };
-  }, [file, namespace]);
-
-  useEffect(() => {
-    const node = ref.current;
-    if (
-      !node ||
-      !hasNativeChannel ||
-      !connection ||
-      local ||
-      kind !== "image" ||
-      file.sizeBytes > CHANNEL_AUTO_IMAGE_BYTES
-    )
-      return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry?.isIntersecting || autoAttempted.current) return;
-      autoAttempted.current = true;
-      observer.disconnect();
-      void download();
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [connection, download, file.sizeBytes, kind, local]);
-
-  const open = async (share: boolean) => {
-    if (!local) return;
-    setError(null);
-    try {
-      if (share) await Share.share({ files: [local.uri] });
-      else
-        await channelNative.openFile({
-          path: local.path,
-          mimeType: file.mimeType,
-        });
-    } catch (cause) {
-      if (share && cause instanceof Error && /cancel/i.test(cause.message))
-        return;
-      setError(
-        share ? "Couldn't share this file." : "No app could open this file.",
-      );
-    }
-  };
-
-  const src = local ? Capacitor.convertFileSrc(local.uri) : null;
-  return (
-    <div className="channel-attachment" ref={ref}>
-      {src && kind === "audio" ? (
-        <audio src={src} controls preload="metadata" aria-label={file.name} />
-      ) : null}
-      {src && (kind === "image" || kind === "video") ? (
-        <MediaRenderer media={{ src, kind, alt: file.name }} />
-      ) : null}
-      <div className="channel-file-meta">
-        <strong>{file.name}</strong>
-        <span>{formatFileSize(file.sizeBytes)}</span>
-      </div>
-      {bytes !== null ? (
-        <>
-          <progress
-            aria-label={`Downloading ${file.name}`}
-            value={bytes}
-            max={Math.max(1, file.sizeBytes)}
-          />
-          <div className="channel-file-meta">
-            <span>
-              {Math.floor((100 * bytes) / Math.max(1, file.sizeBytes))}%
-              {route ? ` ${routeLabel(route)}` : ""}
-            </span>
-          </div>
-        </>
-      ) : null}
-      {error ? (
-        <div className="channel-file-error" role="status">
-          {error}
-        </div>
-      ) : null}
-      {local ? (
-        <div className="channel-file-actions">
-          <button
-            type="button"
-            className="button secondary compact"
-            onClick={() => void open(false)}
-          >
-            Open
-          </button>
-          <button
-            type="button"
-            className="button secondary compact"
-            onClick={() => void open(true)}
-          >
-            Share
-          </button>
-        </div>
-      ) : bytes === null ? (
-        <button
-          type="button"
-          className="button secondary compact"
-          disabled={!connection || !hasNativeChannel}
-          onClick={() => void download()}
-        >
-          {!hasNativeChannel
-            ? "Download on Android"
-            : error
-              ? "Retry download"
-              : "Download"}
-        </button>
-      ) : null}
-    </div>
+  const from = useMemo(
+    () => ({ kind: "channel" as const, messageId, index }),
+    [messageId, index],
   );
+  return <FileAttachment from={from} {...props} />;
 }
 
 /** A sent message; the app's own commands in words, a quote apart from the answer. */
@@ -312,11 +137,16 @@ function ClientText({ text, latest }: { text: string; latest?: boolean }) {
 function MessageBubble({
   message,
   side,
+  seq,
+  marked,
   onOpen,
   children,
 }: {
   message: ReplyTarget;
   side: "assistant" | "user";
+  seq?: number;
+  /** The one that was looked for. */
+  marked?: boolean;
   onOpen: (message: ReplyTarget) => void;
   children: ReactNode;
 }) {
@@ -328,7 +158,8 @@ function MessageBubble({
   return (
     // Not a button for screen readers: it holds text, players and buttons.
     <div
-      className={`bubble-row ${side} message-pressable`}
+      className={`bubble-row ${side} message-pressable${marked ? " message-found" : ""}`}
+      data-seq={seq}
       {...pressProps}
       role="group"
     >
@@ -342,7 +173,7 @@ const time = new Intl.DateTimeFormat(undefined, {
   timeStyle: "short",
 });
 
-export function ChannelScreen({ id }: { id: string }) {
+export function ChannelScreen({ id, seq }: { id: string; seq?: number }) {
   const { engine, namespace, state, active } = useChannel();
   const {
     client: connected,
@@ -379,6 +210,8 @@ export function ChannelScreen({ id }: { id: string }) {
   const follow = useRef(true);
   const [atBottom, setAtBottom] = useState(true);
   const loadingFromBottom = useRef<number | null>(null);
+  /** The message to show first, until it is on screen. */
+  const looking = useRef(seq);
   const onUploaded = useCallback(
     (file: FileTransferDescriptor) => {
       updateChannelDraft(draftKey, ({ files }) => ({
@@ -409,14 +242,31 @@ export function ChannelScreen({ id }: { id: string }) {
   useLayoutEffect(() => {
     const node = scroll.current;
     if (!node) return;
-    if (loadingFromBottom.current !== null) {
+    const target = looking.current;
+    const found =
+      target !== undefined && state.viewed === id
+        ? node.querySelector(`[data-seq="${target}"]`)
+        : null;
+    if (found) {
+      looking.current = undefined;
+      follow.current = false;
+      loadingFromBottom.current = null;
+      found.scrollIntoView({ block: "center" });
+    } else if (loadingFromBottom.current !== null) {
       // Older messages were added above; stay on the one being read.
       node.scrollTop = node.scrollHeight - loadingFromBottom.current;
       loadingFromBottom.current = null;
     } else if (follow.current) {
       node.scrollTop = node.scrollHeight;
     }
-  }, [state.messages, state.replies, state.requests, state.viewed]);
+  }, [id, state.messages, state.replies, state.requests, state.viewed]);
+
+  useEffect(() => {
+    const target = looking.current;
+    if (target === undefined || state.viewed !== id || !state.messages.length)
+      return;
+    void engine?.loadOlder(target).catch(() => {});
+  }, [engine, id, state.messages, state.viewed]);
 
   useEffect(() => {
     if (atBottom && active && state.viewed === id)
@@ -673,6 +523,8 @@ export function ChannelScreen({ id }: { id: string }) {
                   ) : null}
                   <MessageBubble
                     side={side}
+                    seq={message.seq}
+                    marked={message.seq === seq}
                     message={{
                       author:
                         message.from === "agent"

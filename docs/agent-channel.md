@@ -289,6 +289,60 @@ open, with the time that is left. History never contains any.
 Only a tap answers. Typed and spoken words go nowhere, because a chat takes no
 message during a turn, and the tool that Talk uses for questions refuses approvals.
 
+### Approvals in Android notifications
+
+While the app is in the background or closed, a command approval has its own
+notification with "Allow once", "Deny" and "Review in app". There is no "Always
+allow", no way to answer by voice or text, and no answer without a tap. Tapping
+the notification itself opens the app.
+
+The doorbell still does not contain the command. When it says that Hermes asks,
+`ChannelService` loads `approvals.html` in a WebView without a window. That page
+is the app's own code (`approval-session.ts`) and uses the same ContextVM
+connection. It reads the open requests with `hermes.channel.sync` and answers with
+`hermes.channel.answer`. The bridge needs no update. While an approval is open, the
+service reads again every 15 seconds, for at most five minutes, so an answer given
+elsewhere takes the notification down. Until the details are there, and if they
+cannot be loaded, the plain notice stays.
+
+- **What it shows:** the channel or agent, Hermes' reason and the whole command.
+  `approval-notice.ts` gives buttons only to a command that is short, consists of
+  ordinary characters, hides nothing (`| sh`, `base64`, `eval`, `$(…)`, variables, …), contains
+  nothing like a secret, and offers both `once` and `deny`. Everything else says
+  why and offers only the app. **These lists cannot be complete**, but they only
+  ever take buttons away.
+- **Locked phone:** the notification says only that Hermes waits, whatever the
+  lock screen settings allow, and has no buttons. A tap that arrives anyway sends
+  nothing. From Android 12 on, the system also asks to unlock.
+- **Which request:** each button is an immutable, one-time intent for one request
+  id, choice, account, chat and deadline. Before answering, the page reads the
+  request again and compares it with what was shown. If it ended, changed or
+  belongs to another account, nothing is sent.
+- **Once:** the service records an answer before it is sent, also over a restart.
+  If the bridge could not be reached, nothing was sent and the buttons return. If
+  the reply was lost, the page asks the bridge what became of it. If that fails
+  too, the notification says that the outcome is not known, and has no buttons.
+- **Time:** buttons work for five minutes after the request was opened, or less if
+  Hermes waits less. After a longer limit the request can still be answered in the
+  app.
+- **Logout, another account, notifications off:** the notifications and their
+  buttons go away at once. An answer on its way is cut off.
+
+Approvals in agent chats have no doorbell. They get a notification only if the
+chat was open when the app went to the background and its process still runs. A tap
+works also after that. The page then joins the turn (`hermes.chat.watch`) to check
+that the same request is still open, and answers with `hermes.chat.approve`.
+
+Limits: Android may delay the network of a sleeping phone, and no notification can
+come while the service is not running. An app that the user gave access to all
+notifications can read them and press their buttons while the phone is unlocked;
+Android offers no protection against that. If the WebView ends the process while
+the page loads, the page is not tried again for 15 minutes.
+
+`ApprovalNotificationTest` checks the service and its notifications on a device.
+It clears the channel state and changes the screen lock, so use an empty emulator:
+`cd apps/hermes-chat/android && ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=ai.hermex.vm.ApprovalNotificationTest`.
+
 ## Doorbell
 
 When agent messages arrive, the bridge publishes one event per channel, for its
@@ -302,8 +356,9 @@ Relay policy requires kind 1059; the usual app-data kinds are rejected. Real
 gift wraps have random authors, so `{kinds:[1059], authors:[bridge], #p:[client]}`
 matches doorbells only.
 
-The Android service receives the NIP-44 _conversation key_, never the private
-key. The NIP-44 MAC authenticates the bridge; `seq` stops replays.
+The Android service stores the NIP-44 _conversation key_, never the private
+key. The NIP-44 MAC authenticates the bridge; `seq` stops replays. Only the page
+that reads and answers approvals (see below) uses the app's stored connection.
 
 ## Conversations and helpers
 

@@ -198,8 +198,17 @@ export async function streamChannelFile(
   return complete;
 }
 
+/** The bridge answered that it does not have the file (any more). */
+const GONE =
+  /file not found|attachment not found|ENOENT|Incomplete channel attachment/i;
+export const FILE_GONE =
+  "This file is no longer on the bridge. It was deleted or has expired.";
+export const isFileGone = (cause: unknown) =>
+  cause instanceof Error && GONE.test(cause.message);
+
 /** Words for the user when a download failed. */
 export function downloadError(cause: unknown): string {
+  if (isFileGone(cause)) return FILE_GONE;
   return cause instanceof DirectUnavailableError ||
     (cause instanceof Error && cause.message.startsWith("Attachment checksum"))
     ? cause.message

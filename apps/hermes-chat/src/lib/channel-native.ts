@@ -6,6 +6,7 @@ import {
 import { getPublicKey, nip44 } from "nostr-tools";
 import { bytesToHex } from "nostr-tools/utils";
 import { privateKeyBytes, publicKeyHex, type HermesConfig } from "./api";
+import type { ApprovalNotice } from "./approval-notice";
 import type { ChannelSeen } from "./channel";
 
 export type ChannelIdentity = { bridgePubkey: string; clientPubkey: string };
@@ -23,6 +24,12 @@ type ChannelPlugin = {
   requestBatteryExemption(): Promise<void>;
   /** Forget one identity, or everything when none is given. */
   forget(options: Partial<ChannelIdentity>): Promise<void>;
+  /** Not shown while the app is on the screen or its notifications are off. */
+  showApproval(
+    options: ChannelIdentity & { notice: ApprovalNotice },
+  ): Promise<void>;
+  /** Take down the notifications of requests that have ended. */
+  settleApprovals(options: { ids: string[] }): Promise<void>;
   status(): Promise<
     Partial<ChannelIdentity> & {
       notificationsAllowed: boolean;

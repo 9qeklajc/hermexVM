@@ -38,3 +38,11 @@ it("starts at the channels unless a chat was open", () => {
   const route = { kind: "chats", agentId: "a", agentName: "A" } as const;
   expect(cachedRouteStack(route)).toEqual([{ kind: "agents" }, route]);
 });
+
+it("goes back from the files to the channels", () => {
+  const files: Screen = { kind: "artifacts" };
+  expect(goBack([files, { kind: "channel", channel: "a", seq: 3 }])).toEqual([
+    files,
+  ]);
+  expect(goBack([files])).toEqual(START);
+});

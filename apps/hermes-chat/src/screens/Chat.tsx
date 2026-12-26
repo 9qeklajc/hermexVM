@@ -25,6 +25,7 @@ import {
   emptyChat,
   displayAgentName,
   enqueuePrompt,
+  findMessage,
   formatReplyMessage,
   fromHistory,
   isOpenApproval,
@@ -82,6 +83,7 @@ import {
   useAutoGrow,
   useVisualViewportTop,
 } from "../components/ComposerParts";
+import { useApprovalNotices } from "../lib/use-approval-notices";
 import { SelectTextSheet } from "../components/Copy";
 import { MessageActions, useMessagePress } from "../components/MessageActions";
 import {
@@ -120,6 +122,8 @@ const TURN_STREAM_STALL_MS = 75_000;
 const STUCK_POLL_MS = 30_000;
 /** A closed/stalled transport must never leave the stream result pending. */
 const STREAM_RESULT_WAIT_MS = 5_000;
+/** How often one page of older messages is asked for while looking for one. */
+const LOOKUP_ATTEMPTS = 3;
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -201,14 +205,17 @@ export function ChatScreen({
   agentName,
   chatId: initialChatId,
   title,
+  find,
 }: {
   agentId: string;
   agentName: string;
   chatId: string | null;
   title?: string;
+  /** Show this message first, wherever it is in the history. */
+  find?: { digest: string; text: string };
 }) {
   const { client, waitForClient } = useConnection();
-  const { activeBridgeId, isClientCurrent, transportReplacing } =
+  const { config, activeBridgeId, isClientCurrent, transportReplacing } =
     useConnectionState();
   const activity = useActivity();
   const nav = useNav();
@@ -234,6 +241,7 @@ export function ChatScreen({
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaved, setTitleSaved] = useState(false);
   const chatIdRef = useRef<string | null>(initialChatId);
+  useApprovalNotices(config, agentId, chatIdRef.current, chat?.items);
   // Route promotion (null -> durable id after first chat.started) must update
   // notification identity without reloading/clobbering the live transcript.
   const promotedChatIdRef = useRef<string | null>(null);
@@ -315,6 +323,13 @@ export function ChatScreen({
   const historyKeyRef = useRef<string | null>(null);
   const historyCursorRef = useRef<number | undefined>(undefined);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [lookup, setLookup] = useState<"searching" | "failed" | null>(
+    find && initialChatId ? "searching" : null,
+  );
+  const [foundOrdinal, setFoundOrdinal] = useState<number>();
+  const lookupAttemptRef = useRef<{ cursor?: number; count: number }>({
+    count: 0,
+  });
   const pendingPrependScrollRef = useRef<{
     scrollHeight: number;
     scrollTop: number;
@@ -788,6 +803,44 @@ export function ChatScreen({
     el.scrollTop = pending.scrollTop + (el.scrollHeight - pending.scrollHeight);
     lastScrollTopRef.current = el.scrollTop;
   }, [chat?.items]);
+
+  // Page back until the message that was asked for is there, then show it.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    // Before the bridge has answered, only cached messages are known.
+    if (!find || lookup !== "searching" || !historyKeyRef.current || !el)
+      return;
+    const cursor = historyCursorRef.current;
+    const item = findMessage(chat?.items ?? [], find, cursor === undefined);
+    if (item) {
+      followBottomRef.current = false;
+      setFoundOrdinal(item.ordinal);
+      setLookup(null);
+      return;
+    }
+    if (cursor === undefined) {
+      setLookup("failed");
+      return;
+    }
+    // Older pages have to wait for a running turn and for a new connection.
+    if (loadingOlder || !canMutate) return;
+    if (runningRef.current || watchingRef.current) return;
+    const attempt = lookupAttemptRef.current;
+    if (attempt.cursor !== cursor)
+      lookupAttemptRef.current = { cursor, count: 1 };
+    else if (++attempt.count > LOOKUP_ATTEMPTS) {
+      setLookup("failed");
+      return;
+    }
+    void loadOlder();
+  }, [canMutate, chat?.items, find, loadOlder, loadingOlder, lookup]);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (foundOrdinal === undefined || !el) return;
+    el.querySelector(".message-found")?.scrollIntoView({ block: "center" });
+    lastScrollTopRef.current = el.scrollTop;
+  }, [foundOrdinal]);
 
   // Follow streamed frames only while the user remains near the bottom. Once
   // they scroll up, preserve that reading position until they return.
@@ -1468,6 +1521,16 @@ export function ChatScreen({
           queued.
         </div>
       ) : null}
+      {lookup ? (
+        <div className="connection-banner" role="status">
+          {lookup === "searching"
+            ? "Looking for the message…"
+            : "The message could not be found in this conversation."}{" "}
+          <button type="button" onClick={() => setLookup(null)}>
+            {lookup === "searching" ? "Stop" : "OK"}
+          </button>
+        </div>
+      ) : null}
       {modelChip || effortChip || cwdChip ? (
         <div className="chat-context-chips" aria-label="Conversation context">
           {activeModel && chatIdRef.current ? (
@@ -1573,6 +1636,11 @@ export function ChatScreen({
                   }
                   onSelectMessage={setSelectedMessage}
                   readOnly={!canMutate}
+                  marked={
+                    foundOrdinal !== undefined &&
+                    "ordinal" in item &&
+                    item.ordinal === foundOrdinal
+                  }
                 />
               ))}
               {chat.activity ? (
@@ -1775,6 +1843,7 @@ function ChatRow({
   onClarify,
   onSelectMessage,
   readOnly = false,
+  marked = false,
 }: {
   item: ChatItem;
   client?: import("../lib/api").HermesChatClient | null;
@@ -1782,6 +1851,8 @@ function ChatRow({
   onClarify?: (item: ChatItem & { kind: "clarify" }, answer: string) => void;
   onSelectMessage?: (item: SelectableMessage) => void;
   readOnly?: boolean;
+  /** The message that was looked for. */
+  marked?: boolean;
 }) {
   const selectable =
     !readOnly &&
@@ -1801,7 +1872,7 @@ function ChatRow({
       const reply = parseReplyMessage(item.text);
       return (
         <div
-          className={`bubble-row user${readOnly ? "" : " message-pressable"}`}
+          className={`bubble-row user${readOnly ? "" : " message-pressable"}${marked ? " message-found" : ""}`}
           {...pressProps}
         >
           <div className="bubble user">
@@ -1823,7 +1894,7 @@ function ChatRow({
     case "assistant":
       return (
         <div
-          className={`bubble-row assistant${readOnly ? "" : " message-pressable"}`}
+          className={`bubble-row assistant${readOnly ? "" : " message-pressable"}${marked ? " message-found" : ""}`}
           {...pressProps}
         >
           <div

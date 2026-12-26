@@ -34,6 +34,7 @@ import {
   HERMES_MODELS_LIST_TOOL_NAME,
   HERMES_CHAT_COMPRESS_TOOL_NAME,
   HERMES_CHAT_CONTEXT_TOOL_NAME,
+  HERMES_ARTIFACTS_LIST_TOOL_NAME,
   HERMES_COSTS_CHAT_TOOL_NAME,
   HERMES_COSTS_SUMMARY_TOOL_NAME,
   HERMES_MODEL_SWITCH_TOOL_NAME,
@@ -69,6 +70,8 @@ import {
   parseHermesActivityChunk,
   type HermesActivityEvent,
   type HermesAgentProfile,
+  type HermesArtifactsInput,
+  type HermesArtifactsResult,
   type HermesChannelAnswerInput,
   type HermesChannelAnswerResult,
   type HermesChannelFileRangeResult,
@@ -662,6 +665,11 @@ export class HermesChatClient {
   /** Estimated value of one conversation or channel, with its agents. */
   chatCosts(input: HermesCostsChatInput): Promise<HermesCostsChatResult> {
     return this.call(HERMES_COSTS_CHAT_TOOL_NAME, input);
+  }
+
+  /** One page of the files in the bridge's conversations, without contents. */
+  listArtifacts(input: HermesArtifactsInput): Promise<HermesArtifactsResult> {
+    return this.callWithRetry(HERMES_ARTIFACTS_LIST_TOOL_NAME, { ...input });
   }
 
   /** Estimated value of everything, per day and per model. */

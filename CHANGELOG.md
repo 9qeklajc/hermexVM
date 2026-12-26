@@ -21,7 +21,9 @@
 - Files and recordings can travel directly between the phone and the bridge over a private FIPS mesh, which is much faster. The app chooses the route per transfer, changes it on the way when needed, and goes on over ContextVM from the same point. Settings → File transfer has the choice. The bridge needs the update and one setting; it is off by default. See `docs/direct-transfer.md`.
 - Settings → File transfer shows the FIPS address in use and takes another one by hand, per bridge. “Test connection” says which step fails and what to do, and why the last transfer went over ContextVM. The bridge needs no update for it.
 - The FIPS address can be a name, such as `my-server.fips:13010`, also with `http://` in front. The app looks it up only inside the mesh VPN.
+- Android: command approval notifications offer Allow once and Deny on an unlocked phone for up to five minutes. Long, unclear or secret commands have to be read in the app. See `docs/agent-channel.md`.
 - Images, videos and audio in agent chats are stored on the phone while they load, like channel files, so that large ones need little memory and an interrupted one resumes.
+- Artifacts: a third section lists the files sent and received in all channels and agent chats, old and archived ones included. Search by name, filter by type or chat, open or share a file, and jump to the message it came with. Nothing is downloaded until you ask for it. Files that were deleted, expired or lie outside the shared folder say so. Agent chats need the bridge update too; with an older bridge only the channels are listed.
 
 ## [0.1.4]
 

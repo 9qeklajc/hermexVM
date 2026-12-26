@@ -22,6 +22,13 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       target: "es2022",
+      rollupOptions: {
+        input: {
+          index: fileURLToPath(new URL("index.html", import.meta.url)),
+          // Loaded without a window by the Android notification service.
+          approvals: fileURLToPath(new URL("approvals.html", import.meta.url)),
+        },
+      },
     },
     server: {
       host: env.VITE_DEV_HOST ?? "0.0.0.0",

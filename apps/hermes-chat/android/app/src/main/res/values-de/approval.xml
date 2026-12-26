@@ -1,0 +1,26 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="approval_channel">Freigaben</string>
+    <string name="approval_title">%1$s: Diesen Befehl ausführen?</string>
+    <string name="approval_once">Einmal erlauben</string>
+    <string name="approval_deny">Ablehnen</string>
+    <string name="approval_review">In der App prüfen</string>
+    <string name="approval_why">Grund: %1$s</string>
+    <string name="approval_command">Befehl:</string>
+    <string name="approval_expand">Aufklappen, um den ganzen Befehl zu lesen.</string>
+    <string name="approval_locked">Hermes braucht deine Antwort. Entsperre das Telefon, um die Anfrage zu sehen.</string>
+    <string name="approval_long">Dieser Befehl ist zu lang für eine Freigabe hier. Lies ihn in der App.</string>
+    <string name="approval_hidden">Dieser Befehl braucht einen genaueren Blick. Lies ihn in der App.</string>
+    <string name="approval_secret">Dieser Befehl enthält vielleicht ein Geheimnis und wird hier nicht gezeigt. Lies ihn in der App.</string>
+    <string name="approval_choices">Diese Anfrage kann nur in der App beantwortet werden.</string>
+    <string name="approval_sending_once">„Einmal erlauben“ wird gesendet…</string>
+    <string name="approval_sending_deny">„Ablehnen“ wird gesendet…</string>
+    <string name="approval_unsent">Nicht gesendet: Die Bridge war nicht erreichbar. Du kannst es noch einmal versuchen.</string>
+    <string name="approval_unconfirmed">Es ist nicht bekannt, ob deine Antwort ankam. Sieh in der App nach.</string>
+    <string name="approval_accepted_once">„Einmal erlauben“ wurde an Hermes übergeben.</string>
+    <string name="approval_accepted_deny">„Ablehnen“ wurde an Hermes übergeben.</string>
+    <string name="approval_closed">Die Anfrage war nicht mehr offen. Dein Tippen hat nichts geändert.</string>
+    <string name="approval_changed">Nichts wurde gesendet, denn die Anfrage ist nicht die hier gezeigte. Lies sie in der App.</string>
+    <string name="approval_expired">Die Zeit ist abgelaufen. Von hier wurde keine Antwort gesendet.</string>
+    <string name="approval_later">Die Zeit für eine Antwort von hier ist vorbei. Öffne die App, um die Anfrage zu sehen.</string>
+</resources>

@@ -9,6 +9,8 @@ final class ChannelDoorbell {
     static final int MAX_FRAME_CHARS = 24 * 1024;
     static final long MAX_SEQ = 9_007_199_254_740_991L;
     static final String MAIN_CHANNEL = "phone";
+    /** HERMES_CHANNEL_REQUEST_NOTICE of the protocol. It only leads to a look at the bridge. */
+    static final String REQUEST_NOTICE = "Hermes needs your answer. Open the app to see it.";
     private static final String SUBSCRIPTION = "hermex-channel";
     /** After a time offline, the latest doorbell of this many channels, or fewer if some rang repeatedly. */
     static final int STORED_DOORBELLS = 20;
@@ -25,6 +27,8 @@ final class ChannelDoorbell {
         this.title = title;
         this.body = body;
     }
+
+    boolean isRequest() { return REQUEST_NOTICE.equals(body); }
 
     static String request(String bridge, String client) {
         try {

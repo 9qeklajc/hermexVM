@@ -61,6 +61,8 @@ export type ChannelSnapshot = {
   /** What Hermes asks and asked; `expiresAt` is by this device's clock. */
   requests: HermesChannelRequest[];
   cursor: Cursor | null;
+  /** Whether this device has had all there was since the app started. */
+  complete: boolean;
   seen: ChannelSeen | null;
   /** The channel `messages` and `hasOlder` belong to; see view(). */
   viewed: string;
@@ -85,6 +87,7 @@ export const EMPTY_CHANNEL: ChannelSnapshot = {
   agents: {},
   requests: [],
   cursor: null,
+  complete: false,
   seen: null,
   viewed: HERMES_MAIN_CHANNEL_ID,
   messages: [],
@@ -412,11 +415,35 @@ export class ChannelSync {
     this.publish({ summaries, unread });
   }
 
-  async loadOlder() {
+  /** One more page, or everything back to the message `to`. */
+  async loadOlder(to?: number) {
     const { viewed, hasOlder } = this.state;
     const first = this.state.messages[0];
     if (!first || !hasOlder) return;
-    const older = await latestMessages(await this.database, viewed, first.seq);
+    const db = await this.database;
+    const missing =
+      to === undefined
+        ? 0
+        : await request(
+            db
+              .transaction("messages")
+              .objectStore("messages")
+              .index("channel")
+              .count(
+                IDBKeyRange.bound(
+                  [viewed, to],
+                  [viewed, first.seq],
+                  false,
+                  true,
+                ),
+              ),
+          );
+    const older = await latestMessages(
+      db,
+      viewed,
+      first.seq,
+      Math.max(CHANNEL_WINDOW, missing),
+    );
     // A sync or a second tap moved the window while this page was read.
     if (this.state.messages[0] !== first) return;
     this.window += older.messages.length;
@@ -424,6 +451,33 @@ export class ChannelSync {
       messages: [...older.messages, ...this.state.messages],
       hasOlder: older.hasOlder,
     });
+  }
+
+  /** Messages with a file or a web image, of every channel and in order. */
+  async messagesWithFiles(
+    after: number,
+    upTo: number,
+  ): Promise<HermesChannelMessage[]> {
+    await this.loaded;
+    const db = await this.database;
+    const found: HermesChannelMessage[] = [];
+    for (let seq = after; seq < upTo;) {
+      const page = await request<HermesChannelMessage[]>(
+        db
+          .transaction("messages")
+          .objectStore("messages")
+          .getAll(IDBKeyRange.bound(seq, upTo, true), 500),
+      );
+      const last = page.at(-1);
+      if (!last) break;
+      seq = last.seq;
+      found.push(
+        ...page.filter(
+          ({ files, text }) => files.length || text.includes("](http"),
+        ),
+      );
+    }
+    return found;
   }
 
   setClient(client: ChannelClient | null) {
@@ -511,6 +565,7 @@ export class ChannelSync {
         this.publish({
           requests: [],
           cursor,
+          complete: false,
           seen: null,
           channels: ONLY_MAIN,
           summaries: new Map(),
@@ -607,7 +662,10 @@ export class ChannelSync {
         replies: this.state.replies.filter((reply) => !delivered.has(reply.id)),
       });
       if (received.length || changed.length) await this.summarize(db);
-      if (seq >= page.latestSeq && !changed.length && !asked.length) return;
+      if (seq >= page.latestSeq && !changed.length && !asked.length) {
+        if (!this.state.complete) this.publish({ complete: true });
+        return;
+      }
     }
   }
 

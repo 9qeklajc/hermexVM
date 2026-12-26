@@ -1,10 +1,14 @@
 import type { CachedRoute } from "./ui-cache";
+import type { ArtifactsView } from "./artifacts";
 
 export type Screen =
   | { kind: "connect" }
   | { kind: "channels" }
-  | { kind: "channel"; channel: string }
+  /** `seq` is the message to show first instead of the latest. */
+  | { kind: "channel"; channel: string; seq?: number }
   | { kind: "agents" }
+  /** `view` is where the list was when something was opened from it. */
+  | { kind: "artifacts"; view?: ArtifactsView }
   | { kind: "settings" }
   | { kind: "spending" }
   | {
@@ -21,16 +25,19 @@ export type Screen =
       /** null → a brand-new conversation; the first send fills it in. */
       chatId: string | null;
       title?: string;
+      /** The message to look for in the history and show first. */
+      find?: { digest: string; text: string };
     };
 
-/** The two top-level sections, which the tab bar switches between. */
-export type Section = "channels" | "agents";
+/** The top-level sections, which the tab bar switches between. */
+export type Section = "channels" | "agents" | "artifacts";
 export const START: Screen[] = [{ kind: "channels" }];
 
 /** The stack after Android's back button, or null to leave the app. */
 export function goBack(stack: Screen[]): Screen[] | null {
   if (stack.length > 1) return stack.slice(0, -1);
-  return stack[0]?.kind === "agents" ? START : null;
+  const { kind } = stack[0] ?? {};
+  return kind === "agents" || kind === "artifacts" ? START : null;
 }
 
 /** The stack with this channel on top and the channel list below it. */

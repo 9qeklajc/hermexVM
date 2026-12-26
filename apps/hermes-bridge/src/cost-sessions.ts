@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ModelUsage } from "./cost-prices.js";
 
-type Session = {
+export type Session = {
   id: string;
   parent: string | null;
   sessionKey: string | null;
@@ -78,7 +78,7 @@ export function readCounters(home: string): UsageCounter[] {
   }
 }
 
-const SESSION = `
+export const SESSION = `
   SELECT id, parent_session_id AS parent, session_key AS sessionKey,
          started_at AS startedAt, ended_at AS endedAt, end_reason AS endReason,
          CASE WHEN json_valid(model_config) THEN json_extract(model_config, '$._delegate_from') END AS delegateFrom,
@@ -101,7 +101,7 @@ const RESETS = new Set([
  * goes on after a compression, or is a conversation of its own (branch, reset).
  * A marker that names another session was only copied along.
  */
-function relation(
+export function relation(
   child: Session,
   parent: Session,
 ): "agent" | "continuation" | "separate" {

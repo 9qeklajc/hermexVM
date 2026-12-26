@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.WindowManager;
 import androidx.core.content.FileProvider;
@@ -17,7 +18,10 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import okio.ByteString;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -109,6 +113,26 @@ public class ChannelPlugin extends Plugin {
         } catch (IllegalStateException e) {
             call.reject("Could not save channel position");
         }
+    }
+
+    @PluginMethod public void showApproval(PluginCall call) {
+        ChannelState state = ChannelState.load(getContext());
+        String bridge = call.getString("bridgePubkey");
+        String client = call.getString("clientPubkey");
+        JSONObject notice = call.getObject("notice");
+        Approval approval = state == null || notice == null || !state.bridge.equals(bridge) || !state.client.equals(client)
+                ? null : Approval.parse(bridge, client, notice, SystemClock.elapsedRealtime());
+        // Channels are read by the service itself.
+        if (approval != null && approval.channel == null) ChannelService.showApproval(approval);
+        call.resolve();
+    }
+
+    @PluginMethod public void settleApprovals(PluginCall call) {
+        List<String> ids = new ArrayList<>();
+        JSONArray given = call.getData().optJSONArray("ids");
+        for (int i = 0; given != null && i < given.length(); i++) ids.add(given.optString(i));
+        ChannelService.settleApprovals(getContext(), ids);
+        call.resolve();
     }
 
     private static long sequence(JSONObject data) {

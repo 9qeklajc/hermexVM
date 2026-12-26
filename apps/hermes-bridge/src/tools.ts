@@ -4,6 +4,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
   HERMES_AGENTS_LIST_TOOL_NAME,
+  HERMES_ARTIFACTS_LIST_TOOL_NAME,
   HERMES_CHAT_APPROVE_TOOL_NAME,
   HERMES_CHAT_CLARIFY_ANSWER_TOOL_NAME,
   HERMES_CHAT_HISTORY_TOOL_NAME,
@@ -255,10 +256,11 @@ function shortPk(pk: unknown): string {
 }
 
 function briefArgs(name: string, args: unknown): string {
-  // The text of a spoken reply and file names do not belong in a log.
+  // A spoken reply, file names and searches for them do not belong in a log.
   if (
     name === HERMES_SPEECH_SYNTHESIZE_TOOL_NAME ||
-    name === HERMES_DIRECT_OPEN_TOOL_NAME
+    name === HERMES_DIRECT_OPEN_TOOL_NAME ||
+    name === HERMES_ARTIFACTS_LIST_TOOL_NAME
   )
     return "<not logged>";
   try {

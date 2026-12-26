@@ -17,7 +17,15 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, extname, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import type {
   BinaryPlatform,
   FileTransferCategory,
@@ -41,6 +49,15 @@ export type FileTransferManifest = Partial<
     | "metadata"
   >
 >;
+
+/** What is known about a file without reading it. */
+export type FileTransferEntry = Pick<
+  FileTransferDescriptor,
+  "id" | "filename" | "sizeBytes" | "mimeType"
+> & {
+  /** Epoch ms of the last change. */
+  changedAt: number;
+};
 
 type PendingUpload = {
   uploadId: FileTransferUploadId;
@@ -263,19 +280,46 @@ export class FileTransferRegistry {
   }
 
   async get(id: string): Promise<FileTransferDescriptor | undefined> {
+    const found = await this.find(id);
+    return found && this.describeFile(found.path, found.id);
+  }
+
+  private async find(id: string) {
     const requestedPath = this.resolvePath(id);
     const path = await this.resolveExistingPath(id);
     if (!path) return undefined;
     const stats = await stat(path);
     if (!stats.isFile()) return undefined;
+    const manifest = await readManifest(path);
     // Uploads accept any filename, so a finished one stays reachable by its id.
-    if (
-      !this.acceptFilename(path) &&
-      !(await readManifest(path)).metadata?.uploadId
-    )
+    if (!this.acceptFilename(path) && !manifest.metadata?.uploadId)
       return undefined;
     const requestedId = relative(this.root, requestedPath).split(sep).join("/");
-    return this.describeFile(path, requestedId);
+    return { id: requestedId, path, stats, manifest };
+  }
+
+  /** Whether this absolute path lies in the folder the registry shares. */
+  covers(path: string): boolean {
+    return isAbsolute(path) && resolve(path).startsWith(`${this.root}${sep}`);
+  }
+
+  /** Like `get`, by id or path, but without reading the file to hash it. */
+  async locate(idOrPath: string): Promise<FileTransferEntry | undefined> {
+    const found = await this.find(idOrPath);
+    return found && toEntry(found.id, found.stats, found.manifest);
+  }
+
+  /** The files that were generated on the bridge, without hashing them. */
+  async generated(): Promise<FileTransferEntry[]> {
+    await mkdir(this.root, { recursive: true });
+    const entries: FileTransferEntry[] = [];
+    for (const path of await this.findFiles(this.root)) {
+      const manifest = await readManifest(path);
+      if (!manifest.metadata?.generatedBy) continue;
+      const id = relative(this.root, path).split(sep).join("/");
+      entries.push(toEntry(id, await stat(path), manifest));
+    }
+    return entries;
   }
 
   async readContentBase64(id: string): Promise<string | undefined> {
@@ -915,6 +959,21 @@ export class FileTransferRegistry {
     }
     return realCandidate;
   }
+}
+
+function toEntry(
+  id: string,
+  stats: Stats,
+  manifest: FileTransferManifest,
+): FileTransferEntry {
+  const filename = basename(id);
+  return {
+    id,
+    filename,
+    sizeBytes: stats.size,
+    mimeType: manifest.mimeType ?? inferMimeType(filename),
+    changedAt: Math.floor(stats.mtimeMs),
+  };
 }
 
 async function readManifest(path: string): Promise<FileTransferManifest> {

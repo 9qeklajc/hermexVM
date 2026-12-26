@@ -57,7 +57,7 @@ export function attachmentKind(
   return "file";
 }
 
-const ICONS: Record<AttachmentKind, ReactElement> = {
+export const ATTACHMENT_ICONS: Record<AttachmentKind, ReactElement> = {
   image: (
     <svg
       viewBox="0 0 24 24"
@@ -203,7 +203,7 @@ export function AttachmentChips({
             role="listitem"
           >
             <span className="attachment-chip__icon" aria-hidden>
-              {ICONS[kind]}
+              {ATTACHMENT_ICONS[kind]}
             </span>
             <span className="attachment-chip__body">
               <span className="attachment-chip__name">{file.filename}</span>

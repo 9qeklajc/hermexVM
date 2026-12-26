@@ -1,0 +1,26 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="approval_channel">Approvals</string>
+    <string name="approval_title">%1$s: run this command?</string>
+    <string name="approval_once">Allow once</string>
+    <string name="approval_deny">Deny</string>
+    <string name="approval_review">Review in app</string>
+    <string name="approval_why">Reason: %1$s</string>
+    <string name="approval_command">Command:</string>
+    <string name="approval_expand">Expand to read the whole command.</string>
+    <string name="approval_locked">Hermes needs your answer. Unlock the phone to see it.</string>
+    <string name="approval_long">This command is too long to approve here. Read it in the app.</string>
+    <string name="approval_hidden">This command needs a closer look. Read it in the app.</string>
+    <string name="approval_secret">This command may contain a secret, so it is not shown here. Read it in the app.</string>
+    <string name="approval_choices">This request has to be answered in the app.</string>
+    <string name="approval_sending_once">Sending “Allow once”…</string>
+    <string name="approval_sending_deny">Sending “Deny”…</string>
+    <string name="approval_unsent">Not sent: the bridge could not be reached. You can try again.</string>
+    <string name="approval_unconfirmed">It is not known whether your answer arrived. Check in the app.</string>
+    <string name="approval_accepted_once">“Allow once” was delivered to Hermes.</string>
+    <string name="approval_accepted_deny">“Deny” was delivered to Hermes.</string>
+    <string name="approval_closed">This request was no longer open. Your tap changed nothing.</string>
+    <string name="approval_changed">Nothing was sent, because the request is not the one shown here. Read it in the app.</string>
+    <string name="approval_expired">Time ran out. No answer was sent from here.</string>
+    <string name="approval_later">The time to answer here is over. Open the app to see the request.</string>
+</resources>

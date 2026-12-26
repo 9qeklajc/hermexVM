@@ -3859,3 +3859,157 @@ body {
 .select-sheet-text .md-pre {
   white-space: pre-wrap;
 }
+
+/* -- artifacts ------------------------------------------------------------- */
+
+.artifact-filters {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.artifact-filters :is(input, select) {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--input-border);
+  border-radius: 10px;
+  background: var(--background);
+  color: var(--foreground);
+  font: inherit;
+  /* Smaller text makes iOS zoom in. */
+  font-size: 16px;
+}
+
+.artifact-filters select {
+  appearance: none;
+  padding-right: 36px;
+  background: var(--background)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%238b98a5' stroke-width='2'%3E%3Cpath d='m3 6 5 5 5-5'/%3E%3C/svg%3E")
+    no-repeat right 12px center;
+  text-overflow: ellipsis;
+}
+
+.artifact-filters :is(input, select):focus {
+  border-color: var(--gold);
+  outline: none;
+}
+
+.artifact-kinds {
+  display: flex;
+  gap: 6px;
+  margin: 0 -14px;
+  padding: 0 14px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.artifact-kinds button {
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.artifact-kinds button[aria-pressed="true"] {
+  border-color: var(--gold);
+  background: var(--gold-soft);
+  color: var(--gold);
+}
+
+.artifacts-screen .list {
+  padding-bottom: 16px;
+}
+
+.artifact-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.artifact-icon {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--gold);
+}
+
+.artifact-icon svg {
+  width: 22px;
+  height: 22px;
+}
+
+.artifact-meta {
+  display: block;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Why a file cannot be opened has to be readable on a narrow phone. */
+.artifact-state {
+  white-space: normal;
+}
+
+.artifact-row.unavailable :is(.artifact-icon, .row-title) {
+  color: var(--muted-foreground);
+}
+
+.artifact-note {
+  padding: 12px 14px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.artifact-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.artifact-facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 14px;
+  margin: 0;
+  font-size: 14px;
+}
+
+.artifact-facts dt {
+  color: var(--muted-foreground);
+}
+
+.artifact-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.artifact-url {
+  overflow-wrap: anywhere;
+}
+
+.channel-sheet-fields .channel-attachment {
+  width: 100%;
+}
+
+/* The message an artifact was opened from. */
+.message-found .bubble {
+  outline: 2px solid var(--gold);
+  outline-offset: -2px;
+}

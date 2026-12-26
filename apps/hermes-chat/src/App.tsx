@@ -2,6 +2,7 @@ import type { Screen } from "./lib/navigation";
 import { AppProvider, useConnectionState, useNav } from "./lib/store";
 import { ConnectScreen } from "./screens/Connect";
 import { AgentsScreen } from "./screens/Agents";
+import { ArtifactsScreen } from "./screens/Artifacts";
 import { ChannelScreen } from "./screens/Channel";
 import { ChannelsScreen } from "./screens/Channels";
 import { ChatsScreen } from "./screens/Chats";
@@ -22,7 +23,9 @@ function renderScreen(screen: Screen, hasClient: boolean) {
     case "channels":
       return <ChannelsScreen />;
     case "channel":
-      return <ChannelScreen id={screen.channel} />;
+      return <ChannelScreen id={screen.channel} seq={screen.seq} />;
+    case "artifacts":
+      return <ArtifactsScreen view={screen.view} />;
     case "settings":
       return <SettingsScreen />;
     case "spending":
@@ -53,6 +56,7 @@ function renderScreen(screen: Screen, hasClient: boolean) {
           agentName={screen.agentName}
           chatId={screen.chatId}
           title={screen.title}
+          find={screen.find}
         />
       );
   }
@@ -81,19 +85,21 @@ function Shell() {
     status,
   });
   const top = nav.stack[nav.stack.length - 1] ?? { kind: "connect" as const };
-  // Channels are readable offline; everything else needs the bridge.
-  const viewingChannel =
+  // Channels and their files are listed offline; the rest needs the bridge.
+  const offlineScreen =
     ready &&
     Boolean(config) &&
-    (top.kind === "channels" || top.kind === "channel");
-  if (gate === "loading" && !viewingChannel) {
+    (top.kind === "channels" ||
+      top.kind === "channel" ||
+      top.kind === "artifacts");
+  if (gate === "loading" && !offlineScreen) {
     return (
       <div className="app app--loading">
         <Spinner />
       </div>
     );
   }
-  if (gate === "recovery" && !viewingChannel) {
+  if (gate === "recovery" && !offlineScreen) {
     return (
       <div className="app">
         <div className="connect-screen">
@@ -161,7 +167,7 @@ function Shell() {
         </div>
       ) : (gate === "reconnecting" ||
           transportReplacing ||
-          (viewingChannel && !client)) &&
+          (offlineScreen && !client)) &&
         screen.kind !== "chat" ? (
         <div className="connection-banner">Reconnecting in the background…</div>
       ) : null}

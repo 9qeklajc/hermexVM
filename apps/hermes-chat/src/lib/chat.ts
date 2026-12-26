@@ -212,6 +212,26 @@ export function withUserMessage(
   };
 }
 
+/**
+ * The message a file came with. Several can refer to the same file, so only its
+ * digest is certain; the reference counts once the whole history is there.
+ */
+export function findMessage(
+  items: ChatItem[],
+  find: { digest: string; text: string },
+  complete: boolean,
+) {
+  const newestFirst = items
+    .filter((item) => item.kind === "user" || item.kind === "assistant")
+    .reverse();
+  return (
+    newestFirst.find(({ digest }) => digest === find.digest) ??
+    (complete
+      ? newestFirst.find(({ text }) => text.includes(find.text))
+      : undefined)
+  );
+}
+
 /** Index of the in-progress assistant bubble, wherever it sits (tool rows may
  * have been appended after it mid-turn). */
 function streamingIndex(items: ChatItem[]): number {

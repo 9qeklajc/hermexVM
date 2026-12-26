@@ -27,6 +27,7 @@ import {
   hasNativeChannel,
   runChannelNative,
 } from "./channel-native";
+import { settleApprovals } from "./notify";
 import { HERMES_MAIN_CHANNEL_ID } from "@contexcgi/protocol";
 import type { HermesConfig } from "./api";
 
@@ -240,6 +241,13 @@ export function useChannelController({
       cancelled = true;
     };
   }, [background, identity, nativeSeenReady, seen, storeId]);
+
+  const { requests } = state;
+  useEffect(() => {
+    void settleApprovals(
+      requests.filter((item) => item.state !== "open").map(({ id }) => id),
+    );
+  }, [requests]);
 
   useEffect(() => {
     if (!hasNativeChannel || !identity) return;

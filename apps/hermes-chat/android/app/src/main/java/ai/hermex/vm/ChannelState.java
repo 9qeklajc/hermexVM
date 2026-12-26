@@ -14,6 +14,13 @@ import org.json.JSONObject;
 
 final class ChannelState {
     private static final String CONFIG = "configuration";
+    private static final String CLAIMS = "approvalClaims";
+    private static final int MAX_CLAIMS = 100;
+    private static final String PAGE_LOADING = "approvalPageLoading";
+    private static final long PAGE_REST_MILLIS = 15 * 60_000L;
+    // Where @capacitor/preferences keeps the connections; see STORAGE_KEY in store.tsx.
+    private static final String APP_STORE = "CapacitorStorage";
+    private static final String CONNECTIONS = "hermexvm.connections.contextvm.v3";
     final String bridge;
     final String client;
     final String keyHex;
@@ -86,7 +93,7 @@ final class ChannelState {
         if (bridge == null) {
             transaction.clear();
         } else {
-            transaction.remove(replayKey(bridge, client));
+            transaction.remove(replayKey(bridge, client)).remove(cursorKey(bridge, client));
             ChannelState state = load(context);
             if (state != null && state.bridge.equals(bridge) && state.client.equals(client)) transaction.remove(CONFIG);
         }
@@ -128,6 +135,98 @@ final class ChannelState {
         if (data.equals(store.getString(key, null))) store.edit().putString(key, data).apply();
     }
 
+    /**
+     * The connection the app uses now, for the page that answers approvals. Read
+     * for every use and never copied, so it ends with the account. Empty without one.
+     */
+    static String account(Context context) {
+        ChannelState state = load(context);
+        String stored = context.getSharedPreferences(APP_STORE, Context.MODE_PRIVATE).getString(CONNECTIONS, null);
+        if (state == null || stored == null) return "";
+        try {
+            JSONObject connections = new JSONObject(stored);
+            JSONArray profiles = connections.getJSONArray("profiles");
+            for (int i = 0; i < profiles.length(); i++) {
+                JSONObject profile = profiles.getJSONObject(i);
+                if (!profile.getString("id").equals(connections.getString("activeId"))) continue;
+                JSONObject account = new JSONObject().put("config", profile.getJSONObject("config"))
+                        .put("bridgePubkey", state.bridge).put("clientPubkey", state.client);
+                String cursor = prefs(context).getString(cursorKey(state.bridge, state.client), null);
+                if (cursor != null) account.put("cursor", new JSONObject(cursor));
+                return account.toString();
+            }
+        } catch (JSONException ignored) {
+            // As without an account.
+        }
+        return "";
+    }
+
+    /**
+     * Whether the approval page may start loading. If the process ended the last
+     * time, it is left alone for a while, so that messages still get through.
+     */
+    static synchronized boolean pageLoading(Context context, boolean loading) {
+        SharedPreferences store = prefs(context);
+        if (!loading) return store.edit().remove(PAGE_LOADING).commit();
+        long now = System.currentTimeMillis();
+        long before = store.getLong(PAGE_LOADING, 0);
+        if (before <= now && now - before < PAGE_REST_MILLIS) return false;
+        return store.edit().putLong(PAGE_LOADING, now).commit();
+    }
+
+    /** Runs the action unless the account is gone; a logout waits for it and then cleans up. */
+    static synchronized void ifActive(Context context, String bridge, String client, Runnable action) {
+        ChannelState state = load(context);
+        if (state != null && state.bridge.equals(bridge) && state.client.equals(client)) action.run();
+    }
+
+    /** Older requests have all ended, so reading can start here next time. */
+    static synchronized void saveCursor(Context context, ChannelState state, String storeId, long seq) {
+        if (!state.sameAs(load(context)) || !ChannelDoorbell.validStoreId(storeId) || seq < 0) return;
+        try {
+            prefs(context).edit().putString(cursorKey(state.bridge, state.client),
+                    new JSONObject().put("storeId", storeId).put("seq", seq).toString()).apply();
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Answers that left, or may have left, the phone. */
+    static ApprovalDesk.Claims claims(Context context) {
+        return new ApprovalDesk.Claims() {
+            @Override public boolean claimed(String key) {
+                synchronized (ChannelState.class) { return read().contains(key); }
+            }
+            @Override public boolean claim(String key) {
+                synchronized (ChannelState.class) {
+                    List<String> claims = read();
+                    if (claims.contains(key)) return false;
+                    claims.add(key);
+                    return write(claims.subList(Math.max(0, claims.size() - MAX_CLAIMS), claims.size()));
+                }
+            }
+            @Override public void release(String key) {
+                synchronized (ChannelState.class) {
+                    List<String> claims = read();
+                    if (claims.remove(key)) write(claims);
+                }
+            }
+            private List<String> read() {
+                List<String> claims = new ArrayList<>();
+                try {
+                    JSONArray stored = new JSONArray(prefs(context).getString(CLAIMS, "[]"));
+                    for (int i = 0; i < stored.length(); i++) claims.add(stored.getString(i));
+                } catch (JSONException ignored) {
+                    // Nothing readable was claimed.
+                }
+                return claims;
+            }
+            private boolean write(List<String> claims) {
+                return prefs(context).edit().putString(CLAIMS, new JSONArray(claims).toString()).commit();
+            }
+        };
+    }
+
     boolean sameAs(ChannelState other) {
         return other != null && bridge.equals(other.bridge) && client.equals(other.client)
                 && keyHex.equals(other.keyHex) && relays.equals(other.relays);
@@ -135,6 +234,7 @@ final class ChannelState {
 
     private String replayKey() { return replayKey(bridge, client); }
     private static String replayKey(String bridge, String client) { return "replay:" + bridge + ":" + client; }
+    private static String cursorKey(String bridge, String client) { return "approvalCursor:" + bridge + ":" + client; }
     private ChannelReplay replay(SharedPreferences store) {
         return ChannelReplay.restore(store.getString(replayKey(), null));
     }

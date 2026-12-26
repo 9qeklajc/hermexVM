@@ -34,6 +34,7 @@ import {
 } from "@contexcgi/file-transfer";
 import type { RoutstrMediaConfig } from "./media.js";
 import { ActivityTracker } from "./activity.js";
+import { Artifacts, registerArtifactTools } from "./artifacts.js";
 import { ChannelStore } from "./channel-store.js";
 import { registerChannelTools } from "./channel-tools.js";
 import { Costs, registerCostTools } from "./cost-tools.js";
@@ -211,6 +212,10 @@ export async function startHermesBridge(config: HermesBridgeConfig): Promise<{
     fileTransferRegistry,
     config.hermesHome,
     contextWindows,
+  );
+  registerArtifactTools(
+    server,
+    new Artifacts(config.hermesHome, fileTransferRegistry),
   );
   const direct =
     config.direct &&

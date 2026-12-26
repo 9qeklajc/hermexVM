@@ -852,11 +852,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (top.kind === "chats") {
       void cacheRoute(top);
     } else if (top.kind === "chat" && top.chatId) {
-      void cacheRoute({ ...top, chatId: top.chatId });
+      const { kind, agentId, agentName, chatId, title } = top;
+      void cacheRoute({ kind, agentId, agentName, chatId, title });
     } else if (
       top.kind === "channels" ||
       top.kind === "channel" ||
-      top.kind === "agents"
+      top.kind === "agents" ||
+      top.kind === "artifacts"
     ) {
       void cacheRoute({ kind: "start" });
     }
