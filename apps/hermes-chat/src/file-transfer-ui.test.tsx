@@ -115,6 +115,16 @@ it("keeps an address when the screen closes before the field is left", async () 
   expect(fipsAddresses(BRIDGE).set).toEqual({ host: "fd00::2", port: 9000 });
 });
 
+it("does not leave the field, which moves the button, while it is pressed", async () => {
+  await render();
+  const press = new MouseEvent("mousedown", {
+    bubbles: true,
+    cancelable: true,
+  });
+  await act(async () => button().dispatchEvent(press));
+  expect(press.defaultPrevented).toBe(true);
+});
+
 it("tests the typed address and shows the round trip", async () => {
   await render();
   await type("[fd00::2]:9000");

@@ -191,6 +191,8 @@ function FipsConnection({
         type="button"
         className="button secondary"
         disabled={!client || testing}
+        // Leaving the field here would move the button away under the finger.
+        onMouseDown={(event) => event.preventDefault()}
         onClick={() => void test()}
       >
         {testing ? "Testing…" : "Test connection"}
