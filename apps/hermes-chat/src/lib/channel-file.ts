@@ -156,8 +156,8 @@ export async function streamChannelFile(
             progress(bytes, "fips"),
           );
           route!.worked();
-        } catch {
-          route!.failed();
+        } catch (cause) {
+          route!.failed(cause);
         }
         if (signal.aborted) throw new Error(REPLACED);
         offset = await resume();

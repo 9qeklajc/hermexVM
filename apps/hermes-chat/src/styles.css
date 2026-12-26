@@ -1309,7 +1309,8 @@ body {
   font-size: 13px;
 }
 
-.speech-settings select {
+.speech-settings select,
+.speech-settings input[type="text"] {
   min-height: 44px;
   padding: 0 10px;
   border: 1px solid var(--border);
@@ -1317,6 +1318,23 @@ body {
   background: var(--background);
   color: var(--foreground);
   font: inherit;
+}
+
+.speech-settings input[type="text"] {
+  min-width: 0;
+  outline: none;
+}
+
+.speech-settings input[type="text"]:focus {
+  border-color: var(--gold);
+}
+
+.speech-settings input[type="text"][aria-invalid="true"] {
+  border-color: var(--red);
+}
+
+.speech-settings code {
+  overflow-wrap: anywhere;
 }
 
 .speech-settings input[type="range"] {

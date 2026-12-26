@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  bridgeKey,
   clientNpubFromPrivateKey,
   clientNsecFromPrivateKey,
   isValidRelayUrl,
@@ -17,6 +18,7 @@ import { channelNative } from "../lib/channel-native";
 
 export function SettingsScreen() {
   const {
+    client,
     config,
     bridges,
     activeBridgeId,
@@ -183,7 +185,11 @@ export function SettingsScreen() {
         ) : null}
         <VoiceSettings />
         <WakeSettingsSection />
-        <FileTransferSettings />
+        <FileTransferSettings
+          key={bridgeKey(config)}
+          bridge={bridgeKey(config)}
+          client={client}
+        />
         <section className="settings-section">
           <div className="settings-section-heading settings-heading-row">
             <div>

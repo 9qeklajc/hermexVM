@@ -11,7 +11,8 @@ import {
 import { Preferences } from "@capacitor/preferences";
 import { App as CapApp } from "@capacitor/app";
 import { focusManager, useQueryClient } from "@tanstack/react-query";
-import { makeClient, probeRelays, type HermesConfig } from "./api";
+import { bridgeKey, makeClient, probeRelays, type HermesConfig } from "./api";
+import { keepFipsAddresses } from "./direct";
 import {
   type HermesActivityEvent,
   type HermesActivityStream,
@@ -706,6 +707,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } else {
       void Preferences.remove({ key: STORAGE_KEY });
     }
+    keepFipsAddresses(next?.profiles.map((p) => bridgeKey(p.config)) ?? []);
     setConnections(next);
     setConfig(activeBridgeProfile(next)?.config ?? null);
   }, []);
@@ -837,6 +839,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     clearSpeechCache();
     clearReadings();
     clearSpoken();
+    keepFipsAddresses([]);
     setConnections(null);
     setConfig(null);
     setStack([{ kind: "connect" }]);

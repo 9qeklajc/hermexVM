@@ -4,11 +4,17 @@ import static org.junit.Assert.*;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.ConnectException;
 import java.net.InetAddress;
+import java.net.NoRouteToHostException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import javax.net.SocketFactory;
 import okhttp3.OkHttpClient;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -118,6 +124,54 @@ public class DirectHttpTest {
         answer(() -> new MockResponse().setResponseCode(302).setHeader("Location", bridge.url("/else")));
         assertThrows(IOException.class, () -> http().probe());
         assertEquals(0, part.length());
+    }
+
+    /** The code of a real probe that fails. */
+    private static String failure(DirectHttp http) {
+        return DirectHttp.code(assertThrows(IOException.class, http::probe));
+    }
+
+    private DirectHttp at(OkHttpClient client, int port) {
+        return new DirectHttp(client, bridge.url("/").newBuilder().host("127.0.0.1").port(port).build(), TICKET, SECRET);
+    }
+
+    @Test public void namesWhatStoppedARealProbe() throws Exception {
+        answer(() -> new MockResponse().setResponseCode(204).setHeadersDelay(4, TimeUnit.SECONDS));
+        assertEquals("no-answer", failure(http()));
+        bridge.setDispatcher(new Dispatcher() {
+            @Override public MockResponse dispatch(RecordedRequest request) { return new MockResponse().setResponseCode(204); }
+        });
+        assertEquals("wrong-host", failure(http()));
+        answer(() -> new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST));
+        assertEquals("failed", failure(http()));
+        answer(() -> new MockResponse().setResponseCode(409));
+        assertEquals("failed", failure(http()));
+        int closed;
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) { closed = socket.getLocalPort(); }
+        assertEquals("refused", failure(at(client, closed)));
+        // What Android's Network says when the VPN app does not allow this app.
+        OkHttpClient unbound = client.newBuilder().socketFactory(new SocketFactory() {
+            @Override public Socket createSocket() throws IOException {
+                throw new SocketException("Binding socket to network 101 failed: EPERM (Operation not permitted)");
+            }
+            @Override public Socket createSocket(String host, int port) { throw new AssertionError(); }
+            @Override public Socket createSocket(String host, int port, InetAddress own, int ownPort) { throw new AssertionError(); }
+            @Override public Socket createSocket(InetAddress host, int port) { throw new AssertionError(); }
+            @Override public Socket createSocket(InetAddress host, int port, InetAddress own, int ownPort) { throw new AssertionError(); }
+        }).build();
+        assertEquals("not-allowed", failure(at(unbound, 9000)));
+    }
+
+    @Test public void namesTheErrorsOfAndroid() {
+        String to = "failed to connect to /fd00::1 (port 9000) from /fd00::2 (port 40000)";
+        assertEquals("refused", DirectHttp.code(new ConnectException(to + ": connect failed: ECONNREFUSED (Connection refused)")));
+        assertEquals("no-answer", DirectHttp.code(new ConnectException(to + ": connect failed: ETIMEDOUT (Connection timed out)")));
+        assertEquals("no-route", DirectHttp.code(new ConnectException(to + ": connect failed: ENETUNREACH (Network is unreachable)")));
+        assertEquals("no-route", DirectHttp.code(new NoRouteToHostException("Host unreachable")));
+        IOException wrapped = new IOException("Failed to connect to /[fd00::1]:9000");
+        wrapped.initCause(new ConnectException("connect failed: EACCES (Permission denied)"));
+        assertEquals("not-allowed", DirectHttp.code(wrapped));
+        assertEquals("failed", DirectHttp.code(new IOException()));
     }
 
     @Test public void probesBrieflyAndCanBeCancelled() throws Exception {

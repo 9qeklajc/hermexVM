@@ -76,7 +76,10 @@ public class DirectPlugin extends Plugin {
         try {
             Inet6Address address = DirectHttp.meshAddress(call.getString("host"));
             Network vpn = vpn(address);
-            if (vpn == null) throw new IllegalArgumentException("The mesh is not connected");
+            if (vpn == null) {
+                call.reject("The direct path is not available", vpn(null) == null ? "no-vpn" : "no-route");
+                return;
+            }
             http = new DirectHttp(client(vpn), DirectHttp.meshUrl(call.getString("host"), (int) number(call, "port")),
                     ticket, call.getString("secret", ""));
         } catch (IllegalArgumentException e) {
@@ -90,7 +93,7 @@ public class DirectPlugin extends Plugin {
                 work.run(http);
                 call.resolve();
             } catch (IOException | IllegalArgumentException e) {
-                call.reject("The direct transfer stopped");
+                call.reject("The direct transfer stopped", DirectHttp.code(e));
             } finally {
                 running.remove(ticket, http);
             }

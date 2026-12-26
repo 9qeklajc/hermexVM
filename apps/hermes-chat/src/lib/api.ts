@@ -196,11 +196,15 @@ export function probeRelays(
   );
 }
 
+/** Names a bridge in what the app stores for it. */
+export const bridgeKey = ({ serverPubkey }: HermesConfig) =>
+  publicKeyHex(serverPubkey) ?? serverPubkey;
+
 export function makeClient(config: HermesConfig): HermesChatClient {
   return new HermesChatClient({
     privateKey: config.privateKey,
     serverPubkey: config.serverPubkey,
     relays: config.relays,
-    direct: hasDirect ? directPort : undefined,
+    direct: hasDirect ? directPort(bridgeKey(config)) : undefined,
   });
 }

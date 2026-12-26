@@ -38,8 +38,8 @@ android {
         applicationId "ai.hermex.vm"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 17
-        versionName "0.1.8"
+        versionCode 18
+        versionName "0.1.9"
         buildConfigField 'boolean', 'WAKE_WORD', "$wakeWord"
         // The only native library is the one that runs the networks; each
         // further architecture would add about 7 MB.

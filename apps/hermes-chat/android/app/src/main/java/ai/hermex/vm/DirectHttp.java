@@ -5,8 +5,11 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.NoRouteToHostException;
+import java.net.ProtocolException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.concurrent.TimeUnit;
@@ -30,6 +33,25 @@ final class DirectHttp {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     interface Progress { void bytes(long count); }
+
+    /** Something else than the bridge answered. */
+    static final class WrongHostException extends IOException { }
+
+    /**
+     * Names what stopped a request, for the app to explain. Java has no types
+     * for most of these; the names of the system's errors are in the messages.
+     */
+    static String code(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            String text = String.valueOf(cause.getMessage());
+            if (cause instanceof WrongHostException || cause instanceof ProtocolException) return "wrong-host";
+            if (cause instanceof InterruptedIOException || text.contains("ETIMEDOUT")) return "no-answer";
+            if (text.contains("EPERM") || text.contains("EACCES")) return "not-allowed";
+            if (text.contains("ECONNREFUSED") || text.contains("Connection refused")) return "refused";
+            if (cause instanceof NoRouteToHostException || text.contains("No route to host") || text.contains("Network is unreachable")) return "no-route";
+        }
+        return "failed";
+    }
 
     private final OkHttpClient client;
     private final HttpUrl base;
@@ -119,7 +141,7 @@ final class DirectHttp {
         String proof = response.header("X-Hermex-Proof", "");
         if (MessageDigest.isEqual(sign("answer\n" + nonce).hex().getBytes(), proof.getBytes())) return response;
         response.close();
-        throw new IOException("The answer is not from the bridge");
+        throw new WrongHostException();
     }
 
     private ByteString sign(String text) {
