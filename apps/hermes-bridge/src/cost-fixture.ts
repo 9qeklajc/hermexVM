@@ -54,7 +54,10 @@ export class FakeHermes {
   private write(run: (db: DatabaseSync) => void): void {
     const db = new DatabaseSync(join(this.home, "state.db"));
     try {
+      // One transaction: a commit per row takes seconds on a busy disk.
+      db.exec("BEGIN");
       run(db);
+      db.exec("COMMIT");
     } finally {
       db.close();
     }
