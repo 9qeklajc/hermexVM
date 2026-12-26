@@ -85,6 +85,12 @@ it("shows which address is in use, and who set it", async () => {
   await leave();
   expect(field().value).toBe("[fd00::2]");
   expect(page.textContent).toContain("In use: [fd00::2]:13010, set manually.");
+  await type("http://My-Server.fips/");
+  await leave();
+  expect(field().value).toBe("my-server.fips");
+  expect(page.textContent).toContain(
+    "In use: my-server.fips:13010, set manually.",
+  );
   await type("");
   await leave();
   expect(page.textContent).toContain("announced by the bridge");
@@ -134,11 +140,12 @@ it.each<[HermesDirectFailure, string]>([
   ["no-ticket", "did not prepare the test"],
   ["not-offered", "does not offer FIPS. It needs an update"],
   ["not-listening", "not listening"],
+  ["name-not-found", "does not know this name"],
   ["no-route", "no route to this address"],
   ["not-allowed", "Allow hermexVM in the VPN app"],
   ["no-answer", "firewall"],
   ["refused", "refused"],
-  ["wrong-host", "not this bridge"],
+  ["wrong-host", "file port that the bridge announces"],
   ["failed", "broke off"],
 ])("says what to do about %s", async (reason, words) => {
   client.testDirect.mockResolvedValue({ ok: false, reason });

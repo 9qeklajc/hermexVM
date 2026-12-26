@@ -38,6 +38,8 @@ const FAILURES: Record<HermesDirectFailure, string> = {
     "This bridge does not offer FIPS. It needs an update, or its FIPS address is not set up.",
   "not-listening":
     "The bridge is set up for FIPS but is not listening there now. Start FIPS on the bridge's machine, then test again.",
+  "name-not-found":
+    "FIPS does not know this name. Check the spelling, that the VPN is on, and that hermexVM is selected in the VPN app.",
   "no-route":
     "The VPN has no route to this address. Check the address, and that the bridge's machine is online in FIPS.",
   "not-allowed":
@@ -47,7 +49,7 @@ const FAILURES: Record<HermesDirectFailure, string> = {
   refused:
     "The connection was refused. Check the port, and that the bridge is running.",
   "wrong-host":
-    "Something answered at this address, but it is not this bridge. Check the address and the port.",
+    "Something answered at this address, but it is not this bridge. Check the address. The port must be the file port that the bridge announces, not that of another service; leave the port out to use it.",
   failed:
     "The connection broke off. Check that the bridge is running, then test again.",
 };
@@ -151,12 +153,13 @@ function FipsConnection({
         <span>FIPS address</span>
         <input
           type="text"
+          style={{ textOverflow: "ellipsis" }}
           autoCapitalize="off"
           autoCorrect="off"
           autoComplete="off"
           spellCheck={false}
           value={draft}
-          placeholder="Automatic, or [fd00::1]:13010"
+          placeholder="Automatic, or my-server.fips"
           disabled={testing}
           aria-invalid={error !== null}
           onChange={(event) => {

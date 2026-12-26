@@ -48,7 +48,7 @@ public class DirectHttpTest {
 
     private DirectHttp http() {
         // One address, as with a mesh literal; "localhost" can have two.
-        return new DirectHttp(client, bridge.url("/").newBuilder().host("127.0.0.1").build(), TICKET, SECRET);
+        return new DirectHttp(client, bridge.url("/").newBuilder().host("127.0.0.1").build(), null, TICKET, SECRET);
     }
 
     private static String hmac(String text) { return ByteString.encodeUtf8(text).hmacSha256(ByteString.decodeHex(SECRET)).hex(); }
@@ -132,7 +132,7 @@ public class DirectHttpTest {
     }
 
     private DirectHttp at(OkHttpClient client, int port) {
-        return new DirectHttp(client, bridge.url("/").newBuilder().host("127.0.0.1").port(port).build(), TICKET, SECRET);
+        return new DirectHttp(client, bridge.url("/").newBuilder().host("127.0.0.1").port(port).build(), null, TICKET, SECRET);
     }
 
     @Test public void namesWhatStoppedARealProbe() throws Exception {

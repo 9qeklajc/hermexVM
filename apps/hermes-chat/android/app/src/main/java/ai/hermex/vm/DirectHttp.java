@@ -12,6 +12,7 @@ import java.net.NoRouteToHostException;
 import java.net.ProtocolException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Call;
 import okhttp3.HttpUrl;
@@ -24,10 +25,13 @@ import okio.ByteString;
 /**
  * The phone's half of the bridge's direct path. The ticket's secret signs each
  * request and is never sent; the answer's signature shows that it came from the
- * bridge. So a wrong host at the same address learns nothing and is refused.
+ * bridge. So a wrong host, also one that a wrong DNS answer named, gets no file
+ * and no secret and is refused.
  */
 final class DirectHttp {
     private static final long PROBE_MILLIS = 2_000;
+    /** Part of the probe's time, so that a slow lookup leaves some for the bridge. */
+    static final long LOOKUP_MILLIS = 1_500;
     private static final long SILENCE_MILLIS = 10_000;
     private static final long PROGRESS_NANOS = 200_000_000L;
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -44,6 +48,7 @@ final class DirectHttp {
     static String code(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
             String text = String.valueOf(cause.getMessage());
+            if (cause instanceof MeshNames.NameNotFoundException) return "name-not-found";
             if (cause instanceof WrongHostException || cause instanceof ProtocolException) return "wrong-host";
             if (cause instanceof InterruptedIOException || text.contains("ETIMEDOUT")) return "no-answer";
             if (text.contains("EPERM") || text.contains("EACCES")) return "not-allowed";
@@ -55,28 +60,32 @@ final class DirectHttp {
 
     private final OkHttpClient client;
     private final HttpUrl base;
+    private final MeshNames.Vpn names;
     private final String ticket;
     private final ByteString secret;
     private volatile Call call;
+    private volatile FutureTask<InetAddress> lookup;
     private volatile boolean cancelled;
 
-    DirectHttp(OkHttpClient client, HttpUrl base, String ticket, String secret) {
+    /** With `names`, the host of `base` is a name, looked up there for every request. */
+    DirectHttp(OkHttpClient client, HttpUrl base, MeshNames.Vpn names, String ticket, String secret) {
         if (!ticket.matches("[0-9a-f]{32}") || !secret.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
         this.client = client.newBuilder().followRedirects(false).retryOnConnectionFailure(false)
                 .connectTimeout(PROBE_MILLIS, TimeUnit.MILLISECONDS)
                 .readTimeout(SILENCE_MILLIS, TimeUnit.MILLISECONDS)
                 .writeTimeout(SILENCE_MILLIS, TimeUnit.MILLISECONDS).build();
         this.base = base;
+        this.names = names;
         this.ticket = ticket;
         this.secret = ByteString.decodeHex(secret);
     }
 
-    /** Only a literal address in fd00::/8 is a mesh address; nothing is looked up. */
+    /** Takes a literal address in fd00::/8 and looks nothing up; names have {@link MeshNames}. */
     static Inet6Address meshAddress(String host) {
         if (host == null || !host.matches("[0-9A-Fa-f:]*:[0-9A-Fa-f:]*")) throw new IllegalArgumentException("Not a mesh address");
         try {
             InetAddress address = InetAddress.getByName(host);
-            if (address instanceof Inet6Address && (address.getAddress()[0] & 0xff) == 0xfd) return (Inet6Address) address;
+            if (MeshNames.isMesh(address)) return (Inet6Address) address;
         } catch (IOException e) {
             // Falls through.
         }
@@ -88,8 +97,11 @@ final class DirectHttp {
     }
 
     void probe() throws IOException {
-        OkHttpClient quick = client.newBuilder().callTimeout(PROBE_MILLIS, TimeUnit.MILLISECONDS).build();
-        try (Response response = send(quick, "GET", "/v1/hello", null)) {
+        long started = System.nanoTime();
+        HttpUrl place = place();
+        long left = PROBE_MILLIS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        OkHttpClient quick = client.newBuilder().callTimeout(Math.max(1, left), TimeUnit.MILLISECONDS).build();
+        try (Response response = send(quick, place, "GET", "/v1/hello", null)) {
             expect(response, 204);
         }
     }
@@ -97,7 +109,7 @@ final class DirectHttp {
     /** Appends to the partial file until it has `size` bytes. */
     void download(File part, long offset, long size, Progress progress) throws IOException {
         if (offset < 0 || offset >= size || part.length() != offset) throw new IOException("Unexpected partial file");
-        try (Response response = send(client, "GET", "/v1/file?from=" + offset, null)) {
+        try (Response response = send(client, place(), "GET", "/v1/file?from=" + offset, null)) {
             expect(response, 200);
             if (response.body().contentLength() != size - offset) throw new IOException("Unexpected length");
             byte[] buffer = new byte[64 * 1024];
@@ -117,22 +129,33 @@ final class DirectHttp {
     }
 
     void upload(int first, byte[] body) throws IOException {
-        try (Response response = send(client, "PUT", "/v1/chunks?from=" + first, RequestBody.create(body))) {
+        try (Response response = send(client, place(), "PUT", "/v1/chunks?from=" + first, RequestBody.create(body))) {
             expect(response, 204);
         }
     }
 
     void cancel() {
         cancelled = true;
+        FutureTask<InetAddress> waiting = lookup;
+        if (waiting != null) waiting.cancel(true);
         Call running = call;
         if (running != null) running.cancel();
     }
 
-    private Response send(OkHttpClient http, String method, String path, RequestBody body) throws IOException {
+    /** Where to connect: always a literal address. */
+    private HttpUrl place() throws IOException {
+        if (names == null) return base;
+        FutureTask<InetAddress> task = MeshNames.lookup(names, base.host());
+        lookup = task;
+        if (cancelled) throw new IOException("Cancelled");
+        return meshUrl(MeshNames.await(task, LOOKUP_MILLIS).getHostAddress(), base.port());
+    }
+
+    private Response send(OkHttpClient http, HttpUrl place, String method, String path, RequestBody body) throws IOException {
         byte[] random = new byte[16];
         RANDOM.nextBytes(random);
         String nonce = ByteString.of(random).hex();
-        Request request = new Request.Builder().url(base.resolve(path)).method(method, body)
+        Request request = new Request.Builder().url(place.resolve(path)).method(method, body)
                 .header("Authorization", "Hermex " + ticket + ":" + nonce + ":" + sign(method + "\n" + path + "\n" + nonce).hex())
                 .header("Accept-Encoding", "identity").build();
         call = http.newCall(request);

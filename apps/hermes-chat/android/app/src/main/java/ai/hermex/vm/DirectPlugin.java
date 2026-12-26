@@ -14,13 +14,15 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
 import java.io.IOException;
-import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.Proxy;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 
 /**
@@ -74,14 +76,16 @@ public class DirectPlugin extends Plugin {
         String ticket = call.getString("ticket", "");
         DirectHttp http;
         try {
-            Inet6Address address = DirectHttp.meshAddress(call.getString("host"));
-            Network vpn = vpn(address);
+            String host = call.getString("host");
+            int port = (int) number(call, "port");
+            boolean named = MeshNames.isName(host);
+            Network vpn = vpn(named ? null : DirectHttp.meshAddress(host));
             if (vpn == null) {
                 call.reject("The direct path is not available", vpn(null) == null ? "no-vpn" : "no-route");
                 return;
             }
-            http = new DirectHttp(client(vpn), DirectHttp.meshUrl(call.getString("host"), (int) number(call, "port")),
-                    ticket, call.getString("secret", ""));
+            HttpUrl base = named ? new HttpUrl.Builder().scheme("http").host(host).port(port).build() : DirectHttp.meshUrl(host, port);
+            http = new DirectHttp(client(vpn), base, named ? names(vpn) : null, ticket, call.getString("secret", ""));
         } catch (IllegalArgumentException e) {
             call.reject("The direct path is not available");
             return;
@@ -98,6 +102,22 @@ public class DirectPlugin extends Plugin {
                 running.remove(ticket, http);
             }
         });
+    }
+
+    /** Looks names up in this VPN only. */
+    private MeshNames.Vpn names(Network vpn) {
+        ConnectivityManager manager = getContext().getSystemService(ConnectivityManager.class);
+        return new MeshNames.Vpn() {
+            @Override public Collection<InetAddress> dnsServers() {
+                LinkProperties link = manager.getLinkProperties(vpn);
+                return link == null ? Collections.emptyList() : link.getDnsServers();
+            }
+            @Override public boolean leadsTo(InetAddress address) {
+                LinkProperties link = manager.getLinkProperties(vpn);
+                return link != null && DirectPlugin.leadsTo(link, address);
+            }
+            @Override public InetAddress[] lookup(String name) throws IOException { return vpn.getAllByName(name); }
+        };
     }
 
     /** One client per VPN, so that its connections are used again but never cross networks. */
@@ -125,7 +145,7 @@ public class DirectPlugin extends Plugin {
 
     private static boolean inMesh(LinkProperties link) {
         for (LinkAddress own : link.getLinkAddresses())
-            if (own.getAddress() instanceof Inet6Address && (own.getAddress().getAddress()[0] & 0xff) == 0xfd) return true;
+            if (MeshNames.isMesh(own.getAddress())) return true;
         return false;
     }
 

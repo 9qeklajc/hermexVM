@@ -51,18 +51,40 @@ export function saveTransferMode(mode: HermesTransferMode) {
   localStorage.setItem(KEY, mode);
 }
 
-/** A mesh address; without a port, the one the bridge announces is used. */
+/** A mesh address or a name; without a port, the bridge's own one is used. */
 export type FipsAddress = { host: string; port?: number };
 
+const FIPS_NAME = /^(?=.{1,253}$)(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+fips$/;
+
 /**
- * Reads what the user typed; null when it is empty. Only literal addresses in
- * fd00::/8 pass: a name could be answered by a resolver outside the mesh.
+ * Reads what the user typed; null when it is empty. Passes addresses in
+ * fd00::/8 and names ending in .fips, which native code looks up inside the VPN.
  */
 export function parseFipsAddress(text: string): FipsAddress | null {
   const typed = text.trim();
   if (!typed) return null;
-  const bracketed = /^\[([^[\]]*)\](?::(.*))?$/.exec(typed);
-  const literal = bracketed?.[1] ?? typed;
+  if (/^(?!http:)[a-z][a-z\d+.-]*:\/\//i.test(typed))
+    throw new Error(
+      "Only http:// works here. FIPS itself encrypts the connection.",
+    );
+  const place = typed.replace(/^http:\/\//i, "").replace(/\/$/, "");
+  if (place.includes("@"))
+    throw new Error("Leave out the user name and password.");
+  if (/[/?#\\]/.test(place))
+    throw new Error("Leave out everything after the name and the port.");
+  const named = /^([^:[\]]*[^\d.:[\]][^:[\]]*)(?::([^:]*))?$/.exec(place);
+  if (named) {
+    const host = named[1]!.toLowerCase();
+    if (!host.endsWith(".fips"))
+      throw new Error(
+        "Names must end in .fips, for example my-server.fips:13010.",
+      );
+    if (!FIPS_NAME.test(host))
+      throw new Error("This is not a valid name. Check the spelling.");
+    return withPort(host, named[2]);
+  }
+  const bracketed = /^\[([^[\]]*)\](?::(.*))?$/.exec(place);
+  const literal = bracketed?.[1] ?? place;
   let host = "";
   if (/^[\da-f:]+$/i.test(literal))
     try {
@@ -71,7 +93,9 @@ export function parseFipsAddress(text: string): FipsAddress | null {
       // Not an IPv6 address.
     }
   if (!host)
-    throw new Error("Enter an IPv6 address, for example [fd00::1]:13010.");
+    throw new Error(
+      "Enter a .fips name or an IPv6 address, for example my-server.fips:13010 or [fd00::1]:13010.",
+    );
   if (!/^fd[\da-f]{2}:/.test(host))
     throw new Error("Only FIPS addresses work here. They start with fd.");
   const end = /::(?:.*:)?(\d{4})$/.exec(literal)?.[1];
@@ -79,15 +103,19 @@ export function parseFipsAddress(text: string): FipsAddress | null {
     throw new Error(
       `If ${end} is the port, put the address in brackets: [address]:${end}. If not, write [${literal}].`,
     );
-  if (bracketed?.[2] === undefined) return { host };
-  const port = Number(bracketed[2]);
-  if (!/^\d{1,5}$/.test(bracketed[2]) || port < 1 || port > 65_535)
+  return withPort(host, bracketed?.[2]);
+}
+
+function withPort(host: string, text: string | undefined): FipsAddress {
+  if (text === undefined) return { host };
+  const port = Number(text);
+  if (!/^\d{1,5}$/.test(text) || port < 1 || port > 65_535)
     throw new Error("The port must be a number from 1 to 65535.");
   return { host, port };
 }
 
 export const formatFipsAddress = ({ host, port }: FipsAddress) =>
-  `[${host}]${port ? `:${port}` : ""}`;
+  `${host.includes(":") ? `[${host}]` : host}${port ? `:${port}` : ""}`;
 
 /** Each bridge is another machine in the mesh, so each has its own address. */
 const SET_KEY = "fips-address:";
