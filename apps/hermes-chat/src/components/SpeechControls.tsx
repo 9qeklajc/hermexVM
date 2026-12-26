@@ -5,8 +5,6 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { HermesChannelMessage } from "@contexcgi/protocol";
-import type { ChannelSnapshot } from "../lib/channel";
 import {
   dismissReading,
   forgetReading,
@@ -45,10 +43,6 @@ const samples: Record<Language, string> = {
   nl: "Hallo, zo klinken mijn antwoorden.",
   ar: "مرحبا، هكذا تبدو ردودي.",
 };
-/** What arrives this soon after the app came back was sent in the background. */
-const RETURN_MS = 2_000;
-/** Talk or a recording: speech would interrupt it or end up in it. */
-const BUSY = "dialog[open], .voice-recording";
 
 type Job = { text: string; lang: Language };
 
@@ -75,14 +69,11 @@ export function useReader(scope: string | null) {
   const paused = useSyncExternalStore(watchPause, isPaused, isPaused);
   const offered = useOfferedReading(scope);
   const mounted = useRef(false);
-  const visibleSince = useRef(0);
-  const queue = useRef<Job[]>([]);
   /** The run that owns the speech; 0 when there is none. */
   const run = useRef(0);
   const runs = useRef(0);
 
   const stop = useCallback(() => {
-    queue.current = [];
     setError("");
     if (!run.current) return;
     run.current = 0;
@@ -93,13 +84,8 @@ export function useReader(scope: string | null) {
   useEffect(() => {
     mounted.current = true;
     void recoverReading();
-    const visibility = () => {
-      if (!document.hidden) visibleSince.current = Date.now();
-    };
-    document.addEventListener("visibilitychange", visibility);
     return () => {
       mounted.current = false;
-      document.removeEventListener("visibilitychange", visibility);
       stop();
     };
   }, [scope, stop]);
@@ -110,33 +96,21 @@ export function useReader(scope: string | null) {
   }, [awake]);
 
   const play = useCallback(
-    async (job: Job, from = 0) => {
+    async ({ text, lang }: Job, from = 0) => {
       const own = (run.current = ++runs.current);
       setError("");
       setReading(true);
-      let interrupted = false;
-      for (
-        let next: Job | undefined = job;
-        next;
-        next = queue.current.shift()
-      ) {
-        const { text, lang } = next;
-        const result = await (scope === null
-          ? speech.speak(text, { lang })
-          : readAloud(speech, { scope, text, lang }, next === job ? from : 0));
-        const problem = result === "error" ? await whyNot(lang) : "";
-        if (run.current !== own) return;
-        if (problem) {
-          setError(problem);
-          const saved = scope !== null && offeredReading(scope);
-          if (saved && !saved.at) forgetReading(saved.id);
-        }
-        interrupted = result === "stopped";
-        if (interrupted) break;
+      const result = await (scope === null
+        ? speech.speak(text, { lang })
+        : readAloud(speech, { scope, text, lang }, from));
+      const problem = result === "error" ? await whyNot(lang) : "";
+      if (run.current !== own) return;
+      if (problem) {
+        setError(problem);
+        const saved = scope !== null && offeredReading(scope);
+        if (saved && !saved.at) forgetReading(saved.id);
       }
       run.current = 0;
-      // What waited is read after the rest of the one that was interrupted.
-      if (!interrupted) queue.current = [];
       setReading(false);
     },
     [scope],
@@ -147,7 +121,6 @@ export function useReader(scope: string | null) {
     (markdown: string, lang?: Language) => {
       const text = speakableText(markdown);
       if (!mounted.current || document.hidden) return;
-      queue.current = [];
       if (!text) setError("There is nothing to read aloud in this message.");
       else void play({ text, lang: lang ?? replyLanguage(text) });
     },
@@ -179,7 +152,6 @@ export function useReader(scope: string | null) {
   const pause = useCallback(() => void speech.pause?.(), []);
 
   const dismiss = useCallback(() => {
-    queue.current = [];
     const saved = scope === null ? undefined : offeredReading(scope);
     if (saved) dismissReading(saved.id);
   }, [scope]);
@@ -192,71 +164,10 @@ export function useReader(scope: string | null) {
     [scope],
   );
 
-  /** Read a reply that just arrived, after the current one, if the user wants. */
-  const readNew = useCallback(
-    (markdown: string) => {
-      if (
-        !mounted.current ||
-        document.hidden ||
-        Date.now() - visibleSince.current < RETURN_MS ||
-        !preferences().auto ||
-        document.querySelector(BUSY)
-      )
-        return;
-      const text = speakableText(markdown);
-      if (!text) return;
-      const job = { text, lang: replyLanguage(text) };
-      if (run.current) queue.current.push(job);
-      else {
-        queue.current = [];
-        void play(job);
-      }
-    },
-    [play],
-  );
-
   return {
     ...{ reading, paused, error, offered: reading ? undefined : offered },
-    ...{ read, readNew, stop, pause, resume, restart, dismiss, wasInterrupted },
+    ...{ read, stop, pause, resume, restart, dismiss, wasInterrupted },
   };
-}
-
-/**
- * Hand over the agent messages that arrive while this channel is open. What was
- * sent before it was opened, or while there was no connection, is history.
- */
-export function useNewReplies(
-  state: ChannelSnapshot,
-  channel: string,
-  live: boolean,
-  onReply: (text: string) => void,
-) {
-  const client = state.connection?.client;
-  const known = useRef<{
-    key: unknown[];
-    since: number;
-    seq: number;
-  } | null>(null);
-  const { cursor, viewed, messages } = state;
-  useEffect(() => {
-    if (!live || !client || !cursor || viewed !== channel) {
-      known.current = null;
-      return;
-    }
-    const key = [client, cursor.storeId, channel];
-    const last = known.current;
-    if (!last || key.some((part, index) => part !== last.key[index])) {
-      known.current = { key, since: Date.now(), seq: cursor.seq };
-      return;
-    }
-    const isNew = (message: HermesChannelMessage) =>
-      message.from === "agent" &&
-      message.seq > last.seq &&
-      message.at >= last.since;
-    const replies = messages.filter(isNew);
-    last.seq = Math.max(last.seq, cursor.seq);
-    for (const { text } of replies) onReply(text);
-  }, [live, client, cursor, viewed, channel, messages, onReply]);
 }
 
 const Small = ({ label, onClick }: { label: string; onClick: () => void }) => (
@@ -383,23 +294,13 @@ export function VoiceSettings() {
   const chosen = choices.find(({ id }) => id === settings.voices[lang]);
   return (
     <section className="settings-section speech-settings">
-      <label className="settings-section-heading settings-heading-row">
-        <div>
-          <h2>Read new replies aloud</h2>
-          <p>
-            Only in the conversation that is open. A reply that has begun is
-            read to its end, also when the screen turns off.
-          </p>
-        </div>
-        <input
-          className="channel-notification-switch"
-          type="checkbox"
-          role="switch"
-          aria-label="Read new replies aloud"
-          checked={settings.auto}
-          onChange={(event) => update({ auto: event.target.checked })}
-        />
-      </label>
+      <div className="settings-section-heading">
+        <h2>Reading aloud</h2>
+        <p>
+          The chat stays quiet until you hold a message and choose “Read aloud”.
+          Talk speaks its answers by itself.
+        </p>
+      </div>
       <label>
         <span>Language</span>
         <select

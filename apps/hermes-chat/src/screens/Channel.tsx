@@ -39,7 +39,6 @@ import { ModelPicker } from "../components/ModelPicker";
 import {
   SpeechAction,
   SpeechStatus,
-  useNewReplies,
   useReader,
 } from "../components/SpeechControls";
 import { RequestCard } from "../components/RequestCard";
@@ -355,7 +354,6 @@ export function ChannelScreen({ id }: { id: string }) {
   const { channel, agent, messages, replies } = view;
   const reader = useReader(`${namespace}:${id}`);
   const talkScope = `${namespace}/channel/`;
-  useNewReplies(state, id, active && Boolean(client), reader.readNew);
   const isMain = id === HERMES_MAIN_CHANNEL_ID;
   const online = Boolean(
     engine && client && state.availability === "available",

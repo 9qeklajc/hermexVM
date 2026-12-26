@@ -79,8 +79,6 @@ const native = registerPlugin<{
 const android = () => Capacitor.getPlatform() === "android";
 const synth = () => globalThis.speechSynthesis;
 export type Preferences = {
-  /** Read new replies aloud. */
-  auto: boolean;
   rate: number;
   /** The chosen voice by language, such as `de`; none means automatic. */
   voices: Record<string, string>;
@@ -97,7 +95,6 @@ export function preferences(): Preferences {
     // Unreadable settings count as none.
   }
   return {
-    auto: saved?.auto === true,
     rate: speed(Number(saved?.rate) || 1),
     voices: saved?.voices ?? {},
   };

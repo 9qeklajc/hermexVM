@@ -213,7 +213,6 @@ export function ChatScreen({
   const activity = useActivity();
   const nav = useNav();
   const reader = useReader(`${activeBridgeId}:${agentId}:${initialChatId}`);
-  const { readNew } = reader;
   const talkScope = `${activeBridgeId}/${agentId}/`;
   const canMutate = canUseRetainedTransport(true, transportReplacing);
   const queryClient = useQueryClient();
@@ -473,7 +472,6 @@ export function ChatScreen({
             const history = await fetchFreshHistory(chatId).catch(() => null);
             if (history) {
               applyHistory(history);
-              if (chatIdRef.current === chatId) readNew(result.text);
               return;
             }
             await sleep(3000);
@@ -502,7 +500,7 @@ export function ChatScreen({
         }
       }
     },
-    [agentId, applyHistory, canMutate, client, fetchFreshHistory, readNew],
+    [agentId, applyHistory, canMutate, client, fetchFreshHistory],
   );
 
   /**
@@ -909,11 +907,6 @@ export function ChatScreen({
         // history reload, so an aborted or stalled stream must not claim it.
         if (streamOutcome === "done" && sendResult && !sendResult.interrupted) {
           lastLocalTurnEndedAtRef.current = Date.now();
-          if (
-            isClientCurrent(client) &&
-            chatIdRef.current === sendResult.chatId
-          )
-            readNew(sendResult.text);
         }
         // A stalled or errored stream may still have a live turn on the bridge.
         // Recover from history instead of freezing until the user leaves and
@@ -964,8 +957,6 @@ export function ChatScreen({
       }
     },
     [
-      readNew,
-      isClientCurrent,
       canMutate,
       client,
       agentId,
