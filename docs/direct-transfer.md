@@ -33,12 +33,18 @@ and **ContextVM only**. Progress shows "via FIPS" or "via ContextVM".
 ### Address and connection test
 
 The bridge sends its address with every ticket. Settings → File transfer shows the
-one in use. **FIPS address** replaces it, as `[fd00::1]:13010` or without a port,
-which then is the bridge's. An empty field means the bridge's address. It is stored
-per bridge, because each bridge is another machine in the mesh. Only literal
-addresses in `fd00::/8` pass, and the proof below stays the same: a wrong address
-can stop FIPS but cannot get files. Names such as `.fips` do not work: the
-phone may ask a resolver outside the mesh for them.
+one in use. **FIPS address** replaces it, for example `my-server.fips:13010`,
+`http://my-server.fips:13010` or `[fd00::1]:13010`. Without a port the bridge's file
+port is used, also after `http://`; that is not the port of other services on the
+same machine. An empty field means the bridge's address. It is stored per bridge,
+because each bridge is another machine in the mesh. Other names, addresses outside
+`fd00::/8`, `https://`, paths and passwords are refused.
+
+A name is looked up for every request, with Android's resolver bound to the mesh VPN
+and only if the VPN has a DNS server of its own, reached through it. Otherwise
+Android would ask the normal network. Of the answers, only addresses in `fd00::/8`
+to which the VPN has a route count, and the app connects to one of them. After 1.5
+seconds it gives up. Only the user can set a name; a name from the bridge is refused.
 
 **Test connection** takes the real steps now, whatever failed before, and names the
 first one that fails:
@@ -49,11 +55,12 @@ first one that fails:
 | The bridge did not prepare it  | check the ContextVM connection                         |
 | The bridge does not offer FIPS | update the bridge or set its address                   |
 | The bridge is not listening    | start the mesh on the bridge's machine                 |
+| FIPS does not know the name    | check the spelling, the VPN and its list of apps       |
 | The VPN has no route           | check the address and that the machine is online       |
 | Android does not let the app   | allow the app in the VPN app                           |
 | No answer in time              | allow the port in the firewall of the bridge's machine |
 | Refused                        | check the port, the bridge and its forwarder           |
-| Not this bridge                | check the address and the port                         |
+| Not this bridge                | check the address; use the port the bridge announces   |
 
 The test asks for a ticket to a one-byte upload, calls only `/v1/hello` and cancels
 the upload, so it works with every bridge that has the direct path. After a transfer
@@ -98,11 +105,14 @@ seconds of silence, 2 minutes per upload request, one hour per download.
 ## Security
 
 - FIPS encrypts between the two nodes; HTTP inside it is not encrypted again. The
-  app therefore accepts only literal addresses in `fd00::/8` and binds every
-  connection to a VPN that has such an address and a route to the bridge. If the
-  VPN goes away, the transfer fails instead of using another network.
+  app therefore connects only to addresses in `fd00::/8` and binds every
+  connection, and the lookup of a name, to a VPN that has such an address and a
+  route to the bridge. If the VPN goes away, the transfer fails instead of using
+  another network.
 - A wrong host at the same address cannot answer the probe, so it gets no file
   content and no secret. It learns a ticket id and that a transfer was tried.
+- A name is only as good as the DNS inside the VPN. A wrong answer there can stop
+  FIPS, or lead the app to a wrong host, which then fails the probe as above.
 - What remains: someone who can read or change traffic inside the VPN itself, for
   example the operator of a different VPN that claims the same addresses and
   relays them, could read file contents. Changed contents fail the checksum.
