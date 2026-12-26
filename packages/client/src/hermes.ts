@@ -100,6 +100,7 @@ import {
   type HermesModelSwitchResult,
   type HermesReasoningSetResult,
   type HermesDirectOpenResult,
+  type HermesDirectTicket,
   type HermesDirectTarget,
   type HermesProjectsResult,
   type HermesRelaysEnsureResult,
@@ -127,8 +128,11 @@ import {
   type ListFileTransfersResult,
 } from "@contexcgi/protocol";
 import {
+  DirectFailure,
   DirectPath,
   DirectRoute,
+  directFailure,
+  type HermesDirectFailure,
   type HermesDirectPort,
   type HermesTransferRoute,
 } from "./direct.js";
@@ -766,14 +770,60 @@ export class HermesChatClient {
   /** Chooses the route for one transfer; undefined without a direct path. */
   directRoute(target: HermesDirectTarget): DirectRoute | undefined {
     if (!this.directPath) return undefined;
-    return new DirectRoute(this.directPath, async () => {
-      const { ticket } = await this.call<HermesDirectOpenResult>(
-        HERMES_DIRECT_OPEN_TOOL_NAME,
-        { target },
+    return new DirectRoute(this.directPath, () => this.openDirect(target));
+  }
+
+  /** Why the last transfer could not use the direct path, if it tried. */
+  get directProblem(): HermesDirectFailure | null {
+    return this.directPath?.problem ?? null;
+  }
+
+  /** Tries the direct path now, step by step, without any file. */
+  async testDirect(): Promise<
+    { ok: true; ms: number } | { ok: false; reason: HermesDirectFailure }
+  > {
+    if (!this.directPath) return { ok: false, reason: "no-vpn" };
+    try {
+      const ms = await this.directPath.test(() => this.openTestTicket());
+      return { ok: true, ms };
+    } catch (cause) {
+      return { ok: false, reason: directFailure(cause) };
+    }
+  }
+
+  /**
+   * Tickets belong to a file or an upload. This one is for an upload of one
+   * byte that is never sent, so every bridge with the direct path can be tested.
+   */
+  private async openTestTicket(): Promise<HermesDirectTicket | null> {
+    const uploadId = createUploadRequestId();
+    try {
+      await this.call(
+        FILE_TRANSFER_UPLOAD_INIT_TOOL_NAME,
+        {
+          requestId: uploadId,
+          filename: "connection-test.bin",
+          sizeBytes: 1,
+          sha256: "0".repeat(64),
+        },
         { timeout: DIRECT_OPEN_TIMEOUT_MS },
-      );
-      return ticket;
-    });
+      ).catch(noTicket);
+      return await this.openDirect({ kind: "upload", uploadId });
+    } finally {
+      // Also after a lost answer; otherwise the bridge drops it by itself.
+      void this.cancelFileUpload(uploadId).catch(() => undefined);
+    }
+  }
+
+  private async openDirect(
+    target: HermesDirectTarget,
+  ): Promise<HermesDirectTicket | null> {
+    const { ticket } = await this.call<HermesDirectOpenResult>(
+      HERMES_DIRECT_OPEN_TOOL_NAME,
+      { target },
+      { timeout: DIRECT_OPEN_TIMEOUT_MS },
+    ).catch(noTicket);
+    return ticket;
   }
 
   /** Reads one slice of a transferable file, like `readChannelFile`. */
@@ -1390,9 +1440,9 @@ export class HermesChatClient {
           try {
             await this.config.direct!.send(ticket, index, slice, opts.signal);
             route!.worked();
-          } catch {
+          } catch (cause) {
             throwIfUploadAborted(opts.signal);
-            route!.failed();
+            route!.failed(cause);
             // Some of it may have arrived; go on after that.
             const status =
               await this.callWithRetry<FileTransferUploadStatusResult>(
@@ -1770,12 +1820,21 @@ function voiceExtensionForMime(mimeType: string): string {
 /**
  * True when the error means "this bridge doesn't register that tool" — used to
  * fall back from the file-transfer voice path to the legacy chunk path on
- * older bridges. Matches the MCP SDK's `Unknown tool: <name>` error text and
+ * older bridges. Matches the MCP SDK's `Unknown tool: <name>` and
+ * `Tool <name> not found` error texts and
  * JSON-RPC method-not-found, but never generic "file not found" failures.
  */
 function isUnknownToolError(cause: unknown): boolean {
   if (!(cause instanceof Error)) return false;
-  return /unknown tool|method not found/i.test(cause.message);
+  return /unknown tool|method not found|\btool \S+ not found/i.test(
+    cause.message,
+  );
+}
+
+function noTicket(cause: unknown): never {
+  throw new DirectFailure(
+    isUnknownToolError(cause) ? "not-offered" : "no-ticket",
+  );
 }
 
 async function hashUploadSource(

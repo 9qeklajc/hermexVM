@@ -14,7 +14,9 @@ const TICKET: HermesDirectTicket = {
 };
 
 /** A bridge that keeps chunks, reached over both routes. */
-function setup({ oldBridge = false } = {}) {
+function setup({
+  open = TICKET,
+}: { open?: HermesDirectTicket | string | null } = {}) {
   const chunks = new Map<number, number>();
   const calls: string[] = [];
   let mode: HermesTransferMode = "auto";
@@ -22,8 +24,10 @@ function setup({ oldBridge = false } = {}) {
     chunks.set(index, (chunks.get(index) ?? 0) + 1);
   const port = {
     mode: () => mode,
+    address: vi.fn<HermesDirectPort["address"]>(() => null),
+    announced: vi.fn(),
     network: vi.fn(async (): Promise<string | null> => "vpn-1"),
-    probe: vi.fn(async () => {}),
+    probe: vi.fn<HermesDirectPort["probe"]>(async () => {}),
     send: vi.fn<HermesDirectPort["send"]>(async (_ticket, first, bytes) => {
       for (let i = 0; i < bytes.length / CHUNK; i++) store(first + i);
     }),
@@ -45,12 +49,11 @@ function setup({ oldBridge = false } = {}) {
     calls.push(tool);
     const reply = (structuredContent: object) => ({ structuredContent });
     if (tool === "open") {
-      if (oldBridge)
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Tool ${name} not found` }],
-        };
-      return reply({ ticket: TICKET });
+      if (typeof open === "string") {
+        const text = open === "unknown" ? `Tool ${name} not found` : open;
+        return { isError: true, content: [{ type: "text", text }] };
+      }
+      return reply({ ticket: open });
     }
     if (tool === "init")
       return reply({
@@ -88,6 +91,119 @@ function setup({ oldBridge = false } = {}) {
 
 beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"] }));
 afterEach(() => void vi.useRealTimers());
+
+/** How errors arrive from the app's native code. */
+const native = (code: string) => Object.assign(new Error("stopped"), { code });
+
+describe("an address set by the user", () => {
+  const at = (host: string, port: number) => ({ ...TICKET, host, port });
+
+  it("changes where the app connects, and nothing else", async () => {
+    const test = setup();
+    test.port.address.mockReturnValue({ host: "fd00::2", port: 13010 });
+    await test.upload();
+    expect(test.port.probe).toHaveBeenCalledWith(at("fd00::2", 13010));
+    expect(test.port.send.mock.calls[0]![0]).toEqual(at("fd00::2", 13010));
+    expect(test.port.announced).toHaveBeenCalledWith({
+      host: TICKET.host,
+      port: TICKET.port,
+    });
+    // Downloads take their ticket from the same place.
+    const route = test.client.directRoute({ kind: "file", id: "a" })!;
+    expect(await route.next(1e6)).toEqual(at("fd00::2", 13010));
+  });
+
+  it("uses the port of the bridge when none is given", async () => {
+    const test = setup();
+    test.port.address.mockReturnValue({ host: "fd00::2" });
+    await test.upload();
+    expect(test.port.probe).toHaveBeenCalledWith(at("fd00::2", TICKET.port));
+  });
+
+  it("is tried at once after a failure at another address", async () => {
+    const test = setup();
+    test.port.probe.mockRejectedValueOnce(native("no-answer"));
+    await test.upload();
+    expect(test.client.directProblem).toBe("no-answer");
+    test.port.address.mockReturnValue({ host: "fd00::2" });
+    expect(test.client.directProblem).toBeNull();
+    test.chunks.clear();
+    await test.upload();
+    expect(test.routes.at(-1)).toBe("fips");
+    // Removing it is a change too, also in the middle of a transfer.
+    test.port.address.mockReturnValue(null);
+    const route = test.client.directRoute({ kind: "file", id: "a" })!;
+    expect(await route.next(1e6)).toEqual(TICKET);
+    test.port.address.mockReturnValue({ host: "fd00::3" });
+    expect(await route.next(1e6)).toEqual(at("fd00::3", TICKET.port));
+  });
+});
+
+describe("the connection test", () => {
+  it("measures the round trip and leaves nothing on the bridge", async () => {
+    const test = setup();
+    expect(await test.client.testDirect()).toEqual({
+      ok: true,
+      ms: expect.any(Number),
+    });
+    expect(test.port.probe).toHaveBeenCalledTimes(2);
+    expect(test.calls).toEqual(["init", "open", "cancel"]);
+  });
+
+  it.each([
+    "no-route",
+    "not-allowed",
+    "no-answer",
+    "refused",
+    "wrong-host",
+    "failed",
+  ])("passes on what the device says: %s", async (reason) => {
+    const test = setup();
+    test.port.probe.mockRejectedValue(native(reason));
+    expect(await test.client.testDirect()).toEqual({ ok: false, reason });
+  });
+
+  it("tells the steps before the connection apart", async () => {
+    const reason = async (test: ReturnType<typeof setup>) => {
+      const result = await test.client.testDirect();
+      expect(test.port.probe).not.toHaveBeenCalled();
+      return result.ok || result.reason;
+    };
+    const noVpn = setup();
+    noVpn.port.network.mockResolvedValue(null);
+    expect(await reason(noVpn)).toBe("no-vpn");
+    expect(noVpn.calls).toEqual([]);
+    const old = setup({ open: "unknown" });
+    expect(await reason(old)).toBe("not-offered");
+    expect(old.count("cancel")).toBe(1);
+    expect(await reason(setup({ open: null }))).toBe("not-listening");
+    expect(await reason(setup({ open: "Request timed out" }))).toBe(
+      "no-ticket",
+    );
+  });
+
+  it("does not take unknown errors for a known reason", async () => {
+    const test = setup();
+    test.port.probe.mockRejectedValue(native("ERR_SECRET"));
+    expect(await test.client.testDirect()).toEqual({
+      ok: false,
+      reason: "failed",
+    });
+  });
+
+  it("ignores an earlier failure, and ends its wait when it succeeds", async () => {
+    const test = setup();
+    test.port.probe.mockRejectedValueOnce(native("refused"));
+    await test.upload();
+    expect(test.client.directProblem).toBe("refused");
+    expect(await test.client.testDirect()).toMatchObject({ ok: true });
+    expect(test.client.directProblem).toBeNull();
+    test.chunks.clear();
+    test.routes.length = 0;
+    await test.upload();
+    expect(new Set(test.routes)).toEqual(new Set(["fips"]));
+  });
+});
 
 describe("uploads over the direct path", () => {
   it("sends the bytes directly and only the control calls over ContextVM", async () => {
@@ -146,7 +262,7 @@ describe("uploads over the direct path", () => {
   });
 
   it("works with a bridge that does not know the direct path", async () => {
-    const test = setup({ oldBridge: true });
+    const test = setup({ open: "unknown" });
     await test.upload();
     expect(test.count("chunk")).toBe(TOTAL);
     expect(test.count("open")).toBe(1);

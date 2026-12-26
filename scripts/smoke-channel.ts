@@ -182,6 +182,8 @@ async function main(): Promise<void> {
   const directPort = await freePort();
   const path: HermesDirectPort = {
     mode: () => "contextvm",
+    address: () => null,
+    announced: () => {},
     network: async () => "loopback",
     probe: async (ticket) =>
       void (await direct(ticket, directPort, "GET", "/v1/hello")),
@@ -356,6 +358,8 @@ async function main(): Promise<void> {
     );
 
     path.mode = () => "fips";
+    const tested = await within("connection test", client.testDirect());
+    assert(tested.ok);
     const ticket = await within(
       "direct ticket",
       client

@@ -885,6 +885,7 @@ export type {
 export {
   DirectUnavailableError,
   type DirectRoute,
+  type HermesDirectFailure,
   type HermesDirectPort,
   type HermesTransferMode,
   type HermesTransferRoute,
