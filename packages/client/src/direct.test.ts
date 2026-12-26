@@ -120,6 +120,34 @@ describe("an address set by the user", () => {
     expect(test.port.probe).toHaveBeenCalledWith(at("fd00::2", TICKET.port));
   });
 
+  it("may be a name, for the test, uploads and downloads", async () => {
+    const test = setup();
+    test.port.address.mockReturnValue({ host: "my-server.fips" });
+    const named = at("my-server.fips", TICKET.port);
+    expect(await test.client.testDirect()).toMatchObject({ ok: true });
+    await test.upload();
+    const route = test.client.directRoute({ kind: "file", id: "a" })!;
+    expect(await route.next(1e6)).toEqual(named);
+    for (const [ticket] of test.port.probe.mock.calls)
+      expect(ticket).toEqual(named);
+    expect(test.port.send.mock.calls[0]![0]).toEqual(named);
+  });
+
+  it.each(["my-server.fips", "example.com", "192.0.2.1", "fd00.fips", ""])(
+    "cannot come from the bridge as a name: %s",
+    async (host) => {
+      const test = setup({ open: { ...TICKET, host } });
+      expect(await test.client.testDirect()).toEqual({
+        ok: false,
+        reason: "not-offered",
+      });
+      await test.upload();
+      expect(new Set(test.routes)).toEqual(new Set(["contextvm"]));
+      expect(test.port.probe).not.toHaveBeenCalled();
+      expect(test.port.announced).not.toHaveBeenCalled();
+    },
+  );
+
   it("is tried at once after a failure at another address", async () => {
     const test = setup();
     test.port.probe.mockRejectedValueOnce(native("no-answer"));
@@ -151,6 +179,7 @@ describe("the connection test", () => {
   });
 
   it.each([
+    "name-not-found",
     "no-route",
     "not-allowed",
     "no-answer",

@@ -4,7 +4,7 @@ import type { HermesDirectTicket } from "@contexcgi/protocol";
 export type HermesTransferMode = "auto" | "fips" | "contextvm";
 export type HermesTransferRoute = "fips" | "contextvm";
 
-/** The first step that failed. Those from "no-route" on come from the device. */
+/** The first step that failed. Those from "name-not-found" on come from the device. */
 export type HermesDirectFailure =
   | "no-vpn"
   | "no-ticket"
@@ -13,6 +13,7 @@ export type HermesDirectFailure =
   | (typeof NATIVE_FAILURES)[number];
 
 const NATIVE_FAILURES = [
+  "name-not-found",
   "no-route",
   "not-allowed",
   "no-answer",
@@ -25,8 +26,9 @@ const NATIVE_FAILURES = [
 export type HermesDirectPort = {
   mode(): HermesTransferMode;
   /**
-   * Where the user wants to connect instead of the address in the ticket; a
-   * missing port is the ticket's. The ticket's proof stays the same.
+   * Where the user wants to connect instead of the address in the ticket: a
+   * mesh address or a name ending in .fips. A missing port is the ticket's. The
+   * ticket's proof stays the same.
    */
   address(): { host: string; port?: number } | null;
   /** Tells where the bridge says it is. */
@@ -44,6 +46,7 @@ export type HermesDirectPort = {
   ): Promise<void>;
 };
 
+const MESH_ADDRESS = /^fd[\da-f]{2}:[\da-f:]+$/i;
 const RETRY_MS = 15_000;
 const MAX_RETRY_MS = 120_000;
 /** Below this, asking for the direct path costs more than it saves. */
@@ -136,6 +139,8 @@ export class DirectPath {
   ): Promise<HermesDirectTicket> {
     const ticket = await ask();
     if (!ticket) throw new DirectFailure("not-listening");
+    // Only the user may choose a name; the device would look it up.
+    if (!MESH_ADDRESS.test(ticket.host)) throw new DirectFailure("not-offered");
     this.port.announced({ host: ticket.host, port: ticket.port });
     const { host = ticket.host, port = ticket.port } =
       this.port.address() ?? {};
